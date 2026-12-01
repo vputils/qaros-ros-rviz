@@ -48,7 +48,10 @@
 /// returns, as shown again.
 
 #include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -68,6 +71,145 @@ struct ControlPanelPlacementParams
 
 /// The default height of the top edge of the fallback pose, in metres.
 constexpr float kFallbackControlPanelTopM = 1.5f;
+
+/// ## The circle of the Topics panel and the pop-outs
+///
+/// The panels of the Topics group stand on the circle round the head of the anchor person, each
+/// turned to face the head: the same placement as the control panel with the distance and the
+/// offset to the right taken from the azimuth. The control panel itself stays at distance 1.0 and
+/// offset 0.35, which is the circle's radius at 19 degrees.
+constexpr double kLayoutRadiusM = 1.06;
+constexpr double kLayoutTopBelowEyesM = 0.10;
+/// The step between neighbouring panels when there is no head pose, in metres: the panel width
+/// of 0.55 m and a gap.
+constexpr float kFallbackLayoutStepM = 0.63f;
+
+/// The parameters of @ref place_in_front_of for a panel at @p azimuth_deg (positive = to the right
+/// of the gaze) on the circle of radius @p radius_m: the distance ahead is `radius cos(azimuth)`,
+/// the offset to the right `radius sin(azimuth)`.
+ControlPanelPlacementParams circle_params(
+  double azimuth_deg, double radius_m = kLayoutRadiusM,
+  double top_below_eyes_m = kLayoutTopBelowEyesM);
+
+/// One place of the circle.
+struct ArLayoutSlot
+{
+  const char * name;     ///< "topics", "ring1" .. "ring4"
+  double azimuth_deg;
+};
+
+/// The five places in the order Topics panel, pop-out 1, 2, 3, 4: azimuths -30, -62, 52, -94, 84.
+const std::array<ArLayoutSlot, 5> & ar_layout_slots();
+
+/// The pose of place @p slot (an index of @ref ar_layout_slots; another index gives the first)
+/// when no head pose is known: the fallback pose of the control panel moved along x in steps of
+/// @ref kFallbackLayoutStepM, the Topics panel one step to the left of it, then pop-outs 1 and 3
+/// two and three steps to the left, pop-outs 2 and 4 one and two steps to the right. Not rotated.
+QarPose fallback_layout_pose(std::size_t slot, float top_y = kFallbackControlPanelTopM);
+
+/// ## The places of the pop-outs
+///
+/// A pop-out stands in the plane of the Topics panel: the same orientation and height, shifted
+/// along the panel's own +X axis, which runs along the top edge to the left of a viewer who faces
+/// the panel (see the orientation convention above). Step k (1 .. @ref kPopoutSteps) is k times
+/// the width of the Topics panel plus @ref kPopoutGapM to the left of it.
+/// One step for every pop-out panel the ring can hold.
+constexpr int kPopoutSteps = 12;
+constexpr float kPopoutGapM = 0.05f;
+
+/// The sign of the direction in which the pop-outs are laid, along the +X axis of the Topics
+/// panel's space: +1 is +X, -1 is -X. With a viewer position the pop-outs lie on the viewer's left
+/// as it faces the panel: when the panel's -Z axis points at the viewer (dot product of -Z in room
+/// space and the vector from the panel to the viewer is positive) the left is +X, otherwise the
+/// panel is turned half a turn and the left is -X. Without a viewer the left is +X, as the
+/// orientation convention above says.
+double popout_left_sign(const QarPose & topics_pose, const std::optional<QarVector3> & viewer);
+
+/// The step a pop-out takes when the steps in @p occupied_steps (numbers 1 .. kPopoutSteps) are
+/// taken by pop-outs on show: one more than the left-most of them, and when that would exceed
+/// @ref kPopoutSteps the first free step counting from the Topics panel. With no free step, the
+/// last one.
+int popout_step(const std::vector<int> & occupied_steps);
+
+/// @brief The pose of the pop-out that takes the step @ref popout_step chooses for
+/// @p occupied_steps, in the plane of a Topics panel at @p topics_pose of size @p topics_size.
+/// @p viewer is the position of the head the pop-outs are laid out for (see
+/// @ref popout_left_sign); @p left_sign receives the sign that was used.
+/// @param[out] chosen_step The step, when not null.
+QarPose popout_place(
+  const QarPose & topics_pose, const QarGuiPanelSize & topics_size,
+  const std::vector<int> & occupied_steps, int * chosen_step = nullptr,
+  const std::optional<QarVector3> & viewer = std::nullopt, double * left_sign = nullptr);
+
+/// ## A panel beside another one, as a head sees it
+///
+/// The panels of the Topics group stand side by side on the horizontal circle round the head of
+/// the person who asked for them, each turned to face that head. "Left" is the head's left: the
+/// direction `up x (reference - head)`, whatever the axes of the reference panel are.
+enum class BesideSide : std::uint8_t { Left = 0, Right };
+
+/// The gap between two panels that stand side by side, in metres.
+constexpr double kBesideGapM = 0.05;
+
+/// @brief The pose of a panel of width @p width_m that stands beside @p reference, a panel of
+/// width @p reference_width_m, on the circle round @p head that passes through the top centre of
+/// the reference.
+///
+/// The new panel's top centre is turned `(reference_width / 2 + gap + width / 2) / r` radians
+/// round the head to the head's @p side, where r is the horizontal distance of the reference's top
+/// centre from the head (the turn is at most a quarter circle); its top edge is level with the
+/// reference's; it stands upright and faces the head (its -Z axis points at the head, as
+/// @ref place_in_front_of makes it). The ground rule (keep_above_ground) is left to the caller.
+/// @return false (and @p out unchanged) for a number that is not finite, a width that is not
+/// positive and a head within 5 cm of the reference's vertical axis.
+bool place_beside(
+  const QarVector3 & head, const QarPose & reference, double reference_width_m, double width_m,
+  BesideSide side, QarPose & out, double gap_m = kBesideGapM);
+
+/// @brief The angle in degrees, round the vertical axis through @p head, from the direction to
+/// @p from to the direction to @p to; positive when @p to is on the head's left of @p from. 0 for
+/// a number that is not finite or a point on the head's axis.
+double left_angle_deg(const QarVector3 & head, const QarVector3 & from, const QarVector3 & to);
+
+/// The yaw of a pose that is turned about the vertical axis only, in degrees from -180 to 180;
+/// for the log.
+double yaw_degrees(const QarPose & pose);
+
+/// ## Who pressed
+///
+/// The person a pop-out is placed for is found from three kinds of evidence, in this order: a
+/// gesture on the panel shortly before the press, a gaze that points at the panel, the nearest
+/// head.
+enum class PresserSource : std::uint8_t { None = 0, Gesture, Gaze, Nearest };
+/// "none", "gesture", "gaze", "nearest"
+const char * to_string(PresserSource source);
+
+/// How long before the press a gesture still counts: 600 ms.
+constexpr double kPresserGestureWindowS = 0.6;
+/// A gaze that makes an angle smaller than this with the direction to the panel points at it.
+constexpr double kPresserGazeLimitDeg = 35.0;
+
+struct PresserCandidate
+{
+  QarPeerId peer{};
+  QarVector3 head{};                       ///< room space
+  std::optional<QarVector3> gaze;          ///< room space, a direction; none when unknown
+  std::optional<double> last_gesture_s;    ///< when its newest gesture on the panel was made
+};
+
+struct PresserChoice
+{
+  int index = -1;                          ///< into the candidates, or -1 when there is none
+  PresserSource source = PresserSource::None;
+};
+
+/// @brief The candidate that pressed a button of the panel at @p panel (room space) at
+/// @p event_s: the one whose newest gesture lies within @ref kPresserGestureWindowS before the
+/// event (the newest of them); else the one whose gaze makes the smallest angle with the direction
+/// to the panel, below @ref kPresserGazeLimitDeg; else the nearest head. A candidate whose head is
+/// not finite is never chosen.
+PresserChoice choose_presser(
+  const std::vector<PresserCandidate> & candidates, const QarVector3 & panel, double event_s);
 
 /// The pose of the instance that is created without a pose: (0.7, @p top_y, -1.2), identity
 /// orientation. With the default @p top_y the top edge is at a fixed height of the room.

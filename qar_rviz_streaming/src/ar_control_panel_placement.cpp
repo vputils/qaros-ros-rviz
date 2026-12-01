@@ -19,6 +19,9 @@ constexpr double kPi = 3.14159265358979323846;
 /// along: sin(5 degrees).
 constexpr double kMinHorizontalGaze = 0.08715574274765817;
 
+/// A head closer than this to the vertical axis of a panel has no circle to stand on: 5 cm.
+constexpr double kMinCircleRadiusM = 0.05;
+
 struct Vec3
 {
   double x = 0.0;
@@ -63,6 +66,268 @@ QarPose fallback_control_panel_pose(float top_y)
   pose.orientation = QarQuaternion{0.0f, 0.0f, 0.0f, 1.0f};
   pose.position = QarVector3{0.7f, top_y, -1.2f};
   return pose;
+}
+
+ControlPanelPlacementParams circle_params(
+  double azimuth_deg, double radius_m, double top_below_eyes_m)
+{
+  const double azimuth = azimuth_deg * kPi / 180.0;
+  ControlPanelPlacementParams params;
+  params.distance_m = static_cast<float>(radius_m * std::cos(azimuth));
+  params.right_m = static_cast<float>(radius_m * std::sin(azimuth));
+  params.top_below_eyes_m = static_cast<float>(top_below_eyes_m);
+  return params;
+}
+
+const std::array<ArLayoutSlot, 5> & ar_layout_slots()
+{
+  static const std::array<ArLayoutSlot, 5> kSlots = {{
+    {"topics", -30.0}, {"ring1", -62.0}, {"ring2", 52.0}, {"ring3", -94.0}, {"ring4", 84.0}}};
+  return kSlots;
+}
+
+QarPose fallback_layout_pose(std::size_t slot, float top_y)
+{
+  static const int kSteps[5] = {-1, -2, 1, -3, 2};
+  QarPose pose = fallback_control_panel_pose(top_y);
+  pose.position.x += kFallbackLayoutStepM * static_cast<float>(kSteps[slot < 5 ? slot : 0]);
+  return pose;
+}
+
+int popout_step(const std::vector<int> & occupied_steps)
+{
+  const auto taken = [&occupied_steps](int step) {
+      return std::find(occupied_steps.begin(), occupied_steps.end(), step) !=
+             occupied_steps.end();
+    };
+  int leftmost = 0;
+  for (const int step : occupied_steps) {
+    if (step >= 1 && step <= kPopoutSteps) {
+      leftmost = std::max(leftmost, step);
+    }
+  }
+  if (leftmost < kPopoutSteps) {
+    return leftmost + 1;
+  }
+  for (int step = 1; step <= kPopoutSteps; ++step) {
+    if (!taken(step)) {
+      return step;
+    }
+  }
+  return kPopoutSteps;
+}
+
+double popout_left_sign(const QarPose & topics_pose, const std::optional<QarVector3> & viewer)
+{
+  if (!viewer.has_value() || !finite(*viewer) || !finite(topics_pose.position)) {
+    return 1.0;
+  }
+  const QarQuaternion & q = topics_pose.orientation;
+  const double length = std::sqrt(
+    static_cast<double>(q.x) * q.x + static_cast<double>(q.y) * q.y +
+    static_cast<double>(q.z) * q.z + static_cast<double>(q.w) * q.w);
+  if (!finite(q) || length < 1e-6) {
+    return 1.0;
+  }
+  const Vec3 front = rotate(q.x / length, q.y / length, q.z / length, q.w / length,
+      Vec3{0.0, 0.0, -1.0});
+  const double dot = front.x * (static_cast<double>(viewer->x) - topics_pose.position.x) +
+    front.y * (static_cast<double>(viewer->y) - topics_pose.position.y) +
+    front.z * (static_cast<double>(viewer->z) - topics_pose.position.z);
+  return dot > 0.0 ? 1.0 : (dot < 0.0 ? -1.0 : 1.0);
+}
+
+QarPose popout_place(
+  const QarPose & topics_pose, const QarGuiPanelSize & topics_size,
+  const std::vector<int> & occupied_steps, int * chosen_step,
+  const std::optional<QarVector3> & viewer, double * left_sign)
+{
+  const int step = popout_step(occupied_steps);
+  if (chosen_step != nullptr) {
+    *chosen_step = step;
+  }
+  const double width = std::isfinite(topics_size.width_meters) && topics_size.width_meters > 0.0f ?
+    static_cast<double>(topics_size.width_meters) : 0.0;
+  const double sign = popout_left_sign(topics_pose, viewer);
+  if (left_sign != nullptr) {
+    *left_sign = sign;
+  }
+  const double shift = sign * static_cast<double>(step) *
+    (width + static_cast<double>(kPopoutGapM));
+  // +X of the panel space of the Topics panel in room space: the first column of the rotation.
+  const QarQuaternion & q = topics_pose.orientation;
+  const double length = std::sqrt(
+    static_cast<double>(q.x) * q.x + static_cast<double>(q.y) * q.y +
+    static_cast<double>(q.z) * q.z + static_cast<double>(q.w) * q.w);
+  Vec3 left{1.0, 0.0, 0.0};
+  if (length > 1e-6 && finite(q)) {
+    left = rotate(q.x / length, q.y / length, q.z / length, q.w / length, left);
+  }
+  QarPose pose = topics_pose;
+  pose.position.x = static_cast<float>(topics_pose.position.x + shift * left.x);
+  pose.position.y = static_cast<float>(topics_pose.position.y + shift * left.y);
+  pose.position.z = static_cast<float>(topics_pose.position.z + shift * left.z);
+  return pose;
+}
+
+bool place_beside(
+  const QarVector3 & head, const QarPose & reference, double reference_width_m, double width_m,
+  BesideSide side, QarPose & out, double gap_m)
+{
+  if (!finite(head) || !finite(reference.position) || !std::isfinite(reference_width_m) ||
+    !std::isfinite(width_m) || !std::isfinite(gap_m) || reference_width_m <= 0.0 ||
+    width_m <= 0.0 || gap_m < 0.0)
+  {
+    return false;
+  }
+  const double dx = static_cast<double>(reference.position.x) - head.x;
+  const double dz = static_cast<double>(reference.position.z) - head.z;
+  const double r = std::sqrt(dx * dx + dz * dz);
+  if (r < kMinCircleRadiusM) {
+    return false;
+  }
+  const double forward_x = dx / r;
+  const double forward_z = dz / r;
+  // up x forward with up = +Y: (forward_z, 0, -forward_x), the head's left.
+  const double left_x = forward_z;
+  const double left_z = -forward_x;
+  const double turn = std::min(
+    (0.5 * reference_width_m + gap_m + 0.5 * width_m) / r, 0.5 * kPi);
+  const double sign = side == BesideSide::Left ? 1.0 : -1.0;
+  const double toward_x = std::cos(turn) * forward_x + sign * std::sin(turn) * left_x;
+  const double toward_z = std::cos(turn) * forward_z + sign * std::sin(turn) * left_z;
+  const double px = head.x + r * toward_x;
+  const double pz = head.z + r * toward_z;
+  // The front normal (-Z) points at the head: the yaw of place_in_front_of.
+  const double nx = (head.x - px) / r;
+  const double nz = (head.z - pz) / r;
+  const double yaw = std::atan2(-nx, -nz);
+  out.orientation = QarQuaternion{
+    0.0f, static_cast<float>(std::sin(0.5 * yaw)), 0.0f, static_cast<float>(std::cos(0.5 * yaw))};
+  out.position = QarVector3{
+    static_cast<float>(px), reference.position.y, static_cast<float>(pz)};
+  return true;
+}
+
+double left_angle_deg(const QarVector3 & head, const QarVector3 & from, const QarVector3 & to)
+{
+  if (!finite(head) || !finite(from) || !finite(to)) {
+    return 0.0;
+  }
+  const double fx = static_cast<double>(from.x) - head.x;
+  const double fz = static_cast<double>(from.z) - head.z;
+  const double tx = static_cast<double>(to.x) - head.x;
+  const double tz = static_cast<double>(to.z) - head.z;
+  const double f_length = std::sqrt(fx * fx + fz * fz);
+  const double t_length = std::sqrt(tx * tx + tz * tz);
+  if (f_length < kMinCircleRadiusM || t_length < kMinCircleRadiusM) {
+    return 0.0;
+  }
+  // The head's left of `from` is (fz, -fx) / |f|.
+  const double along = (tx * fx + tz * fz) / f_length;
+  const double left = (tx * fz - tz * fx) / f_length;
+  return std::atan2(left, along) * 180.0 / kPi;
+}
+
+double yaw_degrees(const QarPose & pose)
+{
+  const QarQuaternion & q = pose.orientation;
+  if (!finite(q)) {
+    return 0.0;
+  }
+  const double w = q.w;
+  const double x = q.x;
+  const double y = q.y;
+  const double z = q.z;
+  return std::atan2(2.0 * (w * y + x * z), 1.0 - 2.0 * (y * y + z * z)) * 180.0 / kPi;
+}
+
+const char * to_string(PresserSource source)
+{
+  switch (source) {
+    case PresserSource::Gesture: return "gesture";
+    case PresserSource::Gaze: return "gaze";
+    case PresserSource::Nearest: return "nearest";
+    case PresserSource::None: break;
+  }
+  return "none";
+}
+
+PresserChoice choose_presser(
+  const std::vector<PresserCandidate> & candidates, const QarVector3 & panel, double event_s)
+{
+  PresserChoice choice;
+  if (!finite(panel) || !std::isfinite(event_s)) {
+    return choice;
+  }
+  // The newest gesture within the window before the event.
+  double newest = 0.0;
+  for (std::size_t i = 0; i < candidates.size(); ++i) {
+    const PresserCandidate & c = candidates[i];
+    if (!finite(c.head) || !c.last_gesture_s.has_value() || !std::isfinite(*c.last_gesture_s)) {
+      continue;
+    }
+    const double age = event_s - *c.last_gesture_s;
+    if (age < 0.0 || age > kPresserGestureWindowS) {
+      continue;
+    }
+    if (choice.index < 0 || *c.last_gesture_s > newest) {
+      choice.index = static_cast<int>(i);
+      choice.source = PresserSource::Gesture;
+      newest = *c.last_gesture_s;
+    }
+  }
+  if (choice.index >= 0) {
+    return choice;
+  }
+  // The gaze that points at the panel with the smallest angle.
+  double best_angle = kPresserGazeLimitDeg;
+  for (std::size_t i = 0; i < candidates.size(); ++i) {
+    const PresserCandidate & c = candidates[i];
+    if (!finite(c.head) || !c.gaze.has_value() || !finite(*c.gaze)) {
+      continue;
+    }
+    const double to_x = static_cast<double>(panel.x) - c.head.x;
+    const double to_y = static_cast<double>(panel.y) - c.head.y;
+    const double to_z = static_cast<double>(panel.z) - c.head.z;
+    const double to_length = std::sqrt(to_x * to_x + to_y * to_y + to_z * to_z);
+    const double gaze_length = std::sqrt(
+      static_cast<double>(c.gaze->x) * c.gaze->x + static_cast<double>(c.gaze->y) * c.gaze->y +
+      static_cast<double>(c.gaze->z) * c.gaze->z);
+    if (to_length < 1e-6 || gaze_length < 1e-6) {
+      continue;
+    }
+    const double cosine = std::clamp(
+      (to_x * c.gaze->x + to_y * c.gaze->y + to_z * c.gaze->z) / (to_length * gaze_length),
+      -1.0, 1.0);
+    const double angle = std::acos(cosine) * 180.0 / kPi;
+    if (angle < best_angle) {
+      best_angle = angle;
+      choice.index = static_cast<int>(i);
+      choice.source = PresserSource::Gaze;
+    }
+  }
+  if (choice.index >= 0) {
+    return choice;
+  }
+  // The nearest head.
+  double best_distance = 0.0;
+  for (std::size_t i = 0; i < candidates.size(); ++i) {
+    const PresserCandidate & c = candidates[i];
+    if (!finite(c.head)) {
+      continue;
+    }
+    const double to_x = static_cast<double>(panel.x) - c.head.x;
+    const double to_y = static_cast<double>(panel.y) - c.head.y;
+    const double to_z = static_cast<double>(panel.z) - c.head.z;
+    const double distance = std::sqrt(to_x * to_x + to_y * to_y + to_z * to_z);
+    if (choice.index < 0 || distance < best_distance) {
+      choice.index = static_cast<int>(i);
+      choice.source = PresserSource::Nearest;
+      best_distance = distance;
+    }
+  }
+  return choice;
 }
 
 bool head_from_eye_poses(

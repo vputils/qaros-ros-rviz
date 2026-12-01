@@ -4,8 +4,12 @@
 #include "qar_rviz_streaming/ar_panel_generator.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <string_view>
 #include <utility>
+
+#include "qar_rviz_streaming/ar_tool_writability.hpp"
 
 namespace qar_rviz_streaming
 {
@@ -49,6 +53,151 @@ std::string join_path(const std::string & prefix, const std::string & name)
   return prefix.empty() ? name : prefix + "." + name;
 }
 
+/// The member that rosidl gives a message without fields. It carries nothing.
+constexpr const char * kPlaceholderMember = "structure_needs_at_least_one_member";
+
+bool is_header_message(const MessageDescription & message)
+{
+  return qar_ui_model::normalize_type_name(message.type_name) == "std_msgs/msg/Header";
+}
+
+/// Decimals needed to show multiples of @p step (at most six).
+int decimals_of(double step)
+{
+  int decimals = 0;
+  double scaled = step;
+  while (decimals < 6 && std::fabs(scaled - std::round(scaled)) > 1e-9) {
+    scaled *= 10.0;
+    ++decimals;
+  }
+  return decimals;
+}
+
+/// The picker of a frame name; the document holds its list at `options.frames`.
+Widget make_frame_picker(
+  const std::string & id, const std::string & path, const std::string & label)
+{
+  const std::string options = std::string(ar_doc::kOptions) + "." + ar_doc::kFrames;
+  Widget picker = qar_ui_model::widgets::list_picker(id, path, label, options);
+  picker.with_empty_text("No frames yet").with_unlisted_text("(not in TF)");
+  picker.with_action(ar_actions::kSetField);
+  return picker;
+}
+
+/// The range of the three sliders of a vector field @p field of @p parent: a Twist keeps to the
+/// limits of a ground robot, any other vector of floats is a position in metres, and a vector of
+/// integers has the range of its kind.
+NumberSpec vector_spec(
+  const MessageDescription & parent, const FieldDescription & field,
+  const FieldDescription & first_member)
+{
+  if (qar_ui_model::is_integer(first_member.kind)) {
+    return keyboard_free_number_spec(first_member.kind);
+  }
+  if (qar_ui_model::normalize_type_name(parent.type_name) == "geometry_msgs/msg/Twist") {
+    return field.name == "angular" ? NumberSpec{-1.0, 1.0, 0.1, false, 1} :
+           NumberSpec{-0.5, 0.5, 0.05, false, 2};
+  }
+  return kSpecPosition;
+}
+
+/// A purpose-built widget for the members of a vector or an orientation, set by sliders.
+void make_component_sliders(Widget & widget, const NumberSpec * spec)
+{
+  widget.with_editable(true).with_action(ar_actions::kSetField);
+  widget.with_typed_entry(false).with_slider_components(true);
+  if (spec == nullptr) {
+    widget.with_step(kSpecAngleDeg.step);
+    return;
+  }
+  widget.with_range(spec->min, spec->max).with_step(spec->step).with_precision(spec->precision);
+  widget.integer = spec->integer;
+}
+
+/// The path of a binding inside its message: `request.transition.id` -> `transition.id`.
+std::string message_path(const std::string & binding)
+{
+  const std::size_t dot = binding.find('.');
+  return dot == std::string::npos ? std::string() : binding.substr(dot + 1);
+}
+
+/// The part of the comma separated @p list that belongs to @p path: for `choices` the whole value
+/// of `path=...`, for `ranges` the one item `path=...`. Empty when the list does not name it.
+bool hint_for(const char * list, const std::string & path, bool whole, std::string & out)
+{
+  const std::string text = list;
+  std::size_t begin = 0;
+  while (begin < text.size()) {
+    std::size_t end = text.find(',', begin);
+    if (end == std::string::npos) {
+      end = text.size();
+    }
+    const std::string item = text.substr(begin, end - begin);
+    const std::size_t equals = item.find('=');
+    if (equals == path.size() && item.compare(0, equals, path) == 0) {
+      out = whole ? text.substr(begin + equals + 1) : item.substr(equals + 1);
+      return true;
+    }
+    begin = end + 1;
+  }
+  return false;
+}
+
+/// The options of the choice that the row of the type names for @p path (`Label:value,...`).
+std::vector<qar_ui_model::ChoiceOption> choice_options(
+  const KeyboardFreeTypeRow & row, const std::string & path, bool integer)
+{
+  std::vector<qar_ui_model::ChoiceOption> options;
+  std::string list;
+  if (!hint_for(row.choices, path, true, list)) {
+    return options;
+  }
+  std::size_t begin = 0;
+  while (begin < list.size()) {
+    std::size_t end = list.find(',', begin);
+    if (end == std::string::npos) {
+      end = list.size();
+    }
+    const std::string item = list.substr(begin, end - begin);
+    const std::size_t colon = item.rfind(':');
+    if (colon != std::string::npos && colon > 0) {
+      const double number = std::strtod(item.c_str() + colon + 1, nullptr);
+      options.push_back({item.substr(0, colon),
+          integer ? UiValue(static_cast<std::int64_t>(number)) : UiValue(number)});
+    }
+    begin = end + 1;
+  }
+  return options;
+}
+
+/// The range that the row of the type names for @p path (`min:max:step`), over @p spec.
+void apply_range_hint(const KeyboardFreeTypeRow & row, const std::string & path, NumberSpec & spec)
+{
+  std::string item;
+  if (!hint_for(row.ranges, path, false, item)) {
+    return;
+  }
+  char * rest = nullptr;
+  const double min = std::strtod(item.c_str(), &rest);
+  if (rest == nullptr || *rest != ':') {
+    return;
+  }
+  const double max = std::strtod(rest + 1, &rest);
+  if (rest == nullptr || *rest != ':') {
+    return;
+  }
+  const double step = std::strtod(rest + 1, nullptr);
+  if (!(min < max) || !(step > 0.0)) {
+    return;
+  }
+  spec.min = min;
+  spec.max = max;
+  spec.step = step;
+  if (!spec.integer) {
+    spec.precision = std::max(spec.precision, decimals_of(step));
+  }
+}
+
 /// One writable/read-only section of the document, laid out field by field.
 struct SectionBuilder
 {
@@ -56,49 +205,56 @@ struct SectionBuilder
   std::size_t budget = 0;
   bool truncated = false;
 
-  Widget make_leaf(
+  /// A number of a writable section: a choice when the row of the type names one for the field,
+  /// else a slider of the range of the kind, the field or the row.
+  Widget number_widget(
     const FieldDescription & field, const std::string & id, const std::string & path,
-    bool writable) const
+    const std::string & label) const
+  {
+    NumberSpec spec = keyboard_free_number_spec(field);
+    const KeyboardFreeTypeRow * row = find_keyboard_free_row(request->entity.type_name);
+    if (row != nullptr) {
+      const std::string inside = message_path(path);
+      const auto options = choice_options(*row, inside, qar_ui_model::is_integer(field.kind));
+      if (!options.empty()) {
+        return qar_ui_model::widgets::choice(id, path, label, options);
+      }
+      apply_range_hint(*row, inside, spec);
+    }
+    return keyboard_free_number_widget(id, path, label, spec);
+  }
+
+  /// A writable section never holds a text field or a typed number: a bool is a switch, a number
+  /// a slider, a frame name a picker. A string that is not a frame name has no control and
+  /// stays out of the page (the write rule allows a type only when it may stay empty).
+  bool make_leaf(
+    const FieldDescription & field, const std::string & id, const std::string & path,
+    bool writable, Widget & out) const
   {
     const std::string label = field.display_label();
-    Widget widget = [&]() {
-        if (!writable) {
-          return qar_ui_model::widgets::value(id, path, label);
-        }
-        if (qar_ui_model::is_boolean(field.kind)) {
-          return qar_ui_model::widgets::toggle(id, path, label);
-        }
-        if (qar_ui_model::is_string(field.kind)) {
-          Widget text = qar_ui_model::widgets::text_input(id, path, label);
-          if (field.string_upper_bound != 0) {
-            text.max_length = field.string_upper_bound;
-          }
-          return text;
-        }
-        Widget number = qar_ui_model::widgets::number(id, path, label);
-        number.integer = qar_ui_model::is_integer(field.kind);
-        return number;
-      }();
+    if (!writable) {
+      out = qar_ui_model::widgets::value(id, path, label);
+    } else if (qar_ui_model::is_boolean(field.kind)) {
+      out = qar_ui_model::widgets::toggle(id, path, label);
+    } else if (qar_ui_model::is_string(field.kind)) {
+      if (!is_frame_field_name(field.name)) {
+        return false;
+      }
+      out = make_frame_picker(id, path, label);
+    } else {
+      out = number_widget(field, id, path, label);
+    }
 
     if (!field.unit.empty()) {
-      widget.with_unit(field.unit);
+      out.with_unit(field.unit);
     }
     if (!field.description.empty()) {
-      widget.with_description(field.description);
-    }
-    // Only the field's OWN documented range is applied: the kind's numeric
-    // bounds (int64) do not survive a double, and the validator warns about a
-    // range a field cannot hold.
-    if (field.min && field.max) {
-      widget.with_range(*field.min, *field.max);
-    }
-    if (field.step) {
-      widget.with_step(*field.step);
+      out.with_description(field.description);
     }
     if (writable) {
-      widget.with_editable(true).with_action(ar_actions::kSetField);
+      out.with_editable(true).with_action(ar_actions::kSetField);
     }
-    return widget;
+    return true;
   }
 
   void append(
@@ -106,6 +262,9 @@ struct SectionBuilder
     const MessageDescription & message, bool writable, std::size_t depth)
   {
     for (const FieldDescription & field : message.fields) {
+      if (field.name == kPlaceholderMember) {
+        continue;  // nothing to show and nothing to set
+      }
       if (budget == 0) {
         truncated = true;
         return;
@@ -128,12 +287,23 @@ struct SectionBuilder
         if (!field.message) {
           continue;  // validate_description would have flagged it; skip quietly
         }
+        // A header of a command: the frame is chosen from a list, the stamp is set by the plugin
+        // when the message is sent, so it is not shown.
+        if (writable && is_header_message(*field.message)) {
+          const FieldDescription * frame = field.message->find_field("frame_id");
+          if (frame != nullptr && qar_ui_model::is_string(frame->kind) && !frame->is_array()) {
+            --budget;
+            parent.add(make_frame_picker(id + ".frame_id", path + ".frame_id", "Frame")
+              .with_editable(true));
+          }
+          continue;
+        }
         if (looks_like_quaternion(*field.message)) {
           --budget;
           Widget quaternion =
             qar_ui_model::widgets::quaternion(id, path, field.display_label());
           if (writable) {
-            quaternion.with_editable(true).with_action(ar_actions::kSetField);
+            make_component_sliders(quaternion, nullptr);
           } else {
             quaternion.with_editable(false);
           }
@@ -144,7 +314,8 @@ struct SectionBuilder
           --budget;
           Widget vector = qar_ui_model::widgets::vector3(id, path, field.display_label());
           if (writable) {
-            vector.with_editable(true).with_action(ar_actions::kSetField);
+            const NumberSpec spec = vector_spec(message, field, *field.message->find_field("x"));
+            make_component_sliders(vector, &spec);
           } else {
             vector.with_editable(false);
           }
@@ -165,8 +336,11 @@ struct SectionBuilder
         continue;
       }
 
-      --budget;
-      parent.add(make_leaf(field, id, path, writable));
+      Widget leaf;
+      if (make_leaf(field, id, path, writable, leaf)) {
+        --budget;
+        parent.add(std::move(leaf));
+      }
     }
   }
 };
@@ -185,6 +359,134 @@ struct SectionSpec
 bool is_writable_document_section(std::string_view key)
 {
   return key == ar_doc::kDraft || key == ar_doc::kRequest || key == ar_doc::kGoal;
+}
+
+bool is_page_option_binding(std::string_view binding)
+{
+  const std::string options = std::string(ar_doc::kOptions) + ".";
+  return binding == options + ar_doc::kAutoSend || binding == options + ar_doc::kJogSpeed;
+}
+
+bool is_jog_direction(std::string_view word)
+{
+  return word == ar_jog::kForward || word == ar_jog::kBack || word == ar_jog::kTurnLeft ||
+         word == ar_jog::kTurnRight || word == ar_jog::kStrafeLeft ||
+         word == ar_jog::kStrafeRight || word == ar_jog::kCurveLeft ||
+         word == ar_jog::kCurveRight;
+}
+
+const JogSpeed * JogTable::find(std::string_view name) const
+{
+  for (const JogSpeed & speed : speeds) {
+    if (speed.name == name) {
+      return &speed;
+    }
+  }
+  return nullptr;
+}
+
+const JogSpeed * JogTable::find_or_default(std::string_view name) const
+{
+  if (const JogSpeed * speed = find(name)) {
+    return speed;
+  }
+  if (const JogSpeed * speed = find(default_speed)) {
+    return speed;
+  }
+  return speeds.empty() ? nullptr : &speeds.front();
+}
+
+namespace
+{
+
+/// How deep a frame field is searched: as deep as the generator lays out nested messages.
+constexpr std::size_t kFrameSearchDepth = 4;
+
+bool has_frame_field_at(const MessageDescription & message, std::size_t depth)
+{
+  for (const FieldDescription & field : message.fields) {
+    if (field.is_array()) {
+      continue;
+    }
+    if (qar_ui_model::is_string(field.kind) && is_frame_field_name(field.name)) {
+      return true;
+    }
+    if (field.is_message() && field.message && depth + 1 < kFrameSearchDepth &&
+      has_frame_field_at(*field.message, depth + 1))
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+bool has_frame_field(const MessageDescription & message)
+{
+  return has_frame_field_at(message, 0);
+}
+
+bool is_placeholder_message(const MessageDescription & message)
+{
+  return message.fields.size() == 1 && message.fields.front().name == kPlaceholderMember;
+}
+
+NumberSpec keyboard_free_number_spec(qar_ui_model::FieldKind kind)
+{
+  switch (kind) {
+    case FieldKind::Int8:
+      return {-128.0, 127.0, 1.0, true, 0};
+    case FieldKind::UInt8:
+    case FieldKind::Byte:
+    case FieldKind::Char:
+      return {0.0, 255.0, 1.0, true, 0};
+    case FieldKind::Int16:
+    case FieldKind::Int32:
+    case FieldKind::Int64:
+      return {-1000.0, 1000.0, 1.0, true, 0};
+    case FieldKind::UInt16:
+    case FieldKind::UInt32:
+    case FieldKind::UInt64:
+    case FieldKind::WChar:
+      return {0.0, 1000.0, 1.0, true, 0};
+    default:
+      return {-100.0, 100.0, 0.1, false, 2};
+  }
+}
+
+NumberSpec keyboard_free_number_spec(const FieldDescription & field)
+{
+  NumberSpec spec = keyboard_free_number_spec(field.kind);
+  const bool own_range = field.min && field.max && *field.min < *field.max;
+  if (own_range) {
+    spec.min = *field.min;
+    spec.max = *field.max;
+  }
+  const double span = spec.max - spec.min;
+  if (field.step && *field.step > 0.0) {
+    spec.step = *field.step;
+  } else if (own_range && !spec.integer && span / spec.step < 20.0) {
+    spec.step = span / 100.0;  // a small own range wants a finer step than the kind's
+  }
+  if (span / spec.step > kMaxSliderSteps) {
+    spec.step = spec.integer ? std::ceil(span / kMaxSliderSteps) : span / 1000.0;
+  }
+  if (!spec.integer) {
+    spec.precision = std::max(spec.precision, decimals_of(spec.step));
+  }
+  return spec;
+}
+
+qar_ui_model::Widget keyboard_free_number_widget(
+  const std::string & id, const std::string & binding, const std::string & label,
+  const NumberSpec & spec)
+{
+  Widget slider = qar_ui_model::widgets::slider(id, binding, label, spec.min, spec.max);
+  slider.with_step(spec.step).with_precision(spec.integer ? 0 : spec.precision);
+  slider.with_integer(spec.integer).with_typed_entry(false);
+  slider.with_editable(true).with_action(ar_actions::kSetField);
+  return slider;
 }
 
 const qar_ui_model::MessageDescription * PanelGenerationRequest::primary() const
@@ -240,6 +542,20 @@ qar_ui_model::MessageDescriptionPtr make_document_schema(const PanelGenerationRe
     request.entity.type_name);
   builder.description(request.entity.name);
 
+  // The frames a picker lists. Only a page that can set a frame has the section.
+  const MessageDescription * settable = nullptr;
+  switch (request.entity.kind) {
+    case RosEntityKind::Topic:
+      settable = request.writable ? request.message.get() : nullptr;
+      break;
+    case RosEntityKind::Service:
+      settable = request.service.request.get();
+      break;
+    case RosEntityKind::Action:
+      settable = request.action.goal.get();
+      break;
+  }
+
   switch (request.entity.kind) {
     case RosEntityKind::Topic:
       if (request.message) {
@@ -271,6 +587,21 @@ qar_ui_model::MessageDescriptionPtr make_document_schema(const PanelGenerationRe
       builder.field(
         FieldDescription::primitive(ar_doc::kStatus, FieldKind::String).with_label("Goal status"));
       break;
+  }
+  const bool has_frames = settable != nullptr && has_frame_field(*settable);
+  if (has_frames || !request.auto_send_label.empty() || !request.jog.empty()) {
+    MessageDescriptionBuilder options("qar_ar_panel/options");
+    if (has_frames) {
+      options.field(
+        FieldDescription::primitive(ar_doc::kFrames, FieldKind::String).unbounded_array());
+    }
+    if (!request.auto_send_label.empty()) {
+      options.field(FieldDescription::primitive(ar_doc::kAutoSend, FieldKind::Bool));
+    }
+    if (!request.jog.empty()) {
+      options.field(FieldDescription::primitive(ar_doc::kJogSpeed, FieldKind::String));
+    }
+    builder.field(FieldDescription::nested(ar_doc::kOptions, options.build()));
   }
   return builder.build();
 }
@@ -328,6 +659,10 @@ bool GenericFormTemplate::build(
     const std::string section_id = panel_id + "." + spec.key;
     Widget section = qar_ui_model::widgets::section(section_id, spec.title);
     fields.append(section, section_id, spec.key, *spec.description, spec.writable, 0);
+    if (section.children.empty() && is_placeholder_message(*spec.description)) {
+      section.add(qar_ui_model::widgets::label(
+        section_id + ".none", "No fields: the message itself is the event."));
+    }
     if (fields.truncated) {
       section.add(
         qar_ui_model::widgets::json_inspector(section_id + ".raw", spec.key)
@@ -432,16 +767,30 @@ PanelGenerationResult PanelTemplateRegistry::generate(
     return result;
   }
   result.template_name = tmpl->name();
-  result.document_schema = make_document_schema(request);
+  // The switch for a message that the page sends by itself: the template says whether and how it
+  // is called, the schema holds its value, and the page shows it first.
+  PanelGenerationRequest asked = request;
+  asked.auto_send_label = tmpl->auto_send_label(request);
+  result.auto_send_label = asked.auto_send_label;
+  asked.jog = tmpl->jog_table(request);
+  result.jog = asked.jog;
+  result.document_schema = make_document_schema(asked);
   if (!result.document_schema) {
     result.error = "could not build the document schema for " + request.entity.name;
     return result;
   }
-  if (!tmpl->build(request, *result.document_schema, result.model, result.error)) {
+  if (!tmpl->build(asked, *result.document_schema, result.model, result.error)) {
     if (result.error.empty()) {
       result.error = "template '" + result.template_name + "' produced no model";
     }
     return result;
+  }
+  if (!asked.auto_send_label.empty()) {
+    Widget auto_send = qar_ui_model::widgets::toggle(
+      result.model.root.id + "." + ar_doc::kAutoSend,
+      std::string(ar_doc::kOptions) + "." + ar_doc::kAutoSend, asked.auto_send_label);
+    auto_send.with_editable(true).with_action(ar_actions::kSetField);
+    result.model.root.children.insert(result.model.root.children.begin(), std::move(auto_send));
   }
 
   // Validated against the schema here rather than at add_panel: a binding that

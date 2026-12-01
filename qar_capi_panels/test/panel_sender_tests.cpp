@@ -229,6 +229,62 @@ TEST(PanelSender, ThePanelInputIsSubscribedOnTheOwnerThreadAndEndedBeforeTheClos
   adapter.reset();
 }
 
+TEST(PanelSender, TheRuntimeRecordLineCarriesThePoseTheRuntimeHolds)
+{
+  Harness h;
+  h.start();
+  ASSERT_TRUE(h.connect_and_run());
+  auto input = std::make_shared<qar_capi_panels::QarCApiPanelInputSource>(h.owner().session());
+  qar_capi_panels::QarCApiPanelSenderFactory factory(&h.owner(), input);
+  auto adapter = factory.create_panel_sender(stream_desc("dock"));
+  ASSERT_NE(adapter, nullptr);
+  std::vector<PanelOpResult> results;
+  ASSERT_TRUE(drain_until(*adapter, results, [](const std::vector<PanelOpResult> & r) {
+        return has_result(r, PanelOpResult::Op::Create);
+      }));
+
+  // QarOS reports the panel; then the pose it holds moves (a pose update, the operator) and the
+  // panel is reported again: the second line is a change of the record that only the pose made.
+  const std::string panel_name = stream_desc("dock").common_name;
+  std::vector<seam::PanelPointerSample> samples;
+  testing::internal::CaptureStderr();
+  h.fake().deliver_panel_state(panel_name, QAR_GUI_PANEL_STATE_VISIBLE);
+  input->drain(samples);
+  QarPose moved{};
+  moved.orientation.y = -0.087f;
+  moved.orientation.w = 0.996f;
+  moved.position.x = -1.80f;
+  moved.position.y = 0.46f;
+  moved.position.z = -1.25f;
+  ASSERT_TRUE(h.fake().set_panel_pose(panel_name, moved));
+  h.fake().deliver_panel_state(panel_name, QAR_GUI_PANEL_STATE_VISIBLE);
+  input->drain(samples);
+  moved.position.y = 0.461f;  // less than a centimetre: no new line
+  moved.orientation.y = -0.0871f;  // less than 0.005 of a component: no new line
+  ASSERT_TRUE(h.fake().set_panel_pose(panel_name, moved));
+  h.fake().deliver_panel_state(panel_name, QAR_GUI_PANEL_STATE_VISIBLE);
+  input->drain(samples);
+  moved.orientation.y = -0.174f;  // a tilt of ten degrees: the orientation alone is a change
+  moved.orientation.w = 0.985f;
+  ASSERT_TRUE(h.fake().set_panel_pose(panel_name, moved));
+  h.fake().deliver_panel_state(panel_name, QAR_GUI_PANEL_STATE_VISIBLE);
+  input->drain(samples);
+  const std::string log = testing::internal::GetCapturedStderr();
+
+  EXPECT_NE(log.find("panel 'dock' runtime record #1:"), std::string::npos) << log;
+  EXPECT_NE(log.find(" pose=(0.00, 0.00, 0.00) q=("), std::string::npos) << log;
+  EXPECT_NE(log.find("panel 'dock' runtime record #2:"), std::string::npos) << log;
+  EXPECT_NE(log.find(" pose=(-1.80, 0.46, -1.25) q=(0.000, -0.087, 0.000, 0.996)\n"),
+    std::string::npos) << log;
+  EXPECT_NE(log.find("panel 'dock' runtime record #3:"), std::string::npos) << log;
+  EXPECT_NE(log.find(" pose=(-1.80, 0.46, -1.25) q=(0.000, -0.174, 0.000, 0.985)\n"),
+    std::string::npos) << log;
+  EXPECT_EQ(log.find("panel 'dock' runtime record #4:"), std::string::npos) << log;
+  adapter->close(false);
+  ASSERT_TRUE(wait_until([&h] { return h.fake().live_video_senders() == 0; }));
+  adapter.reset();
+}
+
 // ---------------------------------------------------------------------------------------------
 // T9: a resize swaps the stream of the same panel
 // ---------------------------------------------------------------------------------------------
@@ -405,6 +461,46 @@ TEST(PanelSender, OfSeveralPlacementsWhileTheThreadIsBusyOnlyTheLastIsApplied)
   EXPECT_FLOAT_EQ(h.fake().panels()[0].size.width_meters, 0.5f);
 }
 
+TEST(PanelSender, PoseOnlyPlacementsMakeNoResizeAndANewSizeMakesOne)
+{
+  Harness h;
+  h.start();
+  ASSERT_TRUE(h.connect_and_run());
+  qar_capi_panels::QarCApiPanelSenderFactory factory(&h.owner());
+  const seam::PanelDesc desc = stream_desc("dock");
+  auto adapter = factory.create_panel_sender(desc);
+  ASSERT_NE(adapter, nullptr);
+  std::vector<PanelOpResult> results;
+  ASSERT_TRUE(drain_until(*adapter, results, [](const std::vector<PanelOpResult> & r) {
+        return has_result(r, PanelOpResult::Op::Create);
+      }));
+  ASSERT_TRUE(owner_caught_up(h));
+  const int sizes_before = h.fake().count("gui_panels_change_size");
+  const int poses_before = h.fake().count("gui_panels_update_pose");
+
+  // Five steps of a motion, each served before the next is asked for.
+  seam::PanelPlacement placement = desc.placement;
+  for (int step = 1; step <= 5; ++step) {
+    placement.pose.position.x = 0.1f * static_cast<float>(step);
+    ASSERT_TRUE(adapter->set_placement(placement));
+    ASSERT_TRUE(owner_caught_up(h));
+  }
+  EXPECT_EQ(h.fake().count("gui_panels_update_pose") - poses_before, 5);
+  EXPECT_EQ(h.fake().count("gui_panels_change_size") - sizes_before, 0) << "a move resizes nothing";
+  EXPECT_FLOAT_EQ(h.fake().panels()[0].pose.position.x, 0.5f);
+
+  placement.size = seam::PanelSize{0.8f, 0.6f, 1.0f};
+  ASSERT_TRUE(adapter->set_placement(placement));
+  ASSERT_TRUE(owner_caught_up(h));
+  EXPECT_EQ(h.fake().count("gui_panels_change_size") - sizes_before, 1);
+  EXPECT_FLOAT_EQ(h.fake().panels()[0].size.width_meters, 0.8f);
+
+  placement.pose.position.x = 0.9f;
+  ASSERT_TRUE(adapter->set_placement(placement));
+  ASSERT_TRUE(owner_caught_up(h));
+  EXPECT_EQ(h.fake().count("gui_panels_change_size") - sizes_before, 1)
+    << "the size applied last is the one compared";
+}
 // ---------------------------------------------------------------------------------------------
 // A reattach that fails midway leaves the panel of the earlier session alone
 // ---------------------------------------------------------------------------------------------

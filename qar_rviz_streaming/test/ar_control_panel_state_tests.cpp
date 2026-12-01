@@ -1,12 +1,12 @@
 // Copyright 2026 QuaternAR
 // SPDX-License-Identifier: MIT
 //
-// What the AR control page shows: snapshot -> slots -> document -> only the changed paths.
-// Pure C++17: no session, no ROS graph, no Qt.
+// What the AR control page shows: the snapshot of the desktop and the view of one person become
+// the data document of the page, and only the paths that changed are sent.
 
 #include "qar_rviz_streaming/ar_control_panel_state.hpp"
 
-#include <algorithm>
+#include <chrono>
 #include <set>
 #include <string>
 #include <vector>
@@ -19,1361 +19,1525 @@ namespace
 {
 
 using qar_rviz_streaming::ArControlPanelState;
+using qar_rviz_streaming::ArControlPanelView;
 using qar_rviz_streaming::ArPickMode;
 using qar_rviz_streaming::ConnectionState;
+using qar_rviz_streaming::ControlList;
+using qar_rviz_streaming::ControlPanelListEntry;
 using qar_rviz_streaming::ControlPanelPanelEntry;
+using qar_rviz_streaming::ControlPanelRvizToolEntry;
 using qar_rviz_streaming::ControlPanelSnapshot;
-using qar_rviz_streaming::ControlPanelToolEntry;
+using qar_rviz_streaming::ControlTab;
 using qar_rviz_streaming::PanelArState;
+using qar_rviz_streaming::ToolView;
+using qar_rviz_streaming::TopicsFilter;
 using qar_ui_model::PatchEntry;
 using qar_ui_model::UiValue;
 namespace ac = qar_rviz_streaming::ar_control;
+using Clock = std::chrono::steady_clock;
 
-ControlPanelPanelEntry panel(
-  const std::string & key, const std::string & name, PanelArState state = PanelArState::Off)
+const Clock::time_point kT0 = Clock::time_point{} + std::chrono::seconds(100);
+
+Clock::time_point after(int ms)
+{
+  return kT0 + std::chrono::milliseconds(ms);
+}
+
+ControlPanelSnapshot live()
+{
+  ControlPanelSnapshot s;
+  s.connection = ConnectionState::Live;
+  return s;
+}
+
+ControlPanelPanelEntry panel(const std::string & key, const std::string & name,
+  PanelArState state = PanelArState::Streaming, const std::string & size = "")
 {
   ControlPanelPanelEntry entry;
   entry.key = key;
   entry.name = name;
   entry.state = state;
+  entry.size_text = size;
   return entry;
 }
 
-ControlPanelToolEntry tool(const std::string & id, const std::string & name, bool in_ar = true)
+std::vector<ControlPanelRvizToolEntry> default_tools()
 {
-  ControlPanelToolEntry entry;
-  entry.panel_id = id;
-  entry.name = name;
-  entry.in_ar = in_ar;
-  return entry;
+  return {
+    {"rviz_default_plugins/Interact", "Interact"},
+    {"rviz_default_plugins/MoveCamera", "Move Camera"},
+    {"rviz_default_plugins/Select", "Select"},
+    {"rviz_default_plugins/FocusCamera", "Focus Camera"},
+    {"rviz_default_plugins/Measure", "Measure"},
+    {"rviz_default_plugins/SetInitialPose", "2D Pose Estimate"},
+    {"rviz_default_plugins/SetGoal", "2D Goal Pose"},
+    {"rviz_default_plugins/PublishPoint", "Publish Point"}};
 }
 
-/// The value at @p path of @p document, or a null value when there is none.
-UiValue value_at(const UiValue & document, const std::string & path)
+const UiValue * at(const UiValue & document, const std::string & path)
 {
   qar_ui_model::FieldPath parsed;
   std::string error;
   EXPECT_TRUE(qar_ui_model::FieldPath::parse(path, parsed, error)) << path << ": " << error;
-  const UiValue * found = qar_ui_model::get_path(document, parsed);
-  EXPECT_NE(found, nullptr) << "no value at " << path;
-  return found != nullptr ? *found : UiValue();
+  return qar_ui_model::get_path(document, parsed);
 }
 
-std::vector<std::string> paths_of(const std::vector<PatchEntry> & patch)
+/// The value of @p path in @p document, or null when it is absent.
+UiValue value_of(const ArControlPanelState & state, const std::string & path)
 {
-  std::vector<std::string> paths;
-  for (const PatchEntry & entry : patch) {
-    paths.push_back(entry.path);
-  }
-  return paths;
+  const UiValue * v = at(state.document(), path);
+  EXPECT_NE(v, nullptr) << path;
+  return v != nullptr ? *v : UiValue();
 }
 
-const UiValue * find_entry(const std::vector<PatchEntry> & patch, const std::string & path)
+bool changed(const std::vector<PatchEntry> & patch, const std::string & path)
 {
   for (const PatchEntry & entry : patch) {
     if (entry.path == path) {
-      return &entry.value;
+      return true;
     }
   }
-  return nullptr;
+  return false;
 }
 
-std::vector<std::string> sorted(std::vector<std::string> words)
+std::size_t leaf_count(const UiValue & value)
 {
-  std::sort(words.begin(), words.end());
-  return words;
-}
-
-std::string caption_of(const ControlPanelSnapshot & snapshot)
-{
-  return qar_rviz_streaming::pick_caption(snapshot);
-}
-
-/// A snapshot of a QarOS session, the connection whose page lists the panels and tools of the
-/// desktop. A default snapshot is offline, and an offline page lists nothing.
-ControlPanelSnapshot live_snapshot()
-{
-  ControlPanelSnapshot snapshot;
-  snapshot.connection = ConnectionState::Live;
-  return snapshot;
-}
-
-const char * const kNoSessionLine = "AR panels and tools are switched in a live QarOS session";
-
-/// The overflow line of the page for @p count entries without a slot.
-std::string more_line(int count)
-{
-  return "... and " + std::to_string(count) + " more: switch them on the desktop";
+  if (!value.is_object()) {
+    return 1;
+  }
+  std::size_t n = 0;
+  for (const qar_ui_model::UiObjectEntry & entry : value.entries()) {
+    n += leaf_count(entry.value);
+  }
+  return n;
 }
 
 }  // namespace
 
-TEST(ArControlPanelState, FirstUpdatePublishesEverything)
+TEST(ArControlPanelState, TheFirstUpdatePublishesEveryPathOnceAndAnUnchangedOneNothing)
 {
   ArControlPanelState state;
-  EXPECT_TRUE(state.document().is_null()) << "no document before the first update";
-
-  const std::vector<PatchEntry> first = state.update(ControlPanelSnapshot{});
-  // 3 status + 2 pick + 2 topic + 4 x 3 topic switch + 2 more topics + the Qt panel size + 16 x 3
-  // panel + 8 x 3 tool + 4 more.
-  EXPECT_EQ(first.size(), 98u);
-  const std::vector<std::string> paths = paths_of(first);
-  EXPECT_EQ(std::set<std::string>(paths.begin(), paths.end()).size(), paths.size())
-    << "a path once";
-  for (const char * path : {ac::kPathConnection, ac::kPathPeers, ac::kPathError, ac::kPathPickMode,
-      ac::kPathPickCaption, ac::kPathMorePanels, ac::kPathMorePanelsShow, ac::kPathMoreTools,
-      ac::kPathMoreToolsShow})
-  {
-    EXPECT_NE(find_entry(first, path), nullptr) << path;
+  const std::vector<PatchEntry> first = state.update(live(), ArControlPanelView{}, kT0);
+  EXPECT_EQ(first.size(), leaf_count(state.document()));
+  EXPECT_GT(first.size(), 150u);
+  std::set<std::string> unique;
+  for (const PatchEntry & entry : first) {
+    EXPECT_TRUE(unique.insert(entry.path).second) << entry.path << " twice";
   }
-  for (std::size_t slot = 0; slot < ac::kPanelSlots; ++slot) {
-    for (const char * field : {"show", "title", "on"}) {
-      EXPECT_NE(find_entry(first, ac::panel_path(slot, field)), nullptr) << slot << field;
-    }
-  }
-  for (std::size_t slot = 0; slot < ac::kToolSlots; ++slot) {
-    for (const char * field : {"show", "title", "on"}) {
-      EXPECT_NE(find_entry(first, ac::tool_path(slot, field)), nullptr) << slot << field;
-    }
-  }
-
-  // The empty snapshot: offline, no peers, no error, nothing armed, every slot hidden, and the
-  // line that says why there are no switches.
-  EXPECT_EQ(*find_entry(first, "status.connection"), UiValue("offline"));
-  EXPECT_EQ(*find_entry(first, "status.peers"), UiValue(0));
-  EXPECT_EQ(*find_entry(first, "status.error"), UiValue("none"));
-  EXPECT_EQ(*find_entry(first, "pick.mode"), UiValue("off"));
-  EXPECT_EQ(
-    *find_entry(first, "pick.caption"), UiValue("Choose Point or Nav goal, then aim in the scene"));
-  EXPECT_EQ(*find_entry(first, "panels.s0.show"), UiValue(false));
-  EXPECT_TRUE(find_entry(first, "panels.s0.title")->is_null());
-  EXPECT_EQ(*find_entry(first, "panels.s5.on"), UiValue(false));
-  EXPECT_EQ(*find_entry(first, "tools.s3.show"), UiValue(false));
-  EXPECT_TRUE(find_entry(first, "tools.s3.title")->is_null());
-  EXPECT_EQ(*find_entry(first, "tools.s3.on"), UiValue(false));
-  EXPECT_EQ(*find_entry(first, "more.panels"), UiValue(kNoSessionLine));
-  EXPECT_EQ(*find_entry(first, "more.panels_show"), UiValue(true));
-  EXPECT_EQ(*find_entry(first, "more.tools"), UiValue(""));
-  EXPECT_EQ(*find_entry(first, "more.tools_show"), UiValue(false));
-  EXPECT_EQ(*find_entry(first, "more.topics"), UiValue(""));
-  EXPECT_EQ(*find_entry(first, "more.topics_show"), UiValue(false));
-  EXPECT_EQ(*find_entry(first, "settings.ar_copy_size"), UiValue("enlarged"));
-
-  // That document is the one the page starts from, path by path; so is a document that the
-  // patch builds from the initial one.
-  EXPECT_EQ(state.document(), qar_rviz_streaming::make_ar_control_initial_document());
-  qar_ui_model::UiValue session = qar_rviz_streaming::make_ar_control_initial_document();
-  qar_ui_model::DataBody body;
-  body.patch = first;
-  std::string error;
-  ASSERT_TRUE(qar_ui_model::apply_patch(session, body, error)) << error;
-  EXPECT_EQ(session, state.document());
-
-  // A state that is not the empty one also publishes every path on its first update.
-  ControlPanelSnapshot busy;
-  busy.connection = ConnectionState::Live;
-  busy.peers = 2;
-  busy.panels = {panel("dock:Views", "Views", PanelArState::Streaming)};
-  busy.tools = {tool("tool.a", "Speed")};
-  ArControlPanelState other;
-  EXPECT_EQ(other.update(busy).size(), 98u);
+  EXPECT_TRUE(state.update(live(), ArControlPanelView{}, after(250)).empty());
+  EXPECT_TRUE(state.update(live(), ArControlPanelView{}, after(500)).empty());
 }
 
-TEST(ArControlPanelState, ResyncReplacesTheWholeDocument)
+TEST(ArControlPanelState, AResyncPatchReplacesTheWholeDocument)
 {
   ArControlPanelState state;
-  EXPECT_TRUE(state.resync_patch().empty()) << "nothing to say before the first update";
-
-  ControlPanelSnapshot snapshot;
-  snapshot.connection = ConnectionState::Live;
-  snapshot.panels = {panel("dock:Views", "Views", PanelArState::Off)};
-  const std::vector<PatchEntry> first = state.update(snapshot);
-
-  // The page, after the operator tapped the switch of "Views": the page writes the value into
-  // its own copy of the document at once.
-  UiValue page = qar_rviz_streaming::make_ar_control_initial_document();
-  qar_ui_model::DataBody body;
-  body.patch = first;
-  std::string error;
-  ASSERT_TRUE(qar_ui_model::apply_patch(page, body, error)) << error;
-  qar_ui_model::FieldPath on_path;
-  ASSERT_TRUE(qar_ui_model::FieldPath::parse("panels.s0.on", on_path, error)) << error;
-  ASSERT_TRUE(qar_ui_model::set_path(page, on_path, UiValue(true), error)) << error;
-  EXPECT_NE(page, state.document());
-
-  // The host refused the command, so the snapshot has not changed and nothing is published ...
-  EXPECT_TRUE(state.update(snapshot).empty());
-  // ... which is why the host sends the whole document: it puts the true value back.
+  EXPECT_TRUE(state.resync_patch().empty()) << "nothing to send before the first update";
+  state.update(live(), ArControlPanelView{}, kT0);
   const std::vector<PatchEntry> resync = state.resync_patch();
   ASSERT_EQ(resync.size(), 1u);
-  EXPECT_EQ(resync[0].path, "");
+  EXPECT_TRUE(resync[0].path.empty());
   EXPECT_EQ(resync[0].value, state.document());
-  body.patch = resync;
-  ASSERT_TRUE(qar_ui_model::apply_patch(page, body, error)) << error;
-  EXPECT_EQ(page, state.document());
-  EXPECT_EQ(value_at(page, "panels.s0.on"), UiValue(false));
 }
 
-TEST(ArControlPanelState, UnchangedSnapshotPublishesNothing)
-{
-  ControlPanelSnapshot snapshot;
-  snapshot.connection = ConnectionState::Live;
-  snapshot.peers = 1;
-  snapshot.panels = {
-    panel("dock:Views", "Views", PanelArState::Streaming), panel("video:/cam", "Video /cam")};
-  snapshot.tools = {tool("tool.a", "Speed")};
-  ArControlPanelState state;
-  state.update(snapshot);
-  EXPECT_TRUE(state.update(snapshot).empty());
-  EXPECT_TRUE(state.update(snapshot).empty());
-  const UiValue before = state.document();
-
-  // One change gives one path.
-  snapshot.peers = 2;
-  EXPECT_EQ(paths_of(state.update(snapshot)), (std::vector<std::string>{"status.peers"}));
-  snapshot.last_error = "AR panel: could not hide 'Views' in AR";
-  const std::vector<PatchEntry> error_patch = state.update(snapshot);
-  ASSERT_EQ(error_patch.size(), 1u);
-  EXPECT_EQ(error_patch[0].path, "status.error");
-  EXPECT_EQ(error_patch[0].value, UiValue("AR panel: could not hide 'Views' in AR"));
-  snapshot.last_error.clear();
-  EXPECT_EQ(*find_entry(state.update(snapshot), "status.error"), UiValue("none"));
-  snapshot.peers = 1;
-  state.update(snapshot);
-  EXPECT_EQ(state.document(), before);
-
-  // A change of the pick state moves the mode and the caption together.
-  snapshot.pick_mode = ArPickMode::Point;
-  EXPECT_EQ(
-    sorted(paths_of(state.update(snapshot))),
-    (std::vector<std::string>{"pick.caption", "pick.mode"}));
-  // A change inside one slot touches only that slot's paths.
-  snapshot.panels[1].state = PanelArState::Streaming;
-  EXPECT_EQ(
-    sorted(paths_of(state.update(snapshot))),
-    (std::vector<std::string>{"panels.s1.on"}));
-  snapshot.panels[1].state = PanelArState::Hidden;
-  EXPECT_EQ(
-    sorted(paths_of(state.update(snapshot))),
-    (std::vector<std::string>{"panels.s1.on"}));
-  snapshot.tools[0].in_ar = false;
-  EXPECT_EQ(paths_of(state.update(snapshot)), (std::vector<std::string>{"tools.s0.title"}));
-  // A tool's switch is its own path, as a panel's is.
-  snapshot.tools[0].on = true;
-  EXPECT_EQ(paths_of(state.update(snapshot)), (std::vector<std::string>{"tools.s0.on"}));
-  snapshot.tools[0].on = false;
-  EXPECT_EQ(paths_of(state.update(snapshot)), (std::vector<std::string>{"tools.s0.on"}));
-}
-
-TEST(ArControlPanelState, SlotsStayStableWhenEntriesComeAndGo)
+TEST(ArControlPanelState, TheWrapperUpdatesTheDefaultViewForTheHost)
 {
   ArControlPanelState state;
-  ControlPanelSnapshot snapshot = live_snapshot();
-  snapshot.panels = {panel("a", "Alpha"), panel("b", "Bravo"), panel("c", "Charlie")};
-  snapshot.tools = {tool("t1", "One"), tool("t2", "Two")};
-  state.update(snapshot);
-  EXPECT_EQ(state.panel_key(0), "a");
-  EXPECT_EQ(state.panel_key(1), "b");
-  EXPECT_EQ(state.panel_key(2), "c");
-  EXPECT_EQ(state.panel_key(3), "");
-  EXPECT_EQ(state.panel_title(1), "Bravo");
-  EXPECT_EQ(state.tool_panel_id(0), "t1");
-  EXPECT_EQ(state.tool_panel_id(1), "t2");
-  EXPECT_EQ(state.tool_title(1), "Two");
-
-  // B goes: C keeps its slot and slot 1 becomes free (hidden, no title).
-  snapshot.panels = {panel("a", "Alpha"), panel("c", "Charlie")};
-  const std::vector<PatchEntry> gone = state.update(snapshot);
-  EXPECT_EQ(state.panel_key(1), "");
-  EXPECT_EQ(state.panel_key(2), "c");
-  EXPECT_EQ(state.panel_title(1), "");
-  EXPECT_EQ(
-    sorted(paths_of(gone)), (std::vector<std::string>{"panels.s1.show", "panels.s1.title"}));
-  EXPECT_EQ(value_at(state.document(), "panels.s1.show"), UiValue(false));
-  EXPECT_TRUE(value_at(state.document(), "panels.s1.title").is_null());
-  EXPECT_EQ(value_at(state.document(), "panels.s2.title"), UiValue("Charlie"));
-
-  // A new panel takes the lowest free slot, whatever its place in the list.
-  snapshot.panels = {panel("d", "Delta"), panel("a", "Alpha"), panel("c", "Charlie")};
-  state.update(snapshot);
-  EXPECT_EQ(state.panel_key(0), "a");
-  EXPECT_EQ(state.panel_key(1), "d");
-  EXPECT_EQ(state.panel_key(2), "c");
-
-  // A new order of the same panels moves nothing and sends nothing.
-  snapshot.panels = {panel("c", "Charlie"), panel("d", "Delta"), panel("a", "Alpha")};
-  EXPECT_TRUE(state.update(snapshot).empty());
-  EXPECT_EQ(state.panel_key(0), "a");
-  EXPECT_EQ(state.panel_key(2), "c");
-
-  // Two new panels at once take the two lowest free slots, in list order.
-  snapshot.panels = {panel("e", "Echo"), panel("a", "Alpha"), panel("f", "Foxtrot"),
-    panel("c", "Charlie"), panel("d", "Delta")};
-  state.update(snapshot);
-  EXPECT_EQ(state.panel_key(3), "e");
-  EXPECT_EQ(state.panel_key(4), "f");
-
-  // A panel that comes back is a new panel and takes the lowest free slot, not its old one.
-  snapshot.panels = {panel("a", "Alpha"), panel("c", "Charlie"), panel("d", "Delta")};
-  state.update(snapshot);
-  EXPECT_EQ(state.panel_key(3), "");
-  EXPECT_EQ(state.panel_key(4), "");
-  snapshot.panels.push_back(panel("f", "Foxtrot"));
-  state.update(snapshot);
-  EXPECT_EQ(state.panel_key(3), "f");
-
-  // The same holds for the tools. t1 leaves and t3 arrives in one update: t3 does not take the
-  // slot that t1 has just left (FreedSlotStaysEmptyForOneUpdate), it takes the next free one.
-  snapshot.tools = {tool("t2", "Two"), tool("t3", "Three")};
-  state.update(snapshot);
-  EXPECT_EQ(state.tool_panel_id(0), "") << "t1 left, so its slot stays empty for this update";
-  EXPECT_EQ(state.tool_panel_id(1), "t2");
-  EXPECT_EQ(state.tool_panel_id(2), "t3");
-  snapshot.tools.push_back(tool("t4", "Four"));
-  state.update(snapshot);
-  EXPECT_EQ(state.tool_panel_id(0), "t4") << "the slot that t1 left is free from the next update";
-
-  // An entry without a key has no slot, and a key listed twice has one.
-  ArControlPanelState odd;
-  ControlPanelSnapshot odd_snapshot = live_snapshot();
-  odd_snapshot.panels = {panel("", "Nameless"), panel("x", "First"), panel("x", "Second")};
-  odd.update(odd_snapshot);
-  EXPECT_EQ(odd.panel_key(0), "x");
-  EXPECT_EQ(odd.panel_key(1), "");
-  EXPECT_EQ(odd.panel_title(0), "First");
-  EXPECT_EQ(value_at(odd.document(), "more.panels_show"), UiValue(false));
-
-  // Out-of-range slots read as free.
-  EXPECT_EQ(state.panel_key(ac::kPanelSlots), "");
-  EXPECT_EQ(state.panel_key(1000), "");
-  EXPECT_EQ(state.tool_panel_id(ac::kToolSlots), "");
-  EXPECT_EQ(state.panel_title(ac::kPanelSlots), "");
-  EXPECT_EQ(state.tool_title(ac::kToolSlots), "");
+  ControlPanelSnapshot s = live();
+  s.panels = {panel("dock:A", "A")};
+  const std::vector<PatchEntry> patch = state.update(s);
+  EXPECT_FALSE(patch.empty());
+  EXPECT_EQ(value_of(state, ac::kPathViewTab), UiValue("panels"));
+  EXPECT_EQ(state.panel_key(0), "dock:A");
 }
 
-TEST(ArControlPanelState, FreedSlotStaysEmptyForOneUpdate)
+TEST(ArControlPanelState, TheViewIsWrittenIntoTheDocument)
 {
   ArControlPanelState state;
-  ControlPanelSnapshot snapshot = live_snapshot();
-  snapshot.panels = {panel("a", "Alpha"), panel("b", "Bravo"), panel("c", "Charlie")};
-  snapshot.tools = {tool("t1", "One"), tool("t2", "Two")};
-  state.update(snapshot);
+  ArControlPanelView view;
+  view.tab = ControlTab::Topics;
+  view.filter = TopicsFilter::Chosen;
+  view.group_path = {"/robot1"};
+  state.update(live(), view, kT0);
+  EXPECT_EQ(value_of(state, ac::kPathViewTab), UiValue("topics"));
+  EXPECT_EQ(value_of(state, ac::kPathViewTopicsLevel), UiValue("list"));
+  EXPECT_EQ(value_of(state, ac::kPathViewTopicsFilter), UiValue("chosen"));
+  EXPECT_EQ(value_of(state, ac::kPathViewToolsLevel), UiValue("grid"));
 
-  // b and t1 leave while d and t3 arrive, in one update. A tap that the page sent for panel
-  // slot 1 or tool slot 0 before it learned of this must not act on a newcomer, so the
-  // newcomers take the lowest slots that were free before the update, not the slots just left.
-  snapshot.panels = {panel("a", "Alpha"), panel("c", "Charlie"), panel("d", "Delta")};
-  snapshot.tools = {tool("t2", "Two"), tool("t3", "Three")};
-  const std::vector<PatchEntry> changed = state.update(snapshot);
-  EXPECT_EQ(state.panel_key(1), "");
-  EXPECT_EQ(state.panel_title(1), "");
-  EXPECT_EQ(state.panel_key(3), "d");
-  EXPECT_EQ(state.tool_panel_id(0), "");
-  EXPECT_EQ(state.tool_title(0), "");
-  EXPECT_EQ(state.tool_panel_id(2), "t3");
-  EXPECT_EQ(
-    sorted(paths_of(changed)),
-    (std::vector<std::string>{
-      "panels.s1.show", "panels.s1.title", "panels.s3.show", "panels.s3.title",
-      "tools.s0.show", "tools.s0.title", "tools.s2.show", "tools.s2.title"}));
-  EXPECT_EQ(value_at(state.document(), "panels.s1.show"), UiValue(false));
-  EXPECT_EQ(value_at(state.document(), "tools.s0.show"), UiValue(false));
-
-  // The same list again changes nothing: the freed slots are free now, and nobody waits for them.
-  EXPECT_TRUE(state.update(snapshot).empty());
-  EXPECT_EQ(state.panel_key(1), "");
-  EXPECT_EQ(state.tool_panel_id(0), "");
-
-  // The next newcomers take them, the lowest first.
-  snapshot.panels.push_back(panel("e", "Echo"));
-  snapshot.tools.push_back(tool("t4", "Four"));
-  const std::vector<PatchEntry> filled = state.update(snapshot);
-  EXPECT_EQ(state.panel_key(1), "e");
-  EXPECT_EQ(state.tool_panel_id(0), "t4");
-  EXPECT_EQ(
-    sorted(paths_of(filled)),
-    (std::vector<std::string>{
-      "panels.s1.show", "panels.s1.title", "tools.s0.show", "tools.s0.title"}));
-
-  // Every slot taken: the slot that a panel leaves is not given to the newcomer of the same
-  // update. The newcomer is counted in the "more" line until the next update places it.
-  ArControlPanelState full;
-  ControlPanelSnapshot crowd = live_snapshot();
-  for (std::size_t i = 0; i < ac::kPanelSlots; ++i) {
-    crowd.panels.push_back(panel("p" + std::to_string(i), "Panel " + std::to_string(i)));
-  }
-  full.update(crowd);
-  crowd.panels.erase(crowd.panels.begin() + 2);
-  crowd.panels.push_back(panel("pn", "Panel N"));
-  full.update(crowd);
-  EXPECT_EQ(full.panel_key(2), "");
-  EXPECT_EQ(value_at(full.document(), "panels.s2.show"), UiValue(false));
-  EXPECT_EQ(value_at(full.document(), "more.panels"), UiValue(more_line(1)));
-  EXPECT_EQ(value_at(full.document(), "more.panels_show"), UiValue(true));
-  full.update(crowd);
-  EXPECT_EQ(full.panel_key(2), "pn");
-  EXPECT_EQ(value_at(full.document(), "panels.s2.show"), UiValue(true));
-  EXPECT_EQ(value_at(full.document(), "panels.s2.title"), UiValue("Panel N"));
-  EXPECT_EQ(value_at(full.document(), "more.panels_show"), UiValue(false));
+  view.tab = ControlTab::Tools;
+  const std::vector<PatchEntry> patch = state.update(live(), view, after(50));
+  EXPECT_TRUE(changed(patch, ac::kPathViewTab));
+  EXPECT_FALSE(changed(patch, ac::kPathViewTopicsLevel));
+  EXPECT_EQ(patch.size(), 1u) << "only the tab moved";
 }
 
-TEST(ArControlPanelState, OverflowIsCounted)
+TEST(ArControlPanelState, ThePanelsFillTheSlotsOfThePageOnShowInListOrder)
 {
-  ControlPanelSnapshot snapshot = live_snapshot();
-  for (std::size_t i = 0; i < ac::kPanelSlots + 2; ++i) {
-    snapshot.panels.push_back(panel("p" + std::to_string(i), "Panel " + std::to_string(i)));
-  }
-  for (std::size_t i = 0; i < ac::kToolSlots + 2; ++i) {
-    snapshot.tools.push_back(tool("t" + std::to_string(i), "Tool " + std::to_string(i)));
+  ControlPanelSnapshot s = live();
+  for (int i = 0; i < 16; ++i) {
+    s.panels.push_back(panel("dock:P" + std::to_string(i), "Panel " + std::to_string(i)));
   }
   ArControlPanelState state;
-  state.update(snapshot);
+  ArControlPanelView view;
+  state.update(s, view, kT0);
   for (std::size_t slot = 0; slot < ac::kPanelSlots; ++slot) {
-    EXPECT_EQ(state.panel_key(slot), "p" + std::to_string(slot));
-    EXPECT_EQ(value_at(state.document(), ac::panel_path(slot, "show")), UiValue(true));
-  }
-  for (std::size_t slot = 0; slot < ac::kToolSlots; ++slot) {
-    EXPECT_EQ(state.tool_panel_id(slot), "t" + std::to_string(slot));
-  }
-  EXPECT_EQ(value_at(state.document(), "more.panels"), UiValue(more_line(2)));
-  EXPECT_EQ(value_at(state.document(), "more.panels_show"), UiValue(true));
-  EXPECT_EQ(value_at(state.document(), "more.tools"), UiValue(more_line(2)));
-  EXPECT_EQ(value_at(state.document(), "more.tools_show"), UiValue(true));
-
-  // Exactly as many as there are slots: no overflow.
-  snapshot.panels.resize(ac::kPanelSlots);
-  snapshot.tools.resize(ac::kToolSlots);
-  const std::vector<PatchEntry> fits = state.update(snapshot);
-  EXPECT_EQ(
-    sorted(paths_of(fits)),
-    (std::vector<std::string>{"more.panels", "more.panels_show", "more.tools", "more.tools_show"}));
-  EXPECT_EQ(value_at(state.document(), "more.panels_show"), UiValue(false));
-  EXPECT_EQ(value_at(state.document(), "more.panels"), UiValue(""));
-
-  // One more than the slots: the count is 1.
-  snapshot.panels.push_back(panel("pn", "Panel N"));
-  state.update(snapshot);
-  EXPECT_EQ(value_at(state.document(), "more.panels"), UiValue(more_line(1)));
-
-  // A listed panel that has a slot keeps it, even when it moves behind the others in the list;
-  // and when a slot frees up, the first panel without a slot takes it in the next update.
-  ControlPanelSnapshot crowded = live_snapshot();
-  for (std::size_t i = 0; i < ac::kPanelSlots + 2; ++i) {
-    crowded.panels.push_back(panel("q" + std::to_string(i), "Q" + std::to_string(i)));
-  }
-  ArControlPanelState second;
-  second.update(crowded);
-  std::reverse(crowded.panels.begin(), crowded.panels.end());
-  EXPECT_TRUE(second.update(crowded).empty()) << "the same panels in another order";
-  EXPECT_EQ(second.panel_key(0), "q0");
-  EXPECT_EQ(second.panel_key(5), "q5");
-  crowded.panels.erase(
-    std::remove_if(
-      crowded.panels.begin(), crowded.panels.end(),
-      [](const ControlPanelPanelEntry & e) {return e.key == "q1";}),
-    crowded.panels.end());
-  second.update(crowded);
-  // The slot of q1 stays empty in the update in which q1 left, so q17 and q16 are both still
-  // without a slot.
-  EXPECT_EQ(second.panel_key(1), "");
-  EXPECT_EQ(value_at(second.document(), "more.panels"), UiValue(more_line(2)));
-  second.update(crowded);
-  // Reversed list: q17 is the first panel without a slot, so it takes the freed slot 1.
-  EXPECT_EQ(second.panel_key(1), "q17");
-  EXPECT_EQ(value_at(second.document(), "more.panels"), UiValue(more_line(1)));
-}
-
-TEST(ArControlPanelState, SixteenPanelSlotsFillInOrder)
-{
-  EXPECT_EQ(ac::kPanelSlots, 16u);
-  ControlPanelSnapshot snapshot = live_snapshot();
-  for (std::size_t i = 0; i < 16; ++i) {
-    snapshot.panels.push_back(panel("p" + std::to_string(i), "Panel " + std::to_string(i)));
-  }
-  ArControlPanelState state;
-  state.update(snapshot);
-  for (std::size_t slot = 0; slot < 16; ++slot) {
-    EXPECT_EQ(state.panel_key(slot), "p" + std::to_string(slot)) << "slot " << slot;
+    EXPECT_EQ(state.panel_key(slot), "dock:P" + std::to_string(slot));
+    EXPECT_EQ(value_of(state, ac::panel_path(slot, "show")), UiValue(true));
     EXPECT_EQ(
-      value_at(state.document(), ac::panel_path(slot, "title")),
-      UiValue("Panel " + std::to_string(slot)));
-    EXPECT_EQ(value_at(state.document(), ac::panel_path(slot, "show")), UiValue(true));
+      value_of(state, ac::panel_path(slot, "title")), UiValue("Panel " + std::to_string(slot)));
   }
-  EXPECT_EQ(value_at(state.document(), "more.panels_show"), UiValue(false));
-  EXPECT_EQ(value_at(state.document(), "more.panels"), UiValue(""));
+  view.panels_page = 1;
+  state.update(s, view, after(50));
+  for (std::size_t slot = 0; slot < 6; ++slot) {
+    EXPECT_EQ(state.panel_key(slot), "dock:P" + std::to_string(10 + slot));
+    EXPECT_EQ(value_of(state, ac::panel_path(slot, "show")), UiValue(true));
+  }
+  for (std::size_t slot = 6; slot < ac::kPanelSlots; ++slot) {
+    EXPECT_TRUE(state.panel_key(slot).empty());
+    EXPECT_EQ(value_of(state, ac::panel_path(slot, "show")), UiValue(false));
+    EXPECT_TRUE(value_of(state, ac::panel_path(slot, "title")).is_null());
+  }
+  EXPECT_TRUE(state.panel_key(ac::kPanelSlots).empty()) << "a slot beyond the last is free";
+  EXPECT_EQ(state.panel_title(0), "Panel 10");
 }
 
-TEST(ArControlPanelState, TheSeventeenthPanelIsCountedInTheMoreLine)
+TEST(ArControlPanelState, APageBeyondTheEndIsReadAsTheLastPage)
 {
-  ControlPanelSnapshot snapshot = live_snapshot();
-  for (std::size_t i = 0; i < 17; ++i) {
-    snapshot.panels.push_back(panel("p" + std::to_string(i), "Panel " + std::to_string(i)));
+  ControlPanelSnapshot s = live();
+  for (int i = 0; i < 12; ++i) {
+    s.panels.push_back(panel("dock:P" + std::to_string(i), "Panel " + std::to_string(i)));
   }
   ArControlPanelState state;
-  state.update(snapshot);
-  EXPECT_EQ(state.panel_key(15), "p15");
-  EXPECT_EQ(value_at(state.document(), "more.panels"), UiValue(more_line(1)));
-  EXPECT_EQ(value_at(state.document(), "more.panels_show"), UiValue(true));
-  // The text names the desktop as the place to switch the rest.
+  ArControlPanelView view;
+  view.panels_page = 7;
+  state.update(s, view, kT0);
+  EXPECT_EQ(state.panel_key(0), "dock:P10");
+  EXPECT_EQ(value_of(state, ac::kPathFooterText), UiValue("11-12 of 12"));
+  EXPECT_EQ(value_of(state, ac::kPathFooterNextOn), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::kPathFooterPrevOn), UiValue(true));
+}
+
+TEST(ArControlPanelState, ATitleIsCutAtTwentyCharactersAndTheDetailHoldsTheSizeAndTheState)
+{
+  ControlPanelSnapshot s = live();
+  s.panels = {
+    panel("dock:A", "Tool Properties of the long kind", PanelArState::Streaming, "controls 2x"),
+    panel("dock:B", "Views", PanelArState::Starting, "2x"),
+    panel("dock:C", "Time", PanelArState::ClosedInAr, "native"),
+    panel("dock:D", "Help", PanelArState::Hidden, ""),
+    panel("dock:E", "Selection", PanelArState::Starting, ""),
+    panel(
+      "dock:F", "caf\xc3\xa9 caf\xc3\xa9 caf\xc3\xa9 caf\xc3\xa9 caf\xc3\xa9", PanelArState::Off,
+      "")};
+  ArControlPanelState state;
+  state.update(s, ArControlPanelView{}, kT0);
+  EXPECT_EQ(value_of(state, ac::panel_path(0, "title")), UiValue("Tool Properties of t..."));
+  EXPECT_EQ(value_of(state, ac::panel_path(0, "detail")), UiValue("controls 2x"));
+  EXPECT_EQ(value_of(state, ac::panel_path(1, "detail")), UiValue("2x - starting"));
+  EXPECT_EQ(value_of(state, ac::panel_path(2, "detail")), UiValue("native - closed in AR"));
+  EXPECT_EQ(value_of(state, ac::panel_path(3, "detail")), UiValue(""));
+  EXPECT_EQ(value_of(state, ac::panel_path(4, "detail")), UiValue("starting"));
+  // The cut counts characters and never splits one.
   EXPECT_EQ(
-    value_at(state.document(), "more.panels"),
-    UiValue("... and 1 more: switch them on the desktop"));
+    value_of(state, ac::panel_path(5, "title")).as_string(),
+    "caf\xc3\xa9 caf\xc3\xa9 caf\xc3\xa9 caf\xc3\xa9 ...");
+  // The plain name, for the texts of answers, is not cut at twenty.
+  EXPECT_EQ(state.panel_title(0), "Tool Properties of the long kind");
 }
 
-TEST(ArControlPanelState, EightToolSlots)
+TEST(ArControlPanelState, OnFollowsTheArStateOfThePanel)
 {
-  EXPECT_EQ(ac::kToolSlots, 8u);
-  ControlPanelSnapshot snapshot = live_snapshot();
-  for (std::size_t i = 0; i < 9; ++i) {
-    snapshot.tools.push_back(tool("t" + std::to_string(i), "Tool " + std::to_string(i)));
+  ControlPanelSnapshot s = live();
+  s.panels = {panel("a", "A", PanelArState::Off), panel("b", "B", PanelArState::Starting),
+    panel("c", "C", PanelArState::Streaming), panel("d", "D", PanelArState::Hidden),
+    panel("e", "E", PanelArState::ClosedInAr)};
+  ArControlPanelState state;
+  state.update(s, ArControlPanelView{}, kT0);
+  const bool expected[] = {false, true, true, false, false};
+  for (std::size_t slot = 0; slot < 5; ++slot) {
+    EXPECT_EQ(value_of(state, ac::panel_path(slot, "on")), UiValue(expected[slot])) << slot;
+  }
+  EXPECT_STREQ(qar_rviz_streaming::to_string(PanelArState::ClosedInAr), "closed_in_ar");
+  EXPECT_TRUE(qar_rviz_streaming::panel_state_is_on(PanelArState::Starting));
+  EXPECT_FALSE(qar_rviz_streaming::panel_state_is_on(PanelArState::Hidden));
+}
+
+TEST(ArControlPanelState, ThePanelsTabListsFortyPanelsAndCountsTheRest)
+{
+  ControlPanelSnapshot s = live();
+  for (int i = 0; i < 43; ++i) {
+    s.panels.push_back(panel("dock:P" + std::to_string(i), "P" + std::to_string(i)));
   }
   ArControlPanelState state;
-  state.update(snapshot);
-  for (std::size_t slot = 0; slot < 8; ++slot) {
-    EXPECT_EQ(state.tool_panel_id(slot), "t" + std::to_string(slot)) << "slot " << slot;
-    EXPECT_EQ(value_at(state.document(), ac::tool_path(slot, "show")), UiValue(true));
-  }
-  EXPECT_EQ(value_at(state.document(), "more.tools"), UiValue(more_line(1)));
-  EXPECT_EQ(value_at(state.document(), "more.tools_show"), UiValue(true));
+  ArControlPanelView view;
+  view.panels_page = 3;
+  state.update(s, view, kT0);
+  EXPECT_EQ(state.panel_key(0), "dock:P30");
+  EXPECT_EQ(state.panel_key(9), "dock:P39");
+  EXPECT_EQ(value_of(state, ac::kPathFooterShow), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::kPathFooterText), UiValue("31-40 of 40 (3 more on the desktop)"));
+  EXPECT_EQ(value_of(state, ac::kPathFooterNextOn), UiValue(false));
+  view.panels_page = 9;
+  state.update(s, view, after(50));
+  EXPECT_EQ(state.panel_key(0), "dock:P30") << "the page beyond the list is the last one";
 }
 
-TEST(ArControlPanelState, OnFollowsArState)
+TEST(ArControlPanelState, TheStandardDisplaysDockHasNoSwitchAndIsNotCounted)
 {
-  struct Case
-  {
-    PanelArState state;
-    bool on;
-    const char * word;
-  };
-  for (const Case & c : {Case{PanelArState::Off, false, "off"},
-      Case{PanelArState::Starting, true, "starting"},
-      Case{PanelArState::Streaming, true, "streaming"},
-      Case{PanelArState::Hidden, false, "hidden"},
-      Case{PanelArState::ClosedInAr, false, "closed_in_ar"}})
-  {
-    EXPECT_EQ(qar_rviz_streaming::panel_state_is_on(c.state), c.on) << c.word;
-    EXPECT_STREQ(qar_rviz_streaming::to_string(c.state), c.word);
-    ControlPanelSnapshot snapshot = live_snapshot();
-    snapshot.panels = {panel("k", "Panel", c.state)};
-    ArControlPanelState state;
-    state.update(snapshot);
-    EXPECT_EQ(value_at(state.document(), "panels.s0.on"), UiValue(c.on)) << c.word;
-    // The slot is shown whatever the state: a hidden panel is a switch that reads off.
-    EXPECT_EQ(value_at(state.document(), "panels.s0.show"), UiValue(true)) << c.word;
-  }
-
-  // The switch follows the state through updates, and only its path is sent.
-  ControlPanelSnapshot snapshot = live_snapshot();
-  snapshot.panels = {panel("k", "Panel", PanelArState::Starting)};
+  ControlPanelSnapshot s = live();
+  s.panels = {panel("dock:Displays", "Displays"), panel("dock:A", "A"),
+    panel("hidden_displays", "Displays (AR)")};
   ArControlPanelState state;
-  state.update(snapshot);
-  snapshot.panels[0].state = PanelArState::Streaming;
-  // Starting and streaming read the same switch; only the mark of the title goes.
-  EXPECT_EQ(paths_of(state.update(snapshot)), (std::vector<std::string>{"panels.s0.title"}));
-  snapshot.panels[0].state = PanelArState::Hidden;
-  const std::vector<PatchEntry> hidden = state.update(snapshot);
-  ASSERT_EQ(hidden.size(), 1u);
-  EXPECT_EQ(hidden[0].path, "panels.s0.on");
-  EXPECT_EQ(hidden[0].value, UiValue(false));
+  state.update(s, ArControlPanelView{}, kT0);
+  EXPECT_EQ(state.panel_key(0), "dock:A");
+  EXPECT_EQ(state.panel_key(1), "hidden_displays");
+  EXPECT_TRUE(state.panel_key(2).empty());
+  EXPECT_EQ(value_of(state, ac::kPathFooterShow), UiValue(false)) << "two entries: one page";
 }
 
-TEST(ArControlPanelState, ToolOnFollowsTheSnapshot)
+TEST(ArControlPanelState, ADuplicateAndAnEntryWithoutAKeyTakeNoSlot)
 {
-  // A tool slot carries its switch as a panel slot does: show, title and on, one path each.
-  ControlPanelSnapshot snapshot = live_snapshot();
-  snapshot.tools = {tool("t1", "Speed", true), tool("t2", "Pose", true)};
-  snapshot.tools[0].on = true;
+  ControlPanelSnapshot s = live();
+  s.panels = {panel("a", "A"), panel("a", "A again"), panel("", "nameless"), panel("b", "B")};
   ArControlPanelState state;
-  state.update(snapshot);
-  EXPECT_EQ(value_at(state.document(), "tools.s0.show"), UiValue(true));
-  EXPECT_EQ(value_at(state.document(), "tools.s0.on"), UiValue(true));
-  EXPECT_EQ(value_at(state.document(), "tools.s1.show"), UiValue(true));
-  EXPECT_EQ(value_at(state.document(), "tools.s1.on"), UiValue(false));
-  EXPECT_EQ(value_at(state.document(), "tools.s2.show"), UiValue(false));
-  EXPECT_EQ(value_at(state.document(), "tools.s2.on"), UiValue(false)) << "a free slot reads off";
-
-  // Off: only the switch moves. The tool stays listed, and so does its slot.
-  snapshot.tools[0].on = false;
-  const std::vector<PatchEntry> off = state.update(snapshot);
-  ASSERT_EQ(off.size(), 1u);
-  EXPECT_EQ(off[0].path, "tools.s0.on");
-  EXPECT_EQ(off[0].value, UiValue(false));
-  EXPECT_EQ(state.tool_panel_id(0), "t1");
-  EXPECT_EQ(value_at(state.document(), "tools.s0.show"), UiValue(true));
-  EXPECT_EQ(value_at(state.document(), "tools.s0.title"), UiValue("Speed"));
-
-  // On again.
-  snapshot.tools[0].on = true;
-  const std::vector<PatchEntry> on = state.update(snapshot);
-  ASSERT_EQ(on.size(), 1u);
-  EXPECT_EQ(on[0].path, "tools.s0.on");
-  EXPECT_EQ(on[0].value, UiValue(true));
-
-  // A tool that has no AR panel yet may still read on (the host asked for it): the title says
-  // pending, the switch says what the host says.
-  snapshot.tools[1].in_ar = false;
-  snapshot.tools[1].on = true;
-  EXPECT_EQ(
-    sorted(paths_of(state.update(snapshot))),
-    (std::vector<std::string>{"tools.s1.on", "tools.s1.title"}));
-  EXPECT_EQ(value_at(state.document(), "tools.s1.title"), UiValue("Pose (pending)"));
-
-  // The tool that leaves takes its switch down with its slot.
-  snapshot.tools.erase(snapshot.tools.begin());
-  EXPECT_EQ(
-    sorted(paths_of(state.update(snapshot))),
-    (std::vector<std::string>{"tools.s0.on", "tools.s0.show", "tools.s0.title"}));
-  EXPECT_EQ(value_at(state.document(), "tools.s0.on"), UiValue(false));
-  EXPECT_EQ(state.tool_panel_id(0), "");
-  EXPECT_EQ(state.tool_panel_id(1), "t2");
-}
-
-TEST(ArControlPanelState, NoLiveSessionListsNothing)
-{
-  // Without a QarOS session the switches have nothing to act on: the page lists no panel and no
-  // tool, whatever the desktop holds, and says so in the "more panels" line.
-  EXPECT_STREQ(ac::kLineNoLiveSession, kNoSessionLine);
-  for (const ConnectionState connection : {ConnectionState::Offline, ConnectionState::Preview}) {
-    ControlPanelSnapshot snapshot;
-    snapshot.connection = connection;
-    snapshot.panels = {panel("a", "Alpha", PanelArState::Streaming), panel("b", "Bravo"),
-      panel("c", "Charlie", PanelArState::Hidden)};
-    snapshot.tools = {tool("t1", "One", true), tool("t2", "Two", false)};
-    snapshot.tools[0].on = true;
-    const std::string word = qar_rviz_streaming::to_string(connection);
-
-    ArControlPanelState state;
-    const std::vector<PatchEntry> first = state.update(snapshot);
-    EXPECT_EQ(first.size(), 98u) << word;
-    EXPECT_EQ(value_at(state.document(), "status.connection"), UiValue(word));
-    for (std::size_t slot = 0; slot < ac::kPanelSlots; ++slot) {
-      EXPECT_EQ(value_at(state.document(), ac::panel_path(slot, "show")), UiValue(false)) << word;
-      EXPECT_TRUE(value_at(state.document(), ac::panel_path(slot, "title")).is_null()) << word;
-      EXPECT_EQ(value_at(state.document(), ac::panel_path(slot, "on")), UiValue(false)) << word;
-      EXPECT_EQ(state.panel_key(slot), "") << word;
-      EXPECT_EQ(state.panel_title(slot), "") << word;
-    }
-    for (std::size_t slot = 0; slot < ac::kToolSlots; ++slot) {
-      EXPECT_EQ(value_at(state.document(), ac::tool_path(slot, "show")), UiValue(false)) << word;
-      EXPECT_TRUE(value_at(state.document(), ac::tool_path(slot, "title")).is_null()) << word;
-      EXPECT_EQ(value_at(state.document(), ac::tool_path(slot, "on")), UiValue(false)) << word;
-      EXPECT_EQ(state.tool_panel_id(slot), "") << word;
-      EXPECT_EQ(state.tool_title(slot), "") << word;
-    }
-    EXPECT_EQ(value_at(state.document(), "more.panels"), UiValue(kNoSessionLine)) << word;
-    EXPECT_EQ(value_at(state.document(), "more.panels_show"), UiValue(true)) << word;
-    EXPECT_EQ(value_at(state.document(), "more.tools"), UiValue("")) << word;
-    EXPECT_EQ(value_at(state.document(), "more.tools_show"), UiValue(false)) << word;
-
-    // Nothing the desktop does changes the page while there is no session, even a list that is
-    // longer than the slots: the line is not an overflow count.
-    for (int i = 0; i < 8; ++i) {
-      snapshot.panels.push_back(panel("p" + std::to_string(i), "Panel"));
-      snapshot.tools.push_back(tool("q" + std::to_string(i), "Tool"));
-    }
-    snapshot.panels[0].state = PanelArState::Off;
-    EXPECT_TRUE(state.update(snapshot).empty()) << word;
-    EXPECT_EQ(value_at(state.document(), "more.panels"), UiValue(kNoSessionLine)) << word;
-    EXPECT_EQ(value_at(state.document(), "more.tools_show"), UiValue(false)) << word;
-  }
-}
-
-TEST(ArControlPanelState, ConnectingAndPausedStillListTheDesktop)
-{
-  // Only an offline desktop and a preview have no switches. A session that is coming up or
-  // paused lists the panels, and the host refuses a tap that it cannot carry out.
-  for (const ConnectionState connection :
-    {ConnectionState::Connecting, ConnectionState::Live, ConnectionState::Paused})
-  {
-    ControlPanelSnapshot snapshot;
-    snapshot.connection = connection;
-    snapshot.panels = {panel("a", "Alpha", PanelArState::Streaming), panel("b", "Bravo")};
-    snapshot.tools = {tool("t1", "One", true)};
-    ArControlPanelState state;
-    state.update(snapshot);
-    const std::string word = qar_rviz_streaming::to_string(connection);
-    EXPECT_EQ(state.panel_key(0), "a") << word;
-    EXPECT_EQ(state.panel_key(1), "b") << word;
-    EXPECT_EQ(state.tool_panel_id(0), "t1") << word;
-    EXPECT_EQ(value_at(state.document(), "panels.s0.show"), UiValue(true)) << word;
-    EXPECT_EQ(value_at(state.document(), "tools.s0.show"), UiValue(true)) << word;
-    EXPECT_EQ(value_at(state.document(), "more.panels"), UiValue("")) << word;
-    EXPECT_EQ(value_at(state.document(), "more.panels_show"), UiValue(false)) << word;
-  }
-}
-
-TEST(ArControlPanelState, BackToLiveTheSlotsReturn)
-{
-  ControlPanelSnapshot snapshot = live_snapshot();
-  snapshot.panels = {panel("a", "Alpha", PanelArState::Streaming),
-    panel("b", "Bravo", PanelArState::Hidden), panel("c", "Charlie")};
-  snapshot.tools = {tool("t1", "One", true), tool("t2", "Two", false)};
-  snapshot.tools[0].on = true;
-  ArControlPanelState state;
-  state.update(snapshot);
-  const UiValue live_document = state.document();
-  EXPECT_EQ(value_at(live_document, "panels.s0.title"), UiValue("Alpha"));
-  EXPECT_EQ(value_at(live_document, "tools.s0.on"), UiValue(true));
-  EXPECT_EQ(value_at(live_document, "more.panels_show"), UiValue(false));
-
-  // The session ends. Every slot that showed something is hidden and emptied, the line appears,
-  // and the connection word moves: 15 paths.
-  snapshot.connection = ConnectionState::Preview;
-  const std::vector<PatchEntry> gone = state.update(snapshot);
-  EXPECT_EQ(
-    sorted(paths_of(gone)),
-    (std::vector<std::string>{
-      "more.panels", "more.panels_show", "panels.s0.on", "panels.s0.show", "panels.s0.title",
-      "panels.s1.show", "panels.s1.title", "panels.s2.show", "panels.s2.title", "status.connection",
-      "tools.s0.on", "tools.s0.show", "tools.s0.title", "tools.s1.show", "tools.s1.title"}));
-  EXPECT_EQ(state.panel_key(0), "");
-  EXPECT_EQ(state.tool_panel_id(1), "");
-  EXPECT_EQ(value_at(state.document(), "more.panels"), UiValue(kNoSessionLine));
-  const UiValue preview_document = state.document();
-
-  // The session returns: the entries take their slots again, in the order of the lists, and the
-  // line goes. The page ends up with the document it had.
-  snapshot.connection = ConnectionState::Live;
-  const std::vector<PatchEntry> back = state.update(snapshot);
-  EXPECT_EQ(back.size(), gone.size());
+  state.update(s, ArControlPanelView{}, kT0);
   EXPECT_EQ(state.panel_key(0), "a");
   EXPECT_EQ(state.panel_key(1), "b");
-  EXPECT_EQ(state.panel_key(2), "c");
-  EXPECT_EQ(state.tool_panel_id(0), "t1");
-  EXPECT_EQ(state.tool_panel_id(1), "t2");
-  EXPECT_EQ(state.document(), live_document);
-  EXPECT_EQ(value_at(state.document(), "more.panels"), UiValue(""));
-  EXPECT_EQ(value_at(state.document(), "more.panels_show"), UiValue(false));
-
-  // A page that applies the two patches in turn is where the host's documents were.
-  UiValue page = live_document;
-  qar_ui_model::DataBody body;
-  std::string error;
-  body.patch = gone;
-  ASSERT_TRUE(qar_ui_model::apply_patch(page, body, error)) << error;
-  EXPECT_EQ(page, preview_document);
-  body.patch = back;
-  ASSERT_TRUE(qar_ui_model::apply_patch(page, body, error)) << error;
-  EXPECT_EQ(page, live_document);
+  EXPECT_TRUE(state.panel_key(2).empty());
+  EXPECT_EQ(state.panel_title(0), "A");
 }
 
-TEST(ArControlPanelState, TitlesMarkStartingAndClosedInAr)
+TEST(ArControlPanelState, WithoutAQarosSessionNoListHasASlotAndTheNoticeSaysWhy)
 {
-  using qar_rviz_streaming::panel_slot_title;
-  using qar_rviz_streaming::tool_slot_title;
-  EXPECT_EQ(panel_slot_title(panel("k", "Views")), "Views");
-  EXPECT_EQ(panel_slot_title(panel("k", "Views", PanelArState::Streaming)), "Views");
-  EXPECT_EQ(panel_slot_title(panel("k", "Views", PanelArState::Hidden)), "Views");
-  EXPECT_EQ(panel_slot_title(panel("k", "Views", PanelArState::Starting)), "Views (starting)");
-  EXPECT_EQ(
-    panel_slot_title(panel("k", "Views", PanelArState::ClosedInAr)), "Views (closed in AR)");
-  EXPECT_EQ(panel_slot_title(panel("dock:Views", "")), "dock:Views") << "no name: the key";
-
-  // A tool row is a switch, so its caption is the name of the tool; only a tool that has no AR
-  // panel yet is marked.
-  EXPECT_EQ(tool_slot_title(tool("t", "Speed", true)), "Speed");
-  EXPECT_EQ(tool_slot_title(tool("t", "Speed", false)), "Speed (pending)");
-  EXPECT_EQ(tool_slot_title(tool("tool.a", "", true)), "tool.a");
-
-  // The page gets the marked title; the texts of answers get the plain name.
-  ControlPanelSnapshot snapshot = live_snapshot();
-  snapshot.panels = {panel("a", "Views", PanelArState::Starting),
-    panel("b", "Displays (AR copy)", PanelArState::ClosedInAr)};
-  snapshot.tools = {tool("t1", "Speed", true), tool("t2", "Pose", false)};
-  ArControlPanelState state;
-  state.update(snapshot);
-  EXPECT_EQ(value_at(state.document(), "panels.s0.title"), UiValue("Views (starting)"));
-  EXPECT_EQ(
-    value_at(state.document(), "panels.s1.title"), UiValue("Displays (AR copy) (closed in AR)"));
-  EXPECT_EQ(state.panel_title(0), "Views");
-  EXPECT_EQ(state.panel_title(1), "Displays (AR copy)");
-  EXPECT_EQ(value_at(state.document(), "tools.s0.title"), UiValue("Speed"));
-  EXPECT_EQ(value_at(state.document(), "tools.s1.title"), UiValue("Pose (pending)"));
-  EXPECT_EQ(state.tool_title(0), "Speed");
-  EXPECT_EQ(state.tool_title(1), "Pose");
-
-  // The mark follows the state: starting becomes streaming, the title loses its mark.
-  snapshot.panels[0].state = PanelArState::Streaming;
-  const std::vector<PatchEntry> patch = state.update(snapshot);
-  ASSERT_EQ(patch.size(), 1u);
-  EXPECT_EQ(patch[0].path, "panels.s0.title");
-  EXPECT_EQ(patch[0].value, UiValue("Views"));
+  for (const ConnectionState connection : {ConnectionState::Offline, ConnectionState::Preview}) {
+    ControlPanelSnapshot s;
+    s.connection = connection;
+    s.panels = {panel("dock:A", "A")};
+    s.rviz_tools = default_tools();
+    s.topic_entries = {ControlPanelListEntry{"/g", "/g (1)", "", true, false}};
+    ArControlPanelState state;
+    state.update(s, ArControlPanelView{}, kT0);
+    EXPECT_EQ(value_of(state, ac::panel_path(0, "show")), UiValue(false));
+    EXPECT_TRUE(state.panel_key(0).empty());
+    EXPECT_EQ(value_of(state, ac::tool_path(0, "show")), UiValue(false));
+    EXPECT_TRUE(state.tool_class_id(0).empty());
+    EXPECT_EQ(value_of(state, ac::group_path(0, "show")), UiValue(false));
+    EXPECT_EQ(value_of(state, ac::kPathFooterShow), UiValue(false));
+    EXPECT_EQ(value_of(state, ac::kPathNoticeShow), UiValue(true));
+    EXPECT_EQ(value_of(state, ac::kPathNoticeText), UiValue(ac::kNoticeNoLiveSession));
+    EXPECT_EQ(value_of(state, ac::kPathNoticeLevel), UiValue("neutral"));
+  }
 }
 
-TEST(ArControlPanelState, ConnectionWords)
+TEST(ArControlPanelState, ConnectingPausedAndHubLostStillListTheDesktop)
 {
   struct Case
   {
     ConnectionState state;
     const char * word;
+    const char * notice;
+    const char * level;
   };
-  for (const Case & c : {Case{ConnectionState::Offline, "offline"},
-      Case{ConnectionState::Connecting, "connecting"}, Case{ConnectionState::Live, "live"},
-      Case{ConnectionState::Paused, "paused"}, Case{ConnectionState::Preview, "preview"}})
-  {
-    EXPECT_STREQ(qar_rviz_streaming::to_string(c.state), c.word);
-    ControlPanelSnapshot snapshot;
-    snapshot.connection = c.state;
+  const Case cases[] = {
+    {ConnectionState::Connecting, "connecting", ac::kNoticeConnecting, "warning"},
+    {ConnectionState::Paused, "paused", ac::kNoticePaused, "warning"},
+    {ConnectionState::HubLost, "hub_lost", ac::kNoticeHubLost, "warning"}};
+  for (const Case & c : cases) {
+    ControlPanelSnapshot s;
+    s.connection = c.state;
+    s.panels = {panel("dock:A", "A")};
     ArControlPanelState state;
-    state.update(snapshot);
-    EXPECT_EQ(value_at(state.document(), "status.connection"), UiValue(c.word));
+    state.update(s, ArControlPanelView{}, kT0);
+    EXPECT_EQ(value_of(state, ac::kPathConnection), UiValue(c.word));
+    EXPECT_EQ(state.panel_key(0), "dock:A") << c.word;
+    EXPECT_EQ(value_of(state, ac::kPathNoticeText), UiValue(c.notice)) << c.word;
+    EXPECT_EQ(value_of(state, ac::kPathNoticeLevel), UiValue(c.level)) << c.word;
   }
-  // The page's light has a rule for each word, and for no other.
-  const qar_ui_model::UiModel model = qar_rviz_streaming::make_ar_control_page_model();
-  const qar_ui_model::Widget * light = model.find(ac::kIdConnection);
-  ASSERT_NE(light, nullptr);
-  std::set<std::string> words;
-  for (const qar_ui_model::StatusRule & rule : light->rules) {
-    words.insert(rule.equals.as_string());
+  ControlPanelSnapshot s = live();
+  ArControlPanelState state;
+  state.update(s, ArControlPanelView{}, kT0);
+  EXPECT_EQ(value_of(state, ac::kPathNoticeShow), UiValue(false))
+    << "a connected QarOS session needs no words";
+  EXPECT_STREQ(qar_rviz_streaming::to_string(ConnectionState::HubLost), "hub_lost");
+}
+
+TEST(ArControlPanelState, TheNoticeRowFollowsItsPriorities)
+{
+  ControlPanelSnapshot s = live();
+  ArControlPanelState state;
+  state.update(s, ArControlPanelView{}, kT0);
+  EXPECT_EQ(value_of(state, ac::kPathNoticeShow), UiValue(false));
+
+  s.last_error = "QarOS refused the panel";
+  state.update(s, ArControlPanelView{}, after(50));
+  EXPECT_EQ(value_of(state, ac::kPathNoticeShow), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::kPathNoticeLevel), UiValue("error"));
+  EXPECT_EQ(value_of(state, ac::kPathNoticeText), UiValue("QarOS refused the panel"));
+
+  // A refusal comes before the last error, the standing text comes last.
+  s.refusal = "Not connected yet";
+  state.update(s, ArControlPanelView{}, after(100));
+  EXPECT_EQ(value_of(state, ac::kPathNoticeText), UiValue("Refused: Not connected yet"));
+  s.connection = ConnectionState::Connecting;
+  state.update(s, ArControlPanelView{}, after(150));
+  EXPECT_EQ(value_of(state, ac::kPathNoticeText), UiValue("Refused: Not connected yet"));
+  s.refusal.clear();
+  state.update(s, ArControlPanelView{}, after(200));
+  EXPECT_EQ(value_of(state, ac::kPathNoticeText), UiValue("QarOS refused the panel"));
+  s.last_error.clear();
+  state.update(s, ArControlPanelView{}, after(250));
+  EXPECT_EQ(value_of(state, ac::kPathNoticeText), UiValue(ac::kNoticeConnecting));
+
+  // While a mode is armed the pick strip stands in the row: no notice.
+  s.refusal = "No pick is waiting";
+  s.pick_mode = ArPickMode::Point;
+  state.update(s, ArControlPanelView{}, after(300));
+  EXPECT_EQ(value_of(state, ac::kPathNoticeShow), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::kPathPickArmed), UiValue(true));
+}
+
+TEST(ArControlPanelState, AnErrorTextIsCutAt200Bytes)
+{
+  ControlPanelSnapshot s = live();
+  s.last_error = std::string(500, 'e');
+  ArControlPanelState state;
+  state.update(s, ArControlPanelView{}, kT0);
+  const std::string text = value_of(state, ac::kPathNoticeText).as_string();
+  EXPECT_EQ(text.size(), 200u);
+  EXPECT_EQ(text.substr(197), "...");
+  // A two-byte letter straddles the cut: the cut moves in front of it.
+  s.last_error = std::string(196, 'a') + "\xc3\xa9" + std::string(10, 'b');
+  state.update(s, ArControlPanelView{}, after(50));
+  const std::string cut = value_of(state, ac::kPathNoticeText).as_string();
+  EXPECT_EQ(cut, std::string(196, 'a') + "...");
+}
+
+TEST(ArControlPanelState, TheAnswerReplacesThePeers)
+{
+  ControlPanelSnapshot s = live();
+  s.peers = 3;
+  ArControlPanelState state;
+  state.update(s, ArControlPanelView{}, kT0);
+  EXPECT_EQ(value_of(state, ac::kPathAnswer), UiValue("Peers: 3"));
+  s.answer = "Added /qar_demo/odom to Topics";
+  state.update(s, ArControlPanelView{}, after(50));
+  EXPECT_EQ(value_of(state, ac::kPathAnswer), UiValue("Added /qar_demo/odom to Topics"));
+  s.answer.clear();
+  state.update(s, ArControlPanelView{}, after(100));
+  EXPECT_EQ(value_of(state, ac::kPathAnswer), UiValue("Peers: 3"));
+}
+
+TEST(ArControlPanelState, TheToolGridListsTheToolBarWithItsKindsAndTheArmedOne)
+{
+  ControlPanelSnapshot s = live();
+  s.rviz_tools = default_tools();
+  s.rviz_tools.push_back({"my_pkg/MyTool", "My own tool with a long name"});
+  ArControlPanelState state;
+  state.update(s, ArControlPanelView{}, kT0);
+  const char * details[] = {"how to", "how to", "how to", "how to", "how to", "controls",
+    "controls",
+    "controls", "how to"};
+  for (std::size_t slot = 0; slot < 9; ++slot) {
+    EXPECT_EQ(value_of(state, ac::tool_path(slot, "show")), UiValue(true));
+    EXPECT_EQ(value_of(state, ac::tool_path(slot, "detail")), UiValue(details[slot])) << slot;
+    EXPECT_EQ(value_of(state, ac::tool_path(slot, "armed")), UiValue(false));
   }
-  EXPECT_EQ(words, (std::set<std::string>{"live", "connecting", "paused", "offline", "preview"}));
+  EXPECT_EQ(value_of(state, ac::tool_path(8, "title")), UiValue("My own tool with a l..."));
+  EXPECT_EQ(state.tool_class_id(6), "rviz_default_plugins/SetGoal");
+  EXPECT_EQ(state.tool_name(6), "2D Goal Pose");
+  EXPECT_TRUE(state.tool_class_id(9).empty());
+  EXPECT_EQ(value_of(state, ac::tool_path(9, "show")), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::kPathFooterShow), UiValue(false));
 
-  // The peers and the error.
-  ControlPanelSnapshot snapshot;
-  snapshot.peers = 3;
-  snapshot.last_error = "Invite peer: not connected to QarOS.";
+  // Arming a mode fills the button of its tool and says ARMED under its name.
+  s.pick_mode = ArPickMode::NavGoal;
+  const std::vector<PatchEntry> patch = state.update(s, ArControlPanelView{}, after(50));
+  EXPECT_EQ(value_of(state, ac::tool_path(6, "armed")), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::tool_path(6, "detail")), UiValue("ARMED"));
+  EXPECT_EQ(value_of(state, ac::tool_path(7, "armed")), UiValue(false));
+  EXPECT_TRUE(changed(patch, ac::tool_path(6, "armed")));
+  // A mode that only the desktop offers arms no button.
+  s.pick_mode = ArPickMode::Off;
+  s.pick_mode_other = true;
+  s.pick_mode_other_name = "area (circle)";
+  state.update(s, ArControlPanelView{}, after(100));
+  for (std::size_t slot = 0; slot < 9; ++slot) {
+    EXPECT_EQ(value_of(state, ac::tool_path(slot, "armed")), UiValue(false));
+  }
+}
+
+TEST(ArControlPanelState, TheGridHoldsTwentyFourToolsAndSaysHowManyAreLeft)
+{
+  ControlPanelSnapshot s = live();
+  for (int i = 0; i < 25; ++i) {
+    s.rviz_tools.push_back({"pkg/T" + std::to_string(i), "T" + std::to_string(i)});
+  }
   ArControlPanelState state;
-  state.update(snapshot);
-  EXPECT_EQ(value_at(state.document(), "status.peers"), UiValue(3));
+  ArControlPanelView view;
+  view.tab = ControlTab::Tools;
+  state.update(s, view, kT0);
+  EXPECT_EQ(value_of(state, ac::kPathFooterShow), UiValue(true));
+  // The 25 tools of the bar and the 8 stock tools make 33; the grid keeps the first 24.
+  EXPECT_EQ(value_of(state, ac::kPathFooterText), UiValue("1-12 of 24 (9 more on the desktop)"));
+  view.tools_page = 1;
+  state.update(s, view, after(50));
+  EXPECT_EQ(state.tool_class_id(11), "pkg/T23");
+  EXPECT_EQ(value_of(state, ac::kPathFooterText), UiValue("13-24 of 24 (9 more on the desktop)"));
+  EXPECT_EQ(value_of(state, ac::kPathFooterNextOn), UiValue(false));
+}
+
+TEST(ArControlPanelState, TheStockToolsFollowTheToolBarAndAnEmptyBarStillListsThem)
+{
+  // A configuration lists the tools its bar holds (the demo scenes: Move Camera only): the grid
+  // lists the bar first, then the stock tools it lacks, each once, in the order of RViz's own bar.
+  ControlPanelSnapshot s = live();
+  s.rviz_tools = {{"rviz_default_plugins/MoveCamera", "Move Camera"}, {"pkg/Mine", "Mine"}};
+  ArControlPanelState state;
+  state.update(s, ArControlPanelView{}, kT0);
+  const std::vector<ControlPanelRvizToolEntry> listed = qar_rviz_streaming::listed_tools(s);
+  ASSERT_EQ(listed.size(), 9u);
+  EXPECT_EQ(listed[0].class_id, "rviz_default_plugins/MoveCamera");
+  EXPECT_EQ(listed[1].class_id, "pkg/Mine");
+  EXPECT_EQ(listed[2].class_id, "rviz_default_plugins/Interact");
+  EXPECT_EQ(listed[3].class_id, "rviz_default_plugins/Select");
+  EXPECT_EQ(listed[8].class_id, "rviz_default_plugins/PublishPoint");
+  EXPECT_EQ(qar_rviz_streaming::listed_tool_count(s), 9u);
+  for (std::size_t slot = 0; slot < 9; ++slot) {
+    EXPECT_EQ(value_of(state, ac::tool_path(slot, "show")), UiValue(true)) << slot;
+    EXPECT_EQ(state.tool_class_id(slot), listed[slot].class_id) << slot;
+  }
+  EXPECT_EQ(value_of(state, ac::tool_path(2, "title")), UiValue("Interact"));
+  EXPECT_EQ(value_of(state, ac::tool_path(7, "title")), UiValue("2D Goal Pose"));
+  EXPECT_EQ(value_of(state, ac::tool_path(9, "show")), UiValue(false));
+  // Without a QarOS session nothing is listed, the stock tools included.
+  ControlPanelSnapshot offline;
+  EXPECT_TRUE(qar_rviz_streaming::listed_tools(offline).empty());
+  EXPECT_EQ(qar_rviz_streaming::listed_tool_count(offline), 0u);
+  // An empty bar: the eight stock tools.
+  ControlPanelSnapshot bare = live();
+  EXPECT_EQ(qar_rviz_streaming::listed_tool_count(bare), 8u);
+  state.update(bare, ArControlPanelView{}, after(10));
+  EXPECT_EQ(value_of(state, ac::kPathToolsEmptyShow), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::tool_path(0, "title")), UiValue("Interact"));
+  EXPECT_EQ(value_of(state, ac::tool_path(7, "title")), UiValue("Publish Point"));
+}
+
+TEST(ArControlPanelState, ThePanelsAreEmptyWithoutADockAndFillWithOne)
+{
+  ArControlPanelState state;
+  state.update(live(), ArControlPanelView{}, kT0);
+  EXPECT_EQ(value_of(state, ac::kPathPanelsEmptyShow), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::kPathPanelsEmptyText), UiValue("No Qt panels"));
+  ControlPanelSnapshot s = live();
+  s.rviz_tools = default_tools();
+  s.panels = {panel("dock:A", "A")};
+  state.update(s, ArControlPanelView{}, after(50));
+  EXPECT_EQ(value_of(state, ac::kPathToolsEmptyShow), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::kPathPanelsEmptyShow), UiValue(false));
+}
+
+TEST(ArControlPanelState, AnOpenToolWithControlsShowsItsNameItsControlsAndItsHelp)
+{
+  ControlPanelSnapshot s = live();
+  s.rviz_tools = default_tools();
+  ArControlPanelView view;
+  view.tab = ControlTab::Tools;
+  view.open_tool = "rviz_default_plugins/SetGoal";
+  view.tool_view = ToolView::Controls;
+  ArControlPanelState state;
+  state.update(s, view, kT0);
+  EXPECT_EQ(value_of(state, ac::kPathViewToolsLevel), UiValue("one"));
+  EXPECT_EQ(value_of(state, ac::kPathViewToolView), UiValue("controls"));
+  EXPECT_EQ(value_of(state, ac::kPathToolName), UiValue("2D Goal Pose"));
+  EXPECT_EQ(value_of(state, ac::kPathToolHasControls), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::kPathToolHelpOnly), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::kPathToolArmed), UiValue("off"));
+  EXPECT_EQ(value_of(state, ac::kPathToolAnim), UiValue("pose"));
   EXPECT_EQ(
-    value_at(state.document(), "status.error"), UiValue("Invite peer: not connected to QarOS."));
-}
-
-TEST(ArControlPanelState, ErrorTextIsCutAt200Bytes)
-{
-  ControlPanelSnapshot snapshot;
-  snapshot.last_error = std::string(200, 'e');
-  ArControlPanelState state;
-  state.update(snapshot);
-  EXPECT_EQ(value_at(state.document(), "status.error").as_string(), std::string(200, 'e'));
-
-  snapshot.last_error = std::string(201, 'e');
-  state.update(snapshot);
-  const std::string cut = value_at(state.document(), "status.error").as_string();
-  EXPECT_EQ(cut.size(), 200u);
-  EXPECT_EQ(cut.substr(197), "...");
-  EXPECT_EQ(cut.substr(0, 197), std::string(197, 'e'));
-
-  // A multi-byte letter is not split by the cut: 196 ASCII bytes, then a three-byte sequence
-  // that would end at byte 199.
-  snapshot.last_error = std::string(196, 'e') + "\xe2\x80\x94" + std::string(50, 'e');
-  state.update(snapshot);
-  const std::string utf8_cut = value_at(state.document(), "status.error").as_string();
-  EXPECT_LE(utf8_cut.size(), 200u);
-  EXPECT_EQ(utf8_cut.substr(utf8_cut.size() - 3), "...");
-  EXPECT_EQ(utf8_cut.substr(0, 196), std::string(196, 'e'));
-  EXPECT_EQ(utf8_cut.find('\xe2'), std::string::npos) << "the sequence was dropped whole";
-}
-
-TEST(ArControlPanelState, PickCaptionRules)
-{
-  ControlPanelSnapshot snapshot;
-  EXPECT_EQ(caption_of(snapshot), "Choose Point or Nav goal, then aim in the scene");
-  EXPECT_STREQ(ac::kCaptionPickOff, "Choose Point or Nav goal, then aim in the scene");
-
-  snapshot.pick_mode = ArPickMode::Point;
-  EXPECT_EQ(caption_of(snapshot), "Point: aim and tap in the scene");
-  snapshot.pick_mode = ArPickMode::NavGoal;
-  EXPECT_EQ(caption_of(snapshot), "Nav goal: press, drag to set the heading, release");
-
-  // A pick that waits for Confirm.
-  snapshot.pick_mode = ArPickMode::NavGoal;
-  snapshot.pick_pending = true;
-  snapshot.pick_summary = "Nav goal @ x=1.20 y=3.40 z=0.00, yaw 90 deg (ground plane)";
+    value_of(state, ac::help_path('l', 0)),
+    UiValue("1. Choose Armed and aim the hand ray at the floor."));
   EXPECT_EQ(
-    caption_of(snapshot),
-    "Waiting: Nav goal @ x=1.20 y=3.40 z=0.00, yaw 90 deg (ground plane) - Confirm or Cancel");
-  snapshot.pick_summary.clear();
-  EXPECT_EQ(caption_of(snapshot), "Waiting: pick - Confirm or Cancel");
-  snapshot.pick_pending = false;
-  snapshot.pick_summary = "left over";
+    value_of(state, ac::help_path('l', 3)),
+    UiValue("4. Release, then press Confirm to publish the pose."));
+  for (std::size_t line = 0; line < 4; ++line) {
+    EXPECT_EQ(value_of(state, ac::help_path('s', line)), UiValue(true));
+  }
+  EXPECT_EQ(value_of(state, ac::kPathFooterShow), UiValue(false)) << "no pager inside a tool";
 
-  // A pick that was refused.
-  snapshot.pick_error = "the runtime found no intersection";
-  EXPECT_EQ(caption_of(snapshot), "Refused: the runtime found no intersection");
-  snapshot.pick_mode = ArPickMode::Point;
-  EXPECT_EQ(caption_of(snapshot), "Refused: the runtime found no intersection");
-  // A pick that waits comes before an error.
-  snapshot.pick_pending = true;
-  snapshot.pick_summary = "Point @ x=1.00 y=2.00 z=0.00";
-  EXPECT_EQ(caption_of(snapshot), "Waiting: Point @ x=1.00 y=2.00 z=0.00 - Confirm or Cancel");
-  snapshot.pick_pending = false;
+  s.pick_mode = ArPickMode::NavGoal;
+  state.update(s, view, after(50));
+  EXPECT_EQ(value_of(state, ac::kPathToolArmed), UiValue("armed"));
+  // Another mode armed: this tool reads off.
+  s.pick_mode = ArPickMode::Point;
+  state.update(s, view, after(100));
+  EXPECT_EQ(value_of(state, ac::kPathToolArmed), UiValue("off"));
+}
 
-  // Nothing is armed: no pick and no error show, whatever the controller still holds.
-  snapshot.pick_mode = ArPickMode::Off;
-  snapshot.pick_pending = true;
-  EXPECT_EQ(caption_of(snapshot), "Choose Point or Nav goal, then aim in the scene");
-
-  // What the desktop says is cut to 200 bytes.
-  ControlPanelSnapshot long_error;
-  long_error.pick_mode = ArPickMode::Point;
-  long_error.pick_error = std::string(300, 'x');
-  const std::string refused = caption_of(long_error);
-  EXPECT_EQ(refused, "Refused: " + std::string(197, 'x') + "...");
-
-  // The mode word of the document follows the snapshot.
-  ControlPanelSnapshot armed;
-  armed.pick_mode = ArPickMode::NavGoal;
+TEST(ArControlPanelState, AHelpToolOpenedOnTheDefaultViewShowsItsAnimationFirst)
+{
+  ControlPanelSnapshot s = live();
+  s.rviz_tools = default_tools();
+  ArControlPanelView view;
+  view.open_tool = "rviz_default_plugins/Select";
   ArControlPanelState state;
-  state.update(armed);
-  EXPECT_EQ(value_at(state.document(), "pick.mode"), UiValue("nav_goal"));
+  state.update(s, view, kT0);
+  EXPECT_EQ(value_of(state, ac::kPathViewToolView), UiValue("animation"));
+  EXPECT_EQ(value_of(state, ac::kPathToolAnim), UiValue("select"));
+  // The text is one choice away, and a person who chose it keeps it.
+  view.tool_view = ToolView::Text;
+  view.last_help_view = ToolView::Text;
+  state.update(s, view, after(50));
+  EXPECT_EQ(value_of(state, ac::kPathViewToolView), UiValue("text"));
+}
+
+TEST(ArControlPanelState, AnOpenHelpToolShowsOnlyTextAndAnimationAndItsLines)
+{
+  ControlPanelSnapshot s = live();
+  s.rviz_tools = default_tools();
+  ArControlPanelView view;
+  view.open_tool = "rviz_default_plugins/FocusCamera";
+  view.tool_view = ToolView::Animation;
+  ArControlPanelState state;
+  state.update(s, view, kT0);
+  EXPECT_EQ(value_of(state, ac::kPathToolHasControls), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::kPathToolHelpOnly), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::kPathViewToolView), UiValue("animation"));
+  EXPECT_EQ(value_of(state, ac::kPathToolAnim), UiValue("focus"));
+  EXPECT_EQ(value_of(state, ac::help_path('s', 0)), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::help_path('s', 1)), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::help_path('s', 2)), UiValue(false)) << "two lines";
+  EXPECT_TRUE(value_of(state, ac::help_path('l', 2)).is_null());
+
+  // A view the tool cannot show falls back to the last help view.
+  view.tool_view = ToolView::Controls;
+  view.last_help_view = ToolView::Animation;
+  state.update(s, view, after(50));
+  EXPECT_EQ(value_of(state, ac::kPathViewToolView), UiValue("animation"));
+  view.last_help_view = ToolView::Text;
+  state.update(s, view, after(100));
+  EXPECT_EQ(value_of(state, ac::kPathViewToolView), UiValue("text"));
+}
+
+TEST(ArControlPanelState, AToolOfAPluginHasItsNameInTheTextAndTheStillPicture)
+{
+  ControlPanelSnapshot s = live();
+  s.rviz_tools = {{"my_pkg/MyTool", "My Tool"}};
+  ArControlPanelView view;
+  view.open_tool = "my_pkg/MyTool";
+  ArControlPanelState state;
+  state.update(s, view, kT0);
+  EXPECT_EQ(value_of(state, ac::kPathToolHelpOnly), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::kPathToolAnim), UiValue("still"));
+  EXPECT_EQ(value_of(state, ac::help_path('l', 0)).as_string().rfind("My Tool is a tool", 0), 0u);
+}
+
+TEST(ArControlPanelState, AToolThatLeftTheToolBarClosesTheOneToolPage)
+{
+  ControlPanelSnapshot s = live();
+  s.rviz_tools = default_tools();
+  s.rviz_tools.push_back({"my_pkg/MyTool", "My Tool"});
+  ArControlPanelView view;
+  view.open_tool = "my_pkg/MyTool";
+  ArControlPanelState state;
+  state.update(s, view, kT0);
+  EXPECT_EQ(value_of(state, ac::kPathViewToolsLevel), UiValue("one"));
+  s.rviz_tools.pop_back();
+  state.update(s, view, after(50));
+  EXPECT_EQ(value_of(state, ac::kPathViewToolsLevel), UiValue("grid"));
+  EXPECT_EQ(value_of(state, ac::kPathToolHasControls), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::kPathToolHelpOnly), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::kPathToolName), UiValue(""));
+}
+
+TEST(ArControlPanelState, ThePickCaptionFollowsTheMode)
+{
+  using qar_rviz_streaming::pick_caption;
+  ControlPanelSnapshot s = live();
+  EXPECT_EQ(pick_caption(s), "Choose Armed, then aim in the scene");
+  s.pick_mode = ArPickMode::Point;
+  EXPECT_EQ(pick_caption(s), "Point: aim and tap in the scene");
+  s.pick_mode = ArPickMode::NavGoal;
+  EXPECT_EQ(pick_caption(s), "Nav goal: press, drag to set the heading, release");
+  s.pick_mode = ArPickMode::InitialPose;
+  EXPECT_EQ(pick_caption(s), "Pose estimate: press, drag for the heading, release");
+  s.pick_auto_confirm = true;
   EXPECT_EQ(
-    value_at(state.document(), "pick.caption"),
-    UiValue("Nav goal: press, drag to set the heading, release"));
-  armed.pick_mode = ArPickMode::Point;
-  const std::vector<PatchEntry> patch = state.update(armed);
-  EXPECT_EQ(sorted(paths_of(patch)), (std::vector<std::string>{"pick.caption", "pick.mode"}));
-  EXPECT_EQ(*find_entry(patch, "pick.mode"), UiValue("point"));
+    pick_caption(s),
+    "Pose estimate: press, drag for the heading, release - publishes at once");
+  s.pick_auto_confirm = false;
+  s.pick_error = "no floor under the ray";
+  EXPECT_EQ(pick_caption(s), "Refused: no floor under the ray");
+  s.pick_topic_dropped = true;
+  EXPECT_EQ(pick_caption(s), "Topic changed: the waiting pick was dropped");
+  s.pick_pending = true;
+  s.pick_summary = "(1.20, 3.40)";
+  EXPECT_EQ(pick_caption(s), "Waiting: (1.20, 3.40) - Confirm or Cancel");
+  s.pick_pending = false;
+  s.pick_topic_dropped = false;
+  s.pick_error.clear();
+  s.pick_mode = ArPickMode::Off;
+  s.pick_mode_other = true;
+  s.pick_mode_other_name = "area (circle)";
+  EXPECT_EQ(pick_caption(s), "Armed on the desktop: area (circle)");
+  s.pick_mode_other_name.clear();
+  EXPECT_EQ(pick_caption(s), "Armed on the desktop: another mode");
 }
 
-/// A snapshot with Nav goal armed and the options of the mode.
-ControlPanelSnapshot topic_snapshot()
+TEST(ArControlPanelState, ThePickStripNamesTheToolAndStaysShort)
 {
-  ControlPanelSnapshot snapshot;
-  snapshot.connection = ConnectionState::Live;
-  snapshot.pick_mode = ArPickMode::NavGoal;
-  snapshot.pick_topic = "/goal_pose";
-  snapshot.pick_type = "PoseStamped";
-  snapshot.pick_topic_options = {"/goal_pose", "/nav/goal", "/other_goal"};
-  snapshot.pick_topic_index = 0;
-  return snapshot;
-}
-
-TEST(ArControlPanelState, TheTopicLineShowsWhileAModeIsArmed)
-{
+  ControlPanelSnapshot s = live();
+  s.rviz_tools = default_tools();
   ArControlPanelState state;
-  state.update(ControlPanelSnapshot{});
-  EXPECT_EQ(value_at(state.document(), "pick.topic_show"), UiValue(false));
-  EXPECT_EQ(value_at(state.document(), "pick.topic"), UiValue(""));
+  state.update(s, ArControlPanelView{}, kT0);
+  EXPECT_EQ(value_of(state, ac::kPathPickArmed), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::kPathPickPending), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::kPathPickMode), UiValue("off"));
 
-  // Armed: the switches appear in one update, whatever the connection. The topic in force is
-  // the first switch here, so that switch names it and the line stays hidden.
-  for (const ConnectionState connection :
-    {ConnectionState::Offline, ConnectionState::Preview, ConnectionState::Live})
-  {
-    ArControlPanelState page;
-    ControlPanelSnapshot armed = topic_snapshot();
-    armed.connection = connection;
-    page.update(armed);
-    EXPECT_EQ(value_at(page.document(), "pick.topic_show"), UiValue(false));
-    EXPECT_EQ(value_at(page.document(), "pick.topic"), UiValue("/goal_pose (PoseStamped)"));
-    EXPECT_EQ(value_at(page.document(), "pick.topics.s0.show"), UiValue(true));
-    EXPECT_EQ(value_at(page.document(), "pick.topics.s1.title"), UiValue("/nav/goal"));
-    EXPECT_EQ(value_at(page.document(), "pick.topics.s2.title"), UiValue("/other_goal"));
-    // The slots beyond the options are hidden and hold no title.
-    EXPECT_EQ(value_at(page.document(), "pick.topics.s3.show"), UiValue(false));
-    EXPECT_TRUE(value_at(page.document(), "pick.topics.s3.title").is_null());
+  s.pick_mode = ArPickMode::NavGoal;
+  s.pick_pending = true;
+  s.pick_summary = "(1.20, 3.40)";
+  state.update(s, ArControlPanelView{}, after(50));
+  EXPECT_EQ(value_of(state, ac::kPathPickArmed), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::kPathPickPending), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::kPathPickMode), UiValue("nav_goal"));
+  EXPECT_EQ(
+    value_of(state, ac::kPathPickStripCaption),
+    UiValue("2D Goal Pose - Waiting: (1.20, 3.40)"));
+  EXPECT_EQ(
+    value_of(state, ac::kPathPickCaption), UiValue("Waiting: (1.20, 3.40) - Confirm or Cancel"));
+
+  // The strip is two lines of small text: a longer caption is cut.
+  s.pick_summary = std::string(100, 's');
+  state.update(s, ArControlPanelView{}, after(100));
+  const std::string strip = value_of(state, ac::kPathPickStripCaption).as_string();
+  EXPECT_EQ(strip.size(), 72u);
+  EXPECT_EQ(strip.substr(69), "...");
+
+  // A tool bar that does not list the tool: the name of the mode is the default one.
+  s.rviz_tools.clear();
+  s.pick_summary = "p";
+  s.pick_mode = ArPickMode::Point;
+  state.update(s, ArControlPanelView{}, after(150));
+  EXPECT_EQ(
+    value_of(state, ac::kPathPickStripCaption).as_string().rfind("Publish Point - ", 0), 0u);
+  // A mode of the desktop has no tool of the page: the caption stands alone.
+  s.pick_mode = ArPickMode::Off;
+  s.pick_mode_other = true;
+  s.pick_mode_other_name = "area";
+  state.update(s, ArControlPanelView{}, after(200));
+  EXPECT_EQ(value_of(state, ac::kPathPickMode), UiValue("other"));
+  EXPECT_EQ(value_of(state, ac::kPathPickStripCaption).as_string().rfind("Waiting: p", 0), 0u);
+}
+
+TEST(ArControlPanelState, TheTopicLineShowsWhileAModeIsArmedAndNoSwitchNamesTheTopic)
+{
+  ControlPanelSnapshot s = live();
+  ArControlPanelState state;
+  state.update(s, ArControlPanelView{}, kT0);
+  EXPECT_EQ(value_of(state, ac::kPathPickTopicShow), UiValue(false));
+  for (std::size_t slot = 0; slot < 4; ++slot) {
+    EXPECT_EQ(value_of(state, ac::pick_topic_path(slot, "show")), UiValue(false));
   }
 
-  // Off again: the line is hidden and the switches too.
-  ControlPanelSnapshot snapshot = topic_snapshot();
-  state.update(snapshot);
-  snapshot.pick_mode = ArPickMode::Off;
-  const std::vector<PatchEntry> patch = state.update(snapshot);
-  EXPECT_EQ(find_entry(patch, "pick.topic_show"), nullptr) << "it was hidden and stays hidden";
-  EXPECT_EQ(*find_entry(patch, "pick.topics.s0.show"), UiValue(false));
-  EXPECT_EQ(*find_entry(patch, "pick.topic"), UiValue(""));
+  s.pick_mode = ArPickMode::Point;
+  s.pick_topic = "/clicked_point";
+  s.pick_type = "PointStamped";
+  s.pick_topic_options = {"/clicked_point", "/other"};
+  s.pick_topic_index = 0;
+  state.update(s, ArControlPanelView{}, after(50));
+  EXPECT_EQ(value_of(state, ac::kPathPickTopic), UiValue("/clicked_point (PointStamped)"));
+  EXPECT_EQ(value_of(state, ac::kPathPickTopicShow), UiValue(false)) << "a switch names it";
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(0, "show")), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(0, "title")), UiValue("/clicked_point"));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(0, "on")), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(1, "on")), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(2, "show")), UiValue(false));
 
-  // A mode that only the desktop arms has its topic named too (its one switch is on).
-  ControlPanelSnapshot other = topic_snapshot();
-  other.pick_mode = ArPickMode::Off;
-  other.pick_mode_other = true;
-  other.pick_mode_other_name = "initial pose";
-  other.pick_topic = "/initialpose";
-  other.pick_type = "PoseWithCovarianceStamped";
-  other.pick_topic_options = {"/initialpose"};
-  ArControlPanelState desktop;
-  desktop.update(other);
-  EXPECT_EQ(
-    value_at(desktop.document(), "pick.topic"),
-    UiValue("/initialpose (PoseWithCovarianceStamped)"));
-
-  // An armed mode without a topic (the host has none to name) shows nothing.
-  ControlPanelSnapshot none = topic_snapshot();
-  none.pick_topic.clear();
-  none.pick_topic_options.clear();
-  ArControlPanelState empty;
-  empty.update(none);
-  EXPECT_EQ(value_at(empty.document(), "pick.topic_show"), UiValue(false));
-
-  // Only the paths of the topic block change when the topic does.
-  ControlPanelSnapshot moved = topic_snapshot();
-  state.update(moved);
-  moved.pick_topic = "/nav/goal";
-  moved.pick_topic_index = 1;
-  const std::vector<PatchEntry> change = state.update(moved);
-  EXPECT_EQ(
-    sorted(paths_of(change)),
-    (std::vector<std::string>{"pick.topic", "pick.topics.s0.on", "pick.topics.s1.on"}));
-  EXPECT_EQ(*find_entry(change, "pick.topic"), UiValue("/nav/goal (PoseStamped)"));
+  // The topic in force is not among the offered ones: the line names it.
+  s.pick_topic = "/elsewhere";
+  s.pick_topic_index = 2;
+  state.update(s, ArControlPanelView{}, after(100));
+  EXPECT_EQ(value_of(state, ac::kPathPickTopicShow), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(0, "on")), UiValue(false));
 }
 
-TEST(ArControlPanelState, TheTopicLineIsHiddenWhileASwitchNamesTheTopic)
+TEST(ArControlPanelState, TheMoreTopicsLineShowsOnlyWithMoreThanFourOptions)
 {
+  ControlPanelSnapshot s = live();
+  s.pick_mode = ArPickMode::NavGoal;
+  s.pick_topic = "/a";
+  s.pick_topic_options = {"/a", "/b", "/c", "/d", "/e", "/f"};
   ArControlPanelState state;
-  ControlPanelSnapshot snapshot = topic_snapshot();
-  for (std::size_t index = 0; index < snapshot.pick_topic_options.size(); ++index) {
-    snapshot.pick_topic_index = index;
-    snapshot.pick_topic = snapshot.pick_topic_options[index];
-    state.update(snapshot);
-    EXPECT_EQ(value_at(state.document(), "pick.topic_show"), UiValue(false)) << index;
-    EXPECT_EQ(value_at(state.document(), ac::pick_topic_path(index, "on")), UiValue(true));
-  }
-
-  // The topic in force is not among the offered switches: the line names it, with its type.
-  snapshot.pick_topic_options = {"/a", "/b", "/c", "/d", "/e"};
-  snapshot.pick_topic = "/e";
-  snapshot.pick_topic_index = 4;
-  state.update(snapshot);
-  EXPECT_EQ(value_at(state.document(), "pick.topic_show"), UiValue(true));
-  EXPECT_EQ(value_at(state.document(), "pick.topic"), UiValue("/e (PoseStamped)"));
-
-  // A topic that no option stands for (a typed one): index past the options, line shown.
-  snapshot.pick_topic_options = {"/a", "/b"};
-  snapshot.pick_topic = "/typed";
-  snapshot.pick_topic_index = 2;
-  state.update(snapshot);
-  EXPECT_EQ(value_at(state.document(), "pick.topic_show"), UiValue(true));
-  EXPECT_EQ(value_at(state.document(), "pick.topic"), UiValue("/typed (PoseStamped)"));
-
-  // No options at all: the line is the only place that names the topic.
-  snapshot.pick_topic_options.clear();
-  snapshot.pick_topic_index = 0;
-  state.update(snapshot);
-  EXPECT_EQ(value_at(state.document(), "pick.topic_show"), UiValue(true));
-
-  // Switching from the line to a switch hides it in the same patch that turns the switch on.
-  snapshot.pick_topic_options = {"/a", "/b"};
-  snapshot.pick_topic = "/b";
-  snapshot.pick_topic_index = 1;
-  const std::vector<PatchEntry> patch = state.update(snapshot);
-  EXPECT_EQ(*find_entry(patch, "pick.topic_show"), UiValue(false));
-  EXPECT_EQ(*find_entry(patch, "pick.topics.s1.on"), UiValue(true));
-
-  // Not armed: nothing is shown.
-  snapshot.pick_mode = ArPickMode::Off;
-  state.update(snapshot);
-  EXPECT_EQ(value_at(state.document(), "pick.topic_show"), UiValue(false));
-}
-
-TEST(ArControlPanelState, TheTopicSwitchInForceReadsOn)
-{
-  ArControlPanelState state;
-  ControlPanelSnapshot snapshot = topic_snapshot();
-  state.update(snapshot);
-  EXPECT_EQ(value_at(state.document(), "pick.topics.s0.on"), UiValue(true));
-  EXPECT_EQ(value_at(state.document(), "pick.topics.s1.on"), UiValue(false));
-  EXPECT_EQ(value_at(state.document(), "pick.topics.s2.on"), UiValue(false));
-  EXPECT_EQ(value_at(state.document(), "pick.topics.s3.on"), UiValue(false));
-
-  snapshot.pick_topic_index = 2;
-  const std::vector<PatchEntry> patch = state.update(snapshot);
-  EXPECT_EQ(*find_entry(patch, "pick.topics.s0.on"), UiValue(false));
-  EXPECT_EQ(*find_entry(patch, "pick.topics.s2.on"), UiValue(true));
-  EXPECT_EQ(patch.size(), 2u);
-
-  // A topic in force that is not among the first four reads on in no switch; the line says it.
-  snapshot.pick_topic_options = {"/a", "/b", "/c", "/d", "/e"};
-  snapshot.pick_topic = "/e";
-  snapshot.pick_topic_index = 4;
-  state.update(snapshot);
-  for (std::size_t slot = 0; slot < ac::kPickTopicSlots; ++slot) {
-    EXPECT_EQ(value_at(state.document(), ac::pick_topic_path(slot, "on")), UiValue(false));
-    EXPECT_EQ(value_at(state.document(), ac::pick_topic_path(slot, "show")), UiValue(true));
-  }
-  EXPECT_EQ(value_at(state.document(), "pick.topic"), UiValue("/e (PoseStamped)"));
-  EXPECT_EQ(value_at(state.document(), "pick.topic_show"), UiValue(true));
-  // Long names are cut to 200 bytes.
-  snapshot.pick_topic_options = {"/" + std::string(300, 'a')};
-  snapshot.pick_topic_index = 0;
-  state.update(snapshot);
-  EXPECT_EQ(value_at(state.document(), "pick.topics.s0.title").as_string().size(), 200u);
-}
-
-TEST(ArControlPanelState, ADroppedPickIsInTheCaption)
-{
-  ControlPanelSnapshot snapshot = topic_snapshot();
-  snapshot.pick_topic_dropped = true;
-  EXPECT_EQ(caption_of(snapshot), "Topic changed: the waiting pick was dropped");
-  EXPECT_STREQ(ac::kCaptionTopicDropped, "Topic changed: the waiting pick was dropped");
-  // A pick that waits again comes first; the flag does not show while nothing is armed.
-  snapshot.pick_pending = true;
-  snapshot.pick_summary = "Nav goal @ x=1.00 y=2.00 z=0.00";
-  EXPECT_EQ(caption_of(snapshot), "Waiting: Nav goal @ x=1.00 y=2.00 z=0.00 - Confirm or Cancel");
-  snapshot.pick_pending = false;
-  snapshot.pick_mode = ArPickMode::Off;
-  EXPECT_EQ(caption_of(snapshot), "Choose Point or Nav goal, then aim in the scene");
-
-  ArControlPanelState state;
-  ControlPanelSnapshot armed = topic_snapshot();
-  state.update(armed);
-  armed.pick_topic_dropped = true;
-  const std::vector<PatchEntry> patch = state.update(armed);
-  ASSERT_EQ(patch.size(), 1u);
-  EXPECT_EQ(
-    *find_entry(patch, "pick.caption"), UiValue("Topic changed: the waiting pick was dropped"));
-}
-
-TEST(ArControlPanelState, AutoConfirmIsShown)
-{
-  const std::string suffix = " - publishes on release (desktop setting)";
-  ControlPanelSnapshot snapshot;
-  snapshot.pick_auto_confirm = true;
-  // Nothing armed: nothing is published, so nothing is promised.
-  EXPECT_EQ(caption_of(snapshot), "Choose Point or Nav goal, then aim in the scene");
-
-  snapshot.pick_mode = ArPickMode::Point;
-  EXPECT_EQ(caption_of(snapshot), "Point: aim and tap in the scene" + suffix);
-  snapshot.pick_mode = ArPickMode::NavGoal;
-  EXPECT_EQ(caption_of(snapshot), "Nav goal: press, drag to set the heading, release" + suffix);
-
-  snapshot.pick_pending = true;
-  snapshot.pick_summary = "Nav goal @ x=1.20 y=3.40 z=0.00, yaw 90 deg (ground plane)";
-  EXPECT_EQ(
-    caption_of(snapshot),
-    "Waiting: Nav goal @ x=1.20 y=3.40 z=0.00, yaw 90 deg (ground plane) - Confirm or Cancel" +
-    suffix);
-  snapshot.pick_pending = false;
-  snapshot.pick_error = "no intersection";
-  EXPECT_EQ(caption_of(snapshot), "Refused: no intersection" + suffix);
-
-  // The page cannot turn the setting off: it is part of the snapshot only, and the caption
-  // is the only place the page shows it.
-  snapshot.pick_error.clear();
-  snapshot.pick_auto_confirm = false;
-  EXPECT_EQ(caption_of(snapshot), "Nav goal: press, drag to set the heading, release");
-
-  // It reaches the document as a caption change and nothing else.
-  ArControlPanelState state;
-  state.update(snapshot);
-  snapshot.pick_auto_confirm = true;
-  const std::vector<PatchEntry> patch = state.update(snapshot);
-  ASSERT_EQ(patch.size(), 1u);
-  EXPECT_EQ(patch[0].path, "pick.caption");
-  EXPECT_EQ(
-    patch[0].value, UiValue("Nav goal: press, drag to set the heading, release" + suffix));
-}
-
-TEST(ArControlPanelState, OtherModeIsShown)
-{
-  ControlPanelSnapshot snapshot;
-  snapshot.pick_mode_other = true;
-  snapshot.pick_mode_other_name = "initial pose";
-  EXPECT_EQ(caption_of(snapshot), "Armed on the desktop: initial pose");
-  snapshot.pick_mode_other_name.clear();
-  EXPECT_EQ(caption_of(snapshot), "Armed on the desktop: another mode");
-  snapshot.pick_mode_other_name = "area";
-
-  ArControlPanelState state;
-  state.update(snapshot);
-  // The page's choice reads "other", a value none of its options has.
-  EXPECT_EQ(value_at(state.document(), "pick.mode"), UiValue("other"));
-  EXPECT_EQ(value_at(state.document(), "pick.caption"), UiValue("Armed on the desktop: area"));
-
-  // The AR user arms one of the three: the document moves on.
-  snapshot.pick_mode_other = false;
-  snapshot.pick_mode = ArPickMode::Point;
-  const std::vector<PatchEntry> patch = state.update(snapshot);
-  EXPECT_EQ(sorted(paths_of(patch)), (std::vector<std::string>{"pick.caption", "pick.mode"}));
-  EXPECT_EQ(value_at(state.document(), "pick.mode"), UiValue("point"));
-
-  // A waiting pick of the desktop's mode is shown, and so is a refusal.
-  snapshot.pick_mode = ArPickMode::Off;
-  snapshot.pick_mode_other = true;
-  snapshot.pick_pending = true;
-  snapshot.pick_summary = "Initial pose @ x=0.00 y=0.00 z=0.00, yaw 0 deg";
-  EXPECT_EQ(
-    caption_of(snapshot),
-    "Waiting: Initial pose @ x=0.00 y=0.00 z=0.00, yaw 0 deg - Confirm or Cancel");
-  snapshot.pick_pending = false;
-  snapshot.pick_error = "refused";
-  EXPECT_EQ(caption_of(snapshot), "Refused: refused");
-  snapshot.pick_error.clear();
-  snapshot.pick_auto_confirm = true;
-  EXPECT_EQ(
-    caption_of(snapshot), "Armed on the desktop: area - publishes on release (desktop setting)");
-}
-
-TEST(ArControlPanelState, TheStandardDisplaysDockHasNoSwitch)
-{
-  EXPECT_STREQ(ac::kStandardDisplaysKey, "dock:Displays");
-
-  // The desktop's list as RViz fills it: this panel, the docks (the standard Displays dock among
-  // them), two video panels and, last, the AR copy of the Displays panel. One more entry than
-  // the slots after the standard Displays dock is left out: the last one is counted as "more".
-  ControlPanelSnapshot snapshot = live_snapshot();
-  snapshot.panels = {
-    panel("qar_streaming_panel", "This QAR panel", PanelArState::Streaming),
-    panel("dock:Displays", "Displays", PanelArState::Streaming)};
-  std::vector<std::string> expected_keys = {"qar_streaming_panel"};
-  for (std::size_t i = 0; i + 3 < ac::kPanelSlots; ++i) {
-    const std::string name = "F" + std::to_string(i);
-    snapshot.panels.push_back(panel("dock:" + name, name));
-    expected_keys.push_back("dock:" + name);
-  }
-  snapshot.panels.push_back(panel("video:/a", "Video: /a"));
-  snapshot.panels.push_back(panel("video:/b", "Video: /b"));
-  snapshot.panels.push_back(
-    panel("hidden:Displays", "Displays (AR copy)", PanelArState::Streaming));
-  expected_keys.push_back("video:/a");
-  expected_keys.push_back("video:/b");
-  ASSERT_EQ(expected_keys.size(), ac::kPanelSlots);
-  ArControlPanelState state;
-  state.update(snapshot);
-
-  for (std::size_t slot = 0; slot < ac::kPanelSlots; ++slot) {
-    EXPECT_EQ(state.panel_key(slot), expected_keys[slot]) << "slot " << slot;
-    EXPECT_NE(state.panel_title(slot), "Displays") << "slot " << slot;
-    EXPECT_NE(value_at(state.document(), ac::panel_path(slot, "title")), UiValue("Displays"))
-      << "slot " << slot;
-  }
-  EXPECT_EQ(value_at(state.document(), "panels.s1.title"), UiValue("F0"))
-    << "the next entry takes the place the Displays dock would have had";
-  EXPECT_EQ(
-    value_at(state.document(), "more.panels"),
-    UiValue(more_line(1)))
-    << "the Displays dock is not counted";
-  EXPECT_EQ(value_at(state.document(), "more.panels_show"), UiValue(true));
-
-  // A slot that falls free goes to the next listed entry, the AR copy of the Displays panel,
-  // never to the Displays dock.
-  snapshot.panels.erase(snapshot.panels.begin() + 2);  // dock:F0 leaves
-  state.update(snapshot);  // its slot stays empty for one update
-  EXPECT_TRUE(state.panel_key(1).empty());
-  state.update(snapshot);
-  EXPECT_EQ(state.panel_key(1), "hidden:Displays");
-  EXPECT_EQ(value_at(state.document(), "panels.s1.title"), UiValue("Displays (AR copy)"));
-  EXPECT_EQ(value_at(state.document(), "panels.s1.on"), UiValue(true));
-  EXPECT_EQ(value_at(state.document(), "more.panels"), UiValue(""));
-  EXPECT_EQ(value_at(state.document(), "more.panels_show"), UiValue(false));
-  // The Displays dock alone: no slot is shown and nothing is counted.
-  ControlPanelSnapshot only_displays = live_snapshot();
-  only_displays.panels = {panel("dock:Displays", "Displays", PanelArState::Streaming)};
-  ArControlPanelState alone;
-  alone.update(only_displays);
-  for (std::size_t slot = 0; slot < ac::kPanelSlots; ++slot) {
-    EXPECT_TRUE(alone.panel_key(slot).empty()) << "slot " << slot;
-    EXPECT_EQ(value_at(alone.document(), ac::panel_path(slot, "show")), UiValue(false))
-      << "slot " << slot;
-  }
-  EXPECT_EQ(value_at(alone.document(), "more.panels_show"), UiValue(false));
+  state.update(s, ArControlPanelView{}, kT0);
+  EXPECT_EQ(value_of(state, ac::kPathMoreTopicsShow), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::kPathMoreTopics), UiValue("2"));
+  s.pick_topic_options = {"/a", "/b", "/c", "/d"};
+  state.update(s, ArControlPanelView{}, after(50));
+  EXPECT_EQ(value_of(state, ac::kPathMoreTopicsShow), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::kPathMoreTopics), UiValue(""));
 }
 
 TEST(ArControlPanelState, TheCopySizeChoiceReadsTheSettingInForce)
 {
+  ControlPanelSnapshot s = live();
   ArControlPanelState state;
-  ControlPanelSnapshot snapshot = live_snapshot();
-  state.update(snapshot);
-  EXPECT_EQ(value_at(state.document(), ac::kPathArCopySize), UiValue("enlarged"));
-  EXPECT_STREQ(ac::kPathArCopySize, "settings.ar_copy_size");
-
-  // The desktop (or the environment) changes the setting: the choice follows, nothing else moves.
-  snapshot.ar_copy_size = "native";
-  std::vector<PatchEntry> patch = state.update(snapshot);
-  ASSERT_EQ(patch.size(), 1u);
-  EXPECT_EQ(patch[0].path, "settings.ar_copy_size");
-  EXPECT_EQ(patch[0].value, UiValue("native"));
-  snapshot.ar_copy_size = "enlarged";
-  patch = state.update(snapshot);
-  ASSERT_EQ(patch.size(), 1u);
-  EXPECT_EQ(patch[0].value, UiValue("enlarged"));
-
-  // Any word but the two of the setting is read as the default, so the page never shows a value
-  // that none of its two buttons stands for.
-  snapshot.ar_copy_size = "huge";
-  patch = state.update(snapshot);
-  EXPECT_TRUE(patch.empty());
-  EXPECT_EQ(value_at(state.document(), ac::kPathArCopySize), UiValue("enlarged"));
-
-  // The choice is not a list: it does not depend on the connection.
-  ArControlPanelState offline;
-  ControlPanelSnapshot native;
-  native.ar_copy_size = "native";
-  offline.update(native);
-  EXPECT_EQ(value_at(offline.document(), ac::kPathArCopySize), UiValue("native"));
+  state.update(s, ArControlPanelView{}, kT0);
+  EXPECT_EQ(value_of(state, ac::kPathArCopySize), UiValue("enlarged"));
+  s.ar_copy_size = "native";
+  state.update(s, ArControlPanelView{}, after(50));
+  EXPECT_EQ(value_of(state, ac::kPathArCopySize), UiValue("native"));
+  s.ar_copy_size = "nonsense";
+  state.update(s, ArControlPanelView{}, after(100));
+  EXPECT_EQ(value_of(state, ac::kPathArCopySize), UiValue("enlarged"))
+    << "an unknown word is the default";
 }
 
-TEST(ArControlPanelState, TheCaptionNamesTheSizeOfTheCopy)
+TEST(ArControlPanelState, TheTopicsTabShowsTheGroupsOfThePageAndTheStateOfThePanel)
 {
-  using qar_rviz_streaming::panel_slot_title;
-  ControlPanelPanelEntry scaled = panel("dock:Views", "Views");
-  scaled.size_text = "2x";
-  EXPECT_EQ(panel_slot_title(scaled), "Views (2x)");
-  scaled.size_text = "1.25x";
-  EXPECT_EQ(panel_slot_title(scaled), "Views (1.25x)");
-  scaled.size_text = "native";
-  EXPECT_EQ(panel_slot_title(scaled), "Views (native)");
-
-  // The size comes first, then the state; a panel without a size keeps the old caption.
-  scaled.size_text = "2x";
-  scaled.state = PanelArState::Starting;
-  EXPECT_EQ(panel_slot_title(scaled), "Views (2x) (starting)");
-  scaled.size_text = "native";
-  scaled.state = PanelArState::ClosedInAr;
-  EXPECT_EQ(panel_slot_title(scaled), "Views (native) (closed in AR)");
-  ControlPanelPanelEntry video = panel("video:/cam", "Video: /cam", PanelArState::Starting);
-  EXPECT_EQ(panel_slot_title(video), "Video: /cam (starting)");
-  EXPECT_EQ(panel_slot_title(panel("video:/cam", "Video: /cam")), "Video: /cam");
-
-  // On the page: the caption carries the size, the answers keep the plain name.
-  ControlPanelSnapshot snapshot = live_snapshot();
-  snapshot.panels = {panel("dock:Views", "Views", PanelArState::Streaming), video};
-  snapshot.panels[0].size_text = "2x";
+  ControlPanelSnapshot s = live();
+  for (int i = 0; i < 11; ++i) {
+    s.topic_entries.push_back({"/g" + std::to_string(i), "/g" + std::to_string(i) + " (" +
+        std::to_string(i + 1) + ")", "", true, false});
+  }
+  s.tf_on = true;
+  s.topics_panel_shown = true;
+  s.topics_tab_count = 2;
+  s.topics_popped = 1;
   ArControlPanelState state;
-  state.update(snapshot);
-  EXPECT_EQ(value_at(state.document(), "panels.s0.title"), UiValue("Views (2x)"));
-  EXPECT_EQ(value_at(state.document(), "panels.s1.title"), UiValue("Video: /cam (starting)"));
-  EXPECT_EQ(state.panel_title(0), "Views");
+  ArControlPanelView view;
+  view.tab = ControlTab::Topics;
+  state.update(s, view, kT0);
+  EXPECT_EQ(value_of(state, ac::kPathTfOn), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::kPathTopicsPanelOn), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::kPathTopicsPanelDetail), UiValue("3 topics, 1 popped out"));
+  for (std::size_t slot = 0; slot < 8; ++slot) {
+    EXPECT_EQ(value_of(state, ac::group_path(slot, "show")), UiValue(true));
+    EXPECT_EQ(state.group_key(slot), "/g" + std::to_string(slot));
+  }
+  EXPECT_EQ(value_of(state, ac::group_path(0, "title")), UiValue("/g0 (1)"));
+  EXPECT_EQ(value_of(state, ac::kPathFooterText), UiValue("1-8 of 11"));
+  view.groups_page = 1;
+  state.update(s, view, after(50));
+  EXPECT_EQ(state.group_key(0), "/g8");
+  EXPECT_EQ(value_of(state, ac::group_path(3, "show")), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::kPathFooterText), UiValue("9-11 of 11"));
 
-  // The factor changes: only that caption is published.
-  snapshot.panels[0].size_text = "native";
-  const std::vector<PatchEntry> patch = state.update(snapshot);
-  ASSERT_EQ(patch.size(), 1u);
-  EXPECT_EQ(patch[0].path, "panels.s0.title");
-  EXPECT_EQ(patch[0].value, UiValue("Views (native)"));
+  s.topics_tab_count = 0;
+  s.topics_popped = 0;
+  s.topics_panel_shown = false;
+  state.update(s, view, after(100));
+  EXPECT_EQ(value_of(state, ac::kPathTopicsPanelDetail), UiValue("0 topics, 0 popped out"));
+  s.topics_tab_count = 1;
+  state.update(s, view, after(150));
+  EXPECT_EQ(value_of(state, ac::kPathTopicsPanelDetail), UiValue("1 topic, 0 popped out"));
 }
 
-TEST(ArControlPanelState, TheMoreTopicsLineShowsOnlyWhileArmedWithMoreThanFourOptions)
+TEST(ArControlPanelState, InsideAGroupTheEntriesFillFiveSlotsAndGroupsKeepNoSlot)
 {
-  EXPECT_EQ(ac::kPickTopicSlots, 4u);
+  ControlPanelSnapshot s = live();
+  s.topic_heading = "/robot1 (31)";
+  s.topic_entries.push_back({"sensors", "sensors (14)", "", true, false});
+  for (int i = 0; i < 7; ++i) {
+    s.topic_entries.push_back({"/robot1/t" + std::to_string(i), "t" + std::to_string(i),
+        "Odometry - odometry view", false, i == 2});
+  }
   ArControlPanelState state;
-  ControlPanelSnapshot snapshot = topic_snapshot();
-  state.update(snapshot);
-  EXPECT_EQ(value_at(state.document(), "more.topics_show"), UiValue(false)) << "three options";
-  EXPECT_EQ(value_at(state.document(), "more.topics"), UiValue(""));
+  ArControlPanelView view;
+  view.tab = ControlTab::Topics;
+  view.group_path = {"/robot1"};
+  state.update(s, view, kT0);
+  EXPECT_EQ(value_of(state, ac::kPathViewTopicsLevel), UiValue("list"));
+  EXPECT_EQ(value_of(state, ac::kPathListHeading), UiValue("/robot1 (31)"));
+  EXPECT_EQ(value_of(state, ac::list_path(0, "is_group")), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::list_path(0, "is_topic")), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::list_path(1, "is_topic")), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::list_path(1, "detail")), UiValue("Odometry - odometry view"));
+  EXPECT_EQ(value_of(state, ac::list_path(3, "on")), UiValue(true));
+  EXPECT_EQ(state.entry_key(0), "sensors");
+  EXPECT_EQ(state.entry_key(4), "/robot1/t3");
+  // The groups of level one hold nothing while a group is open.
+  EXPECT_EQ(value_of(state, ac::group_path(0, "show")), UiValue(false));
+  EXPECT_TRUE(state.group_key(0).empty());
+  EXPECT_EQ(value_of(state, ac::kPathFooterText), UiValue("1-5 of 8"));
+  view.list_page = 1;
+  state.update(s, view, after(50));
+  EXPECT_EQ(state.entry_key(0), "/robot1/t4");
+  EXPECT_TRUE(state.entry_key(3).empty());
+  EXPECT_EQ(value_of(state, ac::kPathFooterText), UiValue("6-8 of 8"));
+}
 
-  // Exactly four options fill the switches: nothing is left for the desktop.
-  snapshot.pick_topic_options = {"/a", "/b", "/c", "/d"};
-  snapshot.pick_topic = "/a";
-  state.update(snapshot);
-  EXPECT_EQ(value_at(state.document(), "more.topics_show"), UiValue(false));
-
-  // A fifth one appears: the line counts what no switch holds.
-  snapshot.pick_topic_options = {"/a", "/b", "/c", "/d", "/e"};
-  std::vector<PatchEntry> patch = state.update(snapshot);
+TEST(ArControlPanelState, TheEmptyStatesOfTheTopicsTabNameTheFilter)
+{
+  ControlPanelSnapshot s = live();
+  ArControlPanelState state;
+  ArControlPanelView view;
+  view.tab = ControlTab::Topics;
+  state.update(s, view, kT0);
+  EXPECT_EQ(value_of(state, ac::kPathTopicsEmptyShow), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::kPathTopicsEmptyText), UiValue("No topics in the ROS graph yet"));
+  EXPECT_EQ(value_of(state, ac::kPathTopicsEmptyDetail), UiValue(""));
+  view.filter = TopicsFilter::Chosen;
+  state.update(s, view, after(50));
+  EXPECT_EQ(value_of(state, ac::kPathTopicsEmptyText), UiValue("No topics chosen yet"));
   EXPECT_EQ(
-    sorted(paths_of(patch)), (std::vector<std::string>{"more.topics", "more.topics_show"}));
-  EXPECT_EQ(value_at(state.document(), "more.topics_show"), UiValue(true));
-  EXPECT_EQ(value_at(state.document(), "more.topics"), UiValue("1"));
-  snapshot.pick_topic_options.resize(16, "/x");
-  state.update(snapshot);
-  EXPECT_EQ(value_at(state.document(), "more.topics"), UiValue("12"));
-  // The four switches stay what they were.
-  EXPECT_EQ(value_at(state.document(), "pick.topics.s3.title"), UiValue("/d"));
+    value_of(state, ac::kPathTopicsEmptyDetail), UiValue("Open a group and switch a topic on"));
+  view.filter = TopicsFilter::WithView;
+  state.update(s, view, after(100));
+  EXPECT_EQ(
+    value_of(state, ac::kPathTopicsEmptyText),
+    UiValue("No topic has a view of its own: choose All"));
+  s.topic_entries.push_back({"/g", "/g (1)", "", true, false});
+  state.update(s, view, after(150));
+  EXPECT_EQ(value_of(state, ac::kPathTopicsEmptyShow), UiValue(false));
+  // Inside a group there is no empty state of the groups.
+  s.topic_entries.clear();
+  view.group_path = {"/g"};
+  state.update(s, view, after(200));
+  EXPECT_EQ(value_of(state, ac::kPathTopicsEmptyShow), UiValue(false));
+}
 
-  // Not armed: the line goes, whatever the host still holds.
-  snapshot.pick_mode = ArPickMode::Off;
-  patch = state.update(snapshot);
-  EXPECT_EQ(*find_entry(patch, "more.topics_show"), UiValue(false));
-  EXPECT_EQ(*find_entry(patch, "more.topics"), UiValue(""));
+TEST(ArControlPanelState, TheChosenFilterFillsTheEntrySlotsAtTheFirstLevel)
+{
+  ControlPanelSnapshot s = live();
+  for (int i = 0; i < 7; ++i) {
+    s.topic_entries.push_back(
+      {"/t" + std::to_string(i), "t" + std::to_string(i), "Odometry - odometry view", false, true});
+  }
+  s.topic_heading = "Chosen (7)";
+  ArControlPanelState state;
+  ArControlPanelView view;
+  view.tab = ControlTab::Topics;
+  view.filter = TopicsFilter::Chosen;
+  state.update(s, view, kT0);
+  EXPECT_EQ(value_of(state, ac::kPathViewTopicsLevel), UiValue("list"));
+  EXPECT_EQ(value_of(state, ac::kPathListHeading), UiValue("Chosen (7)"));
+  EXPECT_EQ(state.entry_key(0), "/t0");
+  EXPECT_EQ(state.entry_key(4), "/t4");
+  EXPECT_EQ(value_of(state, ac::list_path(0, "is_topic")), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::list_path(0, "on")), UiValue(true));
+  EXPECT_TRUE(state.group_key(0).empty()) << "the group slots are free";
+  EXPECT_EQ(value_of(state, ac::kPathFooterShow), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::kPathFooterText), UiValue("1-5 of 7"));
+  view.list_page = 1;
+  state.update(s, view, after(50));
+  EXPECT_EQ(state.entry_key(0), "/t5");
+  EXPECT_EQ(value_of(state, ac::list_path(2, "is_topic")), UiValue(false));
+}
 
-  // A mode that only the desktop arms has the line too.
-  ControlPanelSnapshot other = topic_snapshot();
-  other.pick_mode = ArPickMode::Off;
-  other.pick_mode_other = true;
-  other.pick_topic_options = {"/a", "/b", "/c", "/d", "/e", "/f"};
-  ArControlPanelState desktop;
-  desktop.update(other);
-  EXPECT_EQ(value_at(desktop.document(), "more.topics"), UiValue("2"));
-  EXPECT_EQ(value_at(desktop.document(), "more.topics_show"), UiValue(true));
+ControlPanelListEntry list_topic(
+  const std::string & name, bool on, bool can_write, bool writable)
+{
+  ControlPanelListEntry entry;
+  entry.key = name;
+  entry.title = name;
+  entry.on = on;
+  entry.can_write = can_write;
+  entry.writable = writable;
+  return entry;
+}
+
+TEST(ArControlPanelState, ATopicThatHasAWritableViewShowsItsSwitchAndWhetherItIsOn)
+{
+  ControlPanelSnapshot s = live();
+  s.topic_heading = "/g (4)";
+  s.topic_entries.push_back({"sub", "sub (2)", "", true, false});
+  s.topic_entries.push_back(list_topic("/g/cmd", true, true, true));
+  s.topic_entries.push_back(list_topic("/g/odom", true, true, false));
+  s.topic_entries.push_back(list_topic("/g/scan", false, true, false));
+  s.topic_entries.push_back(list_topic("/g/svc", true, false, false));
+  ArControlPanelState state;
+  ArControlPanelView view;
+  view.tab = ControlTab::Topics;
+  view.group_path = {"/g"};
+  state.update(s, view, kT0);
+
+  // A group: the row is shown, neither switch of a topic is.
+  EXPECT_EQ(value_of(state, ac::list_path(0, "show")), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::list_path(0, "can_write")), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::list_path(0, "writable")), UiValue(false));
+  // In the panel with its writable view.
+  EXPECT_EQ(value_of(state, ac::list_path(1, "can_write")), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::list_path(1, "writable")), UiValue(true));
+  // In the panel read-only: the switch is shown and reads off.
+  EXPECT_EQ(value_of(state, ac::list_path(2, "can_write")), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::list_path(2, "writable")), UiValue(false));
+  // Not in the panel: the switch is shown and reads off.
+  EXPECT_EQ(value_of(state, ac::list_path(3, "can_write")), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::list_path(3, "writable")), UiValue(false));
+  // A topic without a writable view has no switch.
+  EXPECT_EQ(value_of(state, ac::list_path(4, "can_write")), UiValue(false));
+  // A slot beyond the list holds nothing and its row is hidden.
+  EXPECT_EQ(value_of(state, ac::list_path(0, "show")), UiValue(true));
+  s.topic_entries.resize(2);
+  const std::vector<PatchEntry> patch = state.update(s, view, after(50));
+  EXPECT_TRUE(changed(patch, ac::list_path(2, "show")));
+  EXPECT_EQ(value_of(state, ac::list_path(2, "show")), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::list_path(2, "can_write")), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::list_path(2, "writable")), UiValue(false));
+}
+
+TEST(ArControlPanelState, TheDetailOfATopicThatSharesItsRowIsKeptToOneLine)
+{
+  ControlPanelSnapshot s = live();
+  ControlPanelListEntry short_one = list_topic("/a", true, true, false);
+  short_one.detail = "Odometry - odometry view";
+  ControlPanelListEntry long_one = list_topic("/b", true, true, false);
+  long_one.detail = "PoseWithCovarianceStamped - pose-with-covariance view";
+  ControlPanelListEntry gone = list_topic("/c", true, true, false);
+  gone.detail = "TransformStamped - transform-stamped view - not in the graph";
+  ControlPanelListEntry no_switch = list_topic("/d", true, false, false);
+  no_switch.detail = "PoseWithCovarianceStamped - pose-with-covariance view";
+  s.topic_entries = {short_one, long_one, gone, no_switch};
+  ArControlPanelState state;
+  ArControlPanelView view;
+  view.tab = ControlTab::Topics;
+  view.filter = TopicsFilter::Chosen;
+  state.update(s, view, kT0);
+  EXPECT_EQ(value_of(state, ac::list_path(0, "detail")), UiValue("Odometry - odometry view"));
+  const std::string cut_long = value_of(state, ac::list_path(1, "detail")).as_string();
+  EXPECT_EQ(cut_long.size(), 32u);
+  EXPECT_EQ(cut_long.substr(29), "...");
+  EXPECT_EQ(cut_long.rfind("PoseWithCovarianceStamped", 0), 0u);
+  // The words that matter more than the name of the view stay.
+  const std::string kept = value_of(state, ac::list_path(2, "detail")).as_string();
+  EXPECT_EQ(kept, "TransformSt... - not in the graph");
+  // A topic without the switch has the whole width: the line is as it was.
+  EXPECT_EQ(
+    value_of(state, ac::list_path(3, "detail")),
+    UiValue("PoseWithCovarianceStamped - pose-with-covariance view"));
+}
+
+TEST(ArControlPanelState, AWritableFlagWithoutTheTopicBeingInThePanelReadsOff)
+{
+  // A flag left over from a topic that was taken out must not light the switch.
+  ControlPanelSnapshot s = live();
+  s.topic_entries.push_back(list_topic("/cmd", false, true, true));
+  ArControlPanelState state;
+  ArControlPanelView view;
+  view.tab = ControlTab::Topics;
+  view.filter = TopicsFilter::Chosen;
+  state.update(s, view, kT0);
+  EXPECT_EQ(value_of(state, ac::list_path(0, "writable")), UiValue(false));
+  EXPECT_FALSE(state.topic_writable_facts(0).writable);
+}
+
+TEST(ArControlPanelState, TheHostGetsTheFactsOfTheEntryOfASlotForThePlanOfTheWritableSwitch)
+{
+  using qar_rviz_streaming::plan_topic_writable;
+  using qar_rviz_streaming::TopicWritableAction;
+  ControlPanelSnapshot s = live();
+  s.topic_entries.push_back({"sub", "sub (2)", "", true, false});
+  s.topic_entries.push_back(list_topic("/cmd", true, true, true));
+  s.topic_entries.push_back(list_topic("/odom", true, true, false));
+  s.topic_entries.push_back(list_topic("/scan", false, true, false));
+  s.topic_entries.push_back(list_topic("/svc", true, false, false));
+  ArControlPanelState state;
+  ArControlPanelView view;
+  view.tab = ControlTab::Topics;
+  view.group_path = {"/g"};
+  state.update(s, view, kT0);
+
+  EXPECT_FALSE(state.topic_writable_facts(0).is_topic) << "a group";
+  const auto cmd = state.topic_writable_facts(1);
+  EXPECT_TRUE(cmd.is_topic && cmd.can_write && cmd.chosen && cmd.writable);
+  const auto odom = state.topic_writable_facts(2);
+  EXPECT_TRUE(odom.is_topic && odom.can_write && odom.chosen && !odom.writable);
+  const auto scan = state.topic_writable_facts(3);
+  EXPECT_TRUE(scan.is_topic && scan.can_write && !scan.chosen && !scan.writable);
+  EXPECT_FALSE(state.topic_writable_facts(4).can_write);
+  EXPECT_FALSE(state.topic_writable_facts(5).is_topic) << "beyond the last slot";
+
+  EXPECT_EQ(plan_topic_writable(cmd, false).action, TopicWritableAction::MakeReadOnly);
+  EXPECT_EQ(plan_topic_writable(odom, true).action, TopicWritableAction::MakeWritable);
+  EXPECT_EQ(plan_topic_writable(scan, true).action, TopicWritableAction::AddWritable);
+  EXPECT_FALSE(plan_topic_writable(state.topic_writable_facts(4), true).ok);
+  EXPECT_FALSE(plan_topic_writable(state.topic_writable_facts(0), true).ok);
+}
+
+TEST(ArControlPanelState, TheAutoConfirmSwitchFollowsTheSnapshot)
+{
+  ControlPanelSnapshot s = live();
+  s.rviz_tools = default_tools();
+  ArControlPanelState state;
+  state.update(s, ArControlPanelView{}, kT0);
+  EXPECT_EQ(value_of(state, ac::kPathPickAutoConfirm), UiValue(false));
+  s.pick_auto_confirm = true;
+  const std::vector<PatchEntry> patch = state.update(s, ArControlPanelView{}, after(50));
+  EXPECT_TRUE(changed(patch, ac::kPathPickAutoConfirm));
+  EXPECT_EQ(value_of(state, ac::kPathPickAutoConfirm), UiValue(true));
+  // The switch reads on while no mode is armed: it is a rule for the next pick.
+  EXPECT_EQ(value_of(state, ac::kPathPickArmed), UiValue(false));
+}
+
+TEST(ArControlPanelState, TheStripAndTheCaptionSayThatAPickIsPublishedAtOnce)
+{
+  using qar_rviz_streaming::pick_caption;
+  ControlPanelSnapshot s = live();
+  s.rviz_tools = default_tools();
+  s.pick_auto_confirm = true;
+  // Nothing armed: no mention.
+  EXPECT_EQ(pick_caption(s), "Choose Armed, then aim in the scene");
+
+  ArControlPanelState state;
+  s.pick_mode = ArPickMode::Point;
+  state.update(s, ArControlPanelView{}, kT0);
+  EXPECT_EQ(
+    value_of(state, ac::kPathPickStripCaption),
+    UiValue("Publish Point - Point: aim and tap in the scene - publishes at once"));
+  EXPECT_EQ(
+    value_of(state, ac::kPathPickCaption).as_string(),
+    "Point: aim and tap in the scene - publishes at once");
+
+  // A longer caption is cut before the words, which are always there, within 72 bytes.
+  s.pick_mode = ArPickMode::NavGoal;
+  state.update(s, ArControlPanelView{}, after(50));
+  const std::string strip = value_of(state, ac::kPathPickStripCaption).as_string();
+  EXPECT_LE(strip.size(), 72u);
+  EXPECT_EQ(strip.substr(strip.size() - 20), " - publishes at once");
+  EXPECT_EQ(strip.rfind("2D Goal Pose - Nav goal", 0), 0u);
+
+  // Off: the old strip.
+  s.pick_auto_confirm = false;
+  state.update(s, ArControlPanelView{}, after(100));
+  EXPECT_EQ(
+    value_of(state, ac::kPathPickStripCaption).as_string().find("publishes"), std::string::npos);
+}
+
+TEST(ArControlPanelState, TheFooterIsOnlyThereWhenThereIsMoreThanOnePage)
+{
+  ControlPanelSnapshot s = live();
+  for (int i = 0; i < 10; ++i) {
+    s.panels.push_back(panel("dock:P" + std::to_string(i), "P"));
+  }
+  ArControlPanelState state;
+  state.update(s, ArControlPanelView{}, kT0);
+  EXPECT_EQ(value_of(state, ac::kPathFooterShow), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::kPathFooterText), UiValue(""));
+  s.panels.push_back(panel("dock:P10", "P"));
+  state.update(s, ArControlPanelView{}, after(50));
+  EXPECT_EQ(value_of(state, ac::kPathFooterShow), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::kPathFooterText), UiValue("1-10 of 11"));
+  EXPECT_EQ(value_of(state, ac::kPathFooterPrevOn), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::kPathFooterNextOn), UiValue(true));
+  EXPECT_EQ(
+    qar_rviz_streaming::footer_text(1, 10, 11, 0), "11-11 of 11");
+  EXPECT_EQ(qar_rviz_streaming::footer_text(0, 10, 0, 0), "0-0 of 0");
+}
+
+TEST(ArControlPanelState, ASlotThatChangedItsContentIsGuardedForHalfASecond)
+{
+  ControlPanelSnapshot s = live();
+  s.panels = {panel("dock:A", "A"), panel("dock:B", "B"), panel("dock:C", "C")};
+  ArControlPanelState state;
+  state.update(s, ArControlPanelView{}, kT0);
+  // The first content of a slot is not a change: nothing was on screen before it.
+  EXPECT_FALSE(state.slot_changed_within(ControlList::Panels, 0, kT0));
+  EXPECT_FALSE(state.slot_changed_within(ControlList::Panels, 1, kT0));
+
+  // B leaves: C moves up into slot 1, and slot 2 is freed.
+  s.panels = {panel("dock:A", "A"), panel("dock:C", "C")};
+  state.update(s, ArControlPanelView{}, after(1000));
+  EXPECT_FALSE(state.slot_changed_within(ControlList::Panels, 0, after(1100)));
+  EXPECT_TRUE(state.slot_changed_within(ControlList::Panels, 1, after(1100)));
+  EXPECT_TRUE(state.slot_changed_within(ControlList::Panels, 2, after(1100)));
+  EXPECT_TRUE(state.slot_changed_within(ControlList::Panels, 1, after(1499)));
+  EXPECT_FALSE(state.slot_changed_within(ControlList::Panels, 1, after(1500)));
+  EXPECT_FALSE(state.slot_changed_within(ControlList::Panels, 1, after(5000)));
+  // Another window, and a slot that does not exist.
+  EXPECT_TRUE(state.slot_changed_within(
+      ControlList::Panels, 1, after(1900), std::chrono::milliseconds(1000)));
+  EXPECT_FALSE(state.slot_changed_within(ControlList::Panels, 99, after(1100)));
+  EXPECT_FALSE(state.slot_changed_within(ControlList::Tools, 0, after(1100)));
+}
+
+TEST(ArControlPanelState, ChangingThePageMovesTheKeysAndSoStartsTheGuard)
+{
+  ControlPanelSnapshot s = live();
+  for (int i = 0; i < 15; ++i) {
+    s.panels.push_back(panel("dock:P" + std::to_string(i), "P"));
+    s.rviz_tools.push_back({"pkg/T" + std::to_string(i), "T"});
+  }
+  ArControlPanelState state;
+  ArControlPanelView view;
+  state.update(s, view, kT0);
+  view.panels_page = 1;
+  state.update(s, view, after(2000));
+  EXPECT_TRUE(state.slot_changed_within(ControlList::Panels, 0, after(2100)));
+  EXPECT_FALSE(state.slot_changed_within(ControlList::Tools, 0, after(2100)));
+  view.tools_page = 1;
+  state.update(s, view, after(3000));
+  EXPECT_TRUE(state.slot_changed_within(ControlList::Tools, 0, after(3100)));
+  EXPECT_FALSE(state.slot_changed_within(ControlList::Panels, 0, after(3100)));
+}
+
+TEST(ArControlPanelState, TheAccessorsOfTheOldToolSwitchesAreEmpty)
+{
+  ControlPanelSnapshot s = live();
+  qar_rviz_streaming::ControlPanelToolEntry tool;
+  tool.panel_id = "tool_1";
+  tool.name = "odom";
+  tool.in_ar = true;
+  tool.on = true;
+  s.tools = {tool};
+  ArControlPanelState state;
+  state.update(s, ArControlPanelView{}, kT0);
+  EXPECT_TRUE(state.tool_panel_id(0).empty());
+  EXPECT_TRUE(state.tool_title(0).empty());
+  // The AR tools are not on the page: they change no path.
+  EXPECT_TRUE(state.update(live(), ArControlPanelView{}, after(50)).empty());
+}
+
+
+// --- The page of a pick tool while another pick tool is armed ------------------------------------
+
+using qar_rviz_streaming::ControlPanelPickTopics;
+using qar_rviz_streaming::PickNotice;
+
+const char * const kPointTool = "rviz_default_plugins/PublishPoint";
+const char * const kGoalTool = "rviz_default_plugins/SetGoal";
+
+/// A live snapshot whose host filled the topics of every pick mode (Point, NavGoal, InitialPose).
+ControlPanelSnapshot picks()
+{
+  ControlPanelSnapshot s = live();
+  s.rviz_tools = default_tools();
+  s.pick_modes[0] = ControlPanelPickTopics{
+    "/clicked_point", "PointStamped", {"/clicked_point", "/robot1/clicked_point"}, 0};
+  s.pick_modes[1] = ControlPanelPickTopics{
+    "/goal_pose", "PoseStamped", {"/goal_pose", "/move_base_simple/goal"}, 0};
+  s.pick_modes[2] = ControlPanelPickTopics{
+    "/initialpose", "PoseWithCovarianceStamped", {"/initialpose"}, 0};
+  return s;
+}
+
+/// Arms @p mode the way the host reports it: the mode and the topic fields of its topics.
+void arm(ControlPanelSnapshot & s, ArPickMode mode)
+{
+  s.pick_mode = mode;
+  const ControlPanelPickTopics & own = s.pick_modes[qar_rviz_streaming::pick_mode_slot(mode)];
+  s.pick_topic = own.topic;
+  s.pick_type = own.type;
+  s.pick_topic_options = own.options;
+  s.pick_topic_index = own.index;
+}
+
+ArControlPanelView opened(const char * class_id)
+{
+  ArControlPanelView view;
+  view.tab = ControlTab::Tools;
+  view.open_tool = class_id;
+  view.tool_view = ToolView::Controls;
+  return view;
+}
+
+TEST(ArControlPanelStatePickNotice, NothingArmedTheOpenedToolHasItsOwnCaptionAndSwitchesAllOff)
+{
+  ArControlPanelState state;
+  state.update(picks(), opened(kPointTool), kT0);
+  EXPECT_EQ(value_of(state, ac::kPathPickOtherShow), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::kPathToolArmed), UiValue("off"));
+  EXPECT_EQ(
+    value_of(state, ac::kPathPickCaption),
+    UiValue("Publish Point is off. Choose Armed, then aim in the scene."));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(0, "show")), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(0, "title")), UiValue("/clicked_point"));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(1, "show")), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(2, "show")), UiValue(false));
+  // Turning a switch on is what arms the tool: while it is not armed no switch reads on.
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(0, "on")), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(1, "on")), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::kPathPickTopicShow), UiValue(false));
+}
+
+TEST(ArControlPanelStatePickNotice, TheSameToolArmedHasNoNoticeAndItsSwitchReadsOn)
+{
+  ControlPanelSnapshot s = picks();
+  arm(s, ArPickMode::Point);
+  ArControlPanelState state;
+  state.update(s, opened(kPointTool), kT0);
+  EXPECT_EQ(value_of(state, ac::kPathPickOtherShow), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::kPathToolArmed), UiValue("armed"));
+  EXPECT_EQ(value_of(state, ac::kPathPickCaption), UiValue("Point: aim and tap in the scene"));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(0, "on")), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(1, "on")), UiValue(false));
+
+  // The topic in force is the second: its switch is the one that reads on.
+  s.pick_modes[0].index = 1;
+  s.pick_modes[0].topic = "/robot1/clicked_point";
+  arm(s, ArPickMode::Point);
+  state.update(s, opened(kPointTool), after(50));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(0, "on")), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(1, "on")), UiValue(true));
+}
+
+TEST(ArControlPanelStatePickNotice, TheSameToolWaitingKeepsItsCaptionAndTheStripHasNoHint)
+{
+  ControlPanelSnapshot s = picks();
+  arm(s, ArPickMode::NavGoal);
+  s.pick_pending = true;
+  s.pick_summary = "goal x 1.20 y 0.40 yaw 30 deg";
+  ArControlPanelState state;
+  state.update(s, opened(kGoalTool), kT0);
+  EXPECT_EQ(value_of(state, ac::kPathPickOtherShow), UiValue(false));
+  EXPECT_EQ(
+    value_of(state, ac::kPathPickCaption),
+    UiValue("Waiting: goal x 1.20 y 0.40 yaw 30 deg - Confirm or Cancel"));
+  // The strip has the buttons next to it: the hint is left out and the name leads.
+  EXPECT_EQ(
+    value_of(state, ac::kPathPickStripCaption),
+    UiValue("2D Goal Pose - Waiting: goal x 1.20 y 0.40 yaw 30 deg"));
+  EXPECT_EQ(
+    qar_rviz_streaming::pick_caption(s, true), "Waiting: goal x 1.20 y 0.40 yaw 30 deg");
+}
+
+TEST(ArControlPanelStatePickNotice, AnotherToolArmedTheNoticeNamesItAndItsTopic)
+{
+  ControlPanelSnapshot s = picks();
+  arm(s, ArPickMode::NavGoal);
+  ArControlPanelState state;
+  state.update(s, opened(kPointTool), kT0);
+  EXPECT_EQ(value_of(state, ac::kPathPickOtherShow), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::kPathPickOtherTitle), UiValue("2D Goal Pose is armed"));
+  EXPECT_EQ(
+    value_of(state, ac::kPathPickOtherLine),
+    UiValue("Your hand ray publishes goals to /goal_pose."));
+  EXPECT_EQ(
+    value_of(state, ac::kPathPickOtherHint),
+    UiValue("Choose Armed below to use Publish Point instead."));
+  // The opened tool is off, and its own topics are on offer: the armed tool's are not.
+  EXPECT_EQ(value_of(state, ac::kPathToolArmed), UiValue("off"));
+  EXPECT_EQ(
+    value_of(state, ac::kPathPickCaption),
+    UiValue("Publish Point is off. Choose Armed, then aim in the scene."));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(0, "title")), UiValue("/clicked_point"));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(1, "title")), UiValue("...licked_point"));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(0, "on")), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(1, "on")), UiValue(false));
+  // The strip still names the armed tool.
+  EXPECT_EQ(
+    value_of(state, ac::kPathPickStripCaption),
+    UiValue("2D Goal Pose - Nav goal: press, drag to set the heading, release"));
+}
+
+// The idle strip of the longest tool name is whole: the cut of the strip (72 bytes) never takes
+// the end of the hint of an armed tool.
+TEST(ArControlPanelStatePickNotice, TheStripOfAnArmedPoseEstimateIsNotCut)
+{
+  ControlPanelSnapshot s = picks();
+  arm(s, ArPickMode::InitialPose);
+  ArControlPanelState state;
+  state.update(s, opened(kGoalTool), kT0);
+  const std::string strip = value_of(state, ac::kPathPickStripCaption).as_string();
+  EXPECT_EQ(strip, "2D Pose Estimate - Pose estimate: press, drag for the heading, release");
+  EXPECT_LE(strip.size(), 72u);
+  EXPECT_EQ(strip.find("..."), std::string::npos) << "not cut";
+}
+
+TEST(ArControlPanelStatePickNotice, TheWordsOfTheNoticeFollowTheArmedMode)
+{
+  ControlPanelSnapshot s = picks();
+  arm(s, ArPickMode::Point);
+  PickNotice notice = qar_rviz_streaming::pick_notice(s, ArPickMode::NavGoal);
+  EXPECT_TRUE(notice.show);
+  EXPECT_EQ(notice.title, "Publish Point is armed");
+  EXPECT_EQ(notice.line, "Your hand ray publishes points to /clicked_point.");
+  EXPECT_EQ(notice.hint, "Choose Armed below to use 2D Goal Pose instead.");
+  arm(s, ArPickMode::InitialPose);
+  notice = qar_rviz_streaming::pick_notice(s, ArPickMode::Point);
+  EXPECT_EQ(notice.title, "2D Pose Estimate is armed");
+  EXPECT_EQ(notice.line, "Your hand ray publishes pose estimates to /initialpose.");
+  EXPECT_EQ(notice.hint, "Choose Armed below to use Publish Point instead.");
+  // A topic longer than 28 characters is cut at its left.
+  s.pick_topic = "/a_very_long_namespace/robot_1/goal_pose";
+  notice = qar_rviz_streaming::pick_notice(s, ArPickMode::Point);
+  EXPECT_EQ(
+    notice.line, "Your hand ray publishes pose estimates to ...mespace/robot_1/goal_pose.");
+  // No topic known: the line names none.
+  s.pick_topic.clear();
+  s.pick_modes[2].topic.clear();
+  s.pick_modes[2].options.clear();
+  notice = qar_rviz_streaming::pick_notice(s, ArPickMode::Point);
+  EXPECT_EQ(notice.line, "Your hand ray publishes pose estimates.");
+  // The longest of the three titles fits the 34 characters the page has room for.
+  s.pick_pending = true;
+  notice = qar_rviz_streaming::pick_notice(s, ArPickMode::Point);
+  EXPECT_EQ(notice.title, "2D Pose Estimate waits for Confirm");
+  EXPECT_LE(notice.title.size(), 34u);
+}
+
+TEST(ArControlPanelStatePickNotice, AnotherToolHoldingAPickSaysItWaitsForConfirm)
+{
+  ControlPanelSnapshot s = picks();
+  arm(s, ArPickMode::NavGoal);
+  s.pick_pending = true;
+  s.pick_summary = "goal x 1.20 y 0.40 yaw 30 deg";
+  ArControlPanelState state;
+  state.update(s, opened(kPointTool), kT0);
+  EXPECT_EQ(value_of(state, ac::kPathPickOtherShow), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::kPathPickOtherTitle), UiValue("2D Goal Pose waits for Confirm"));
+  EXPECT_EQ(
+    value_of(state, ac::kPathPickOtherLine),
+    UiValue("goal x 1.20 y 0.40 yaw 30 deg to /goal_pose"));
+  EXPECT_EQ(
+    value_of(state, ac::kPathPickOtherHint), UiValue("Press Confirm or Cancel at the top first."));
+  EXPECT_EQ(
+    value_of(state, ac::kPathPickStripCaption),
+    UiValue("2D Goal Pose - Waiting: goal x 1.20 y 0.40 yaw 30 deg"));
+  // An empty summary does not leave the line blank.
+  s.pick_summary.clear();
+  EXPECT_EQ(qar_rviz_streaming::pick_notice(s, ArPickMode::Point).line, "pick to /goal_pose");
+}
+
+TEST(ArControlPanelStatePickNotice, AModeOfTheDesktopHasItsOwnWords)
+{
+  ControlPanelSnapshot s = picks();
+  s.pick_mode_other = true;
+  s.pick_mode_other_name = "area (circle)";
+  ArControlPanelState state;
+  state.update(s, opened(kGoalTool), kT0);
+  EXPECT_EQ(value_of(state, ac::kPathPickOtherShow), UiValue(true));
+  EXPECT_EQ(
+    value_of(state, ac::kPathPickOtherTitle), UiValue("area (circle) is armed on the desktop"));
+  EXPECT_EQ(
+    value_of(state, ac::kPathPickOtherLine),
+    UiValue("The hand ray does not pick while it is armed."));
+  EXPECT_EQ(
+    value_of(state, ac::kPathPickOtherHint), UiValue("Choose Off at the top to end it."));
+  EXPECT_EQ(value_of(state, ac::kPathToolArmed), UiValue("off"));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(0, "title")), UiValue("/goal_pose"));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(0, "on")), UiValue(false));
+  s.pick_mode_other_name.clear();
+  EXPECT_EQ(
+    qar_rviz_streaming::pick_notice(s, ArPickMode::Point).title,
+    "Another mode is armed on the desktop");
+}
+
+TEST(ArControlPanelStatePickNotice, NoPickToolOpenNoNoticeAndTheBlockFollowsTheArmedMode)
+{
+  ControlPanelSnapshot s = picks();
+  arm(s, ArPickMode::NavGoal);
+  ArControlPanelState state;
+  // The grid of tools, and a tool with help only: no notice.
+  state.update(s, ArControlPanelView{}, kT0);
+  EXPECT_EQ(value_of(state, ac::kPathPickOtherShow), UiValue(false));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(0, "title")), UiValue("/goal_pose"));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(0, "on")), UiValue(true));
+  state.update(s, opened("rviz_default_plugins/Interact"), after(50));
+  EXPECT_EQ(value_of(state, ac::kPathPickOtherShow), UiValue(false));
+  EXPECT_FALSE(qar_rviz_streaming::pick_notice(s, ArPickMode::Off).show);
+}
+
+TEST(ArControlPanelStatePickNotice, AHostThatFillsOnlyTheArmedModeStillShowsTheArmedToolsSwitches)
+{
+  // The flat fields of the snapshot are the armed mode's topics: a host that has not filled
+  // ControlPanelSnapshot::pick_modes yet keeps the armed tool's page as it was.
+  ControlPanelSnapshot s = live();
+  s.rviz_tools = default_tools();
+  s.pick_mode = ArPickMode::Point;
+  s.pick_topic = "/clicked_point";
+  s.pick_type = "PointStamped";
+  s.pick_topic_options = {"/clicked_point", "/other"};
+  ArControlPanelState state;
+  state.update(s, opened(kPointTool), kT0);
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(0, "title")), UiValue("/clicked_point"));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(0, "on")), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::kPathPickOtherShow), UiValue(false));
+  // The page of a tool that is not armed has nothing of its own to show then.
+  state.update(s, opened(kGoalTool), after(50));
+  EXPECT_EQ(value_of(state, ac::kPathPickOtherShow), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(0, "show")), UiValue(false));
+}
+
+TEST(ArControlPanelStatePickNotice, ASwitchLabelIsCutAtItsLeftToFifteenCharacters)
+{
+  ControlPanelSnapshot s = picks();
+  s.pick_modes[0].options = {"/clicked_point", "/a_much_longer_topic_name", "/short"};
+  ArControlPanelState state;
+  state.update(s, opened(kPointTool), kT0);
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(0, "title")), UiValue("/clicked_point"));
+  const std::string cut = value_of(state, ac::pick_topic_path(1, "title")).as_string();
+  EXPECT_EQ(cut, "...r_topic_name");
+  EXPECT_EQ(cut.size(), 15u);
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(2, "title")), UiValue("/short"));
+}
+
+TEST(ArControlPanelStatePickNotice, NamesThatWouldReadAlikeKeepTheirNamespace)
+{
+  ControlPanelSnapshot s = picks();
+  s.pick_modes[0].options = {
+    "/clicked_point", "/robot1/clicked_point", "/robot2/clicked_point", "/a/b/c/d/clicked_point"};
+  ArControlPanelState state;
+  state.update(s, opened(kPointTool), kT0);
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(0, "title")), UiValue("/clicked_point"));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(1, "title")), UiValue("/robot1...point"));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(2, "title")), UiValue("/robot2...point"));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(3, "title")), UiValue("/a...cked_point"));
+  // No namespace short enough to keep: the cut at the left stays, alike or not.
+  s.pick_modes[0].options = {
+    "/a_long_namespace/one/clicked_point", "/a_long_namespace/two/clicked_point"};
+  state.update(s, opened(kPointTool), after(50));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(0, "title")), UiValue("...licked_point"));
+  EXPECT_EQ(value_of(state, ac::pick_topic_path(1, "title")), UiValue("...licked_point"));
+  // The full topic is still the one that is published to: the line names it when no switch does.
+  EXPECT_EQ(s.pick_modes[0].options[1], "/a_long_namespace/two/clicked_point");
+}
+
+TEST(ArControlPanelStatePickNotice, TheTopicLineNamesATopicNoSwitchHoldsAlsoForAToolThatIsOff)
+{
+  ControlPanelSnapshot s = picks();
+  s.pick_modes[0].topic = "/typed/elsewhere";
+  s.pick_modes[0].index = 5;
+  ArControlPanelState state;
+  state.update(s, opened(kPointTool), kT0);
+  EXPECT_EQ(value_of(state, ac::kPathPickTopicShow), UiValue(true));
+  EXPECT_EQ(value_of(state, ac::kPathPickTopic), UiValue("/typed/elsewhere (PointStamped)"));
+}
+
+TEST(ArControlPanelStatePickNotice, EveryNoticePathChangesOnlyWhenItsTextDoes)
+{
+  ControlPanelSnapshot s = picks();
+  arm(s, ArPickMode::NavGoal);
+  ArControlPanelState state;
+  state.update(s, opened(kPointTool), kT0);
+  const std::vector<PatchEntry> again = state.update(s, opened(kPointTool), after(50));
+  EXPECT_TRUE(again.empty());
+  s.pick_pending = true;
+  s.pick_summary = "s";
+  const std::vector<PatchEntry> held = state.update(s, opened(kPointTool), after(100));
+  EXPECT_TRUE(changed(held, ac::kPathPickOtherTitle));
+  EXPECT_TRUE(changed(held, ac::kPathPickOtherLine));
+  EXPECT_TRUE(changed(held, ac::kPathPickOtherHint));
+  EXPECT_FALSE(changed(held, ac::kPathPickOtherShow));
+}
+
+TEST(ArControlPanelStatePickNotice, TheFactsOfATopicSwitchPressComeFromTheOpenedTool)
+{
+  ControlPanelSnapshot s = picks();
+  arm(s, ArPickMode::NavGoal);
+  s.pick_pending = true;
+  qar_rviz_streaming::PickTopicSwitchFacts facts =
+    qar_rviz_streaming::pick_topic_switch_facts(s, kPointTool);
+  EXPECT_EQ(facts.tool_mode, ArPickMode::Point);
+  EXPECT_EQ(facts.armed_mode, ArPickMode::NavGoal);
+  EXPECT_FALSE(facts.armed_other);
+  EXPECT_TRUE(facts.pick_pending);
+  EXPECT_EQ(facts.option_count, 2u);
+  EXPECT_EQ(facts.chosen_index, 0u);
+
+  // No pick tool open: the armed mode is meant.
+  facts = qar_rviz_streaming::pick_topic_switch_facts(s, "");
+  EXPECT_EQ(facts.tool_mode, ArPickMode::Off);
+  EXPECT_EQ(facts.option_count, 2u);
+  facts = qar_rviz_streaming::pick_topic_switch_facts(s, "rviz_default_plugins/Interact");
+  EXPECT_EQ(facts.tool_mode, ArPickMode::Off);
+
+  // A host that fills only the armed mode: the other mode holds no option.
+  ControlPanelSnapshot flat = live();
+  flat.pick_mode = ArPickMode::Point;
+  flat.pick_topic = "/p";
+  flat.pick_topic_options = {"/p", "/q", "/r"};
+  flat.pick_topic_index = 2;
+  facts = qar_rviz_streaming::pick_topic_switch_facts(flat, kPointTool);
+  EXPECT_EQ(facts.option_count, 3u);
+  EXPECT_EQ(facts.chosen_index, 2u);
+  EXPECT_EQ(qar_rviz_streaming::pick_topic_switch_facts(flat, kGoalTool).option_count, 0u);
 }

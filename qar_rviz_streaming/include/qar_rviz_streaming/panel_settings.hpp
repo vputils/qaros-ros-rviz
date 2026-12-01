@@ -28,9 +28,9 @@
 ///
 /// ## What is not a setting
 ///
-/// The record "AR State" (the AR panels that are on, the AR tools, the watched topics; see
-/// ar_restore_state.hpp) has its own place in the configuration. It is a known key here, so it
-/// is never reported as an unknown one.
+/// The record "AR State" (the AR panels that are on, the AR tools with their tabs and pop-outs,
+/// the layout of the Topics panel, the watched topics; see ar_restore_state.hpp) has its own place
+/// in the configuration. It is a known key here, so it is never reported as an unknown one.
 ///
 /// ## Texts
 ///
@@ -54,7 +54,7 @@ namespace qar_rviz_streaming
 {
 
 /// The value of the version key that @ref settings_to_save writes.
-constexpr int kPanelSettingsVersion = 5;
+constexpr int kPanelSettingsVersion = 6;
 /// The lowest settings version whose configuration does not ask for the default dock size; see
 /// @ref wants_default_dock_size.
 constexpr int kDefaultDockSizeSettingsVersion = 2;
@@ -77,9 +77,26 @@ constexpr const char * kArControlPanel = "AR Control Panel";
 constexpr const char * kArPanelCloseMode = "AR Panel Close Mode";
 constexpr const char * kArVisibility = "AR Visibility";
 constexpr const char * kWebPanelScale = "Web Panel Scale";
+/// How the AR panels move: `animated` or `step` (the variable QAR_PANEL_MOTION).
+constexpr const char * kArMotion = "AR Motion";
+/// Whether a new Qt window comes in front of the current one in AR (QAR_PANEL_SHUFFLE).
+constexpr const char * kArWindowShuffle = "AR Window Shuffle";
+/// How the Topics panel shows the page of a topic that was added: `frames` (the default: one page
+/// that holds a frame for every topic, never navigated), `buffer` (a hidden spare panel is shown)
+/// or `inplace` (the panel itself navigates). Read when the panel connects
+/// (QAR_PANEL_WEB_UPDATE).
+constexpr const char * kArWebPanelUpdate = "AR Web Panel Update";
 constexpr const char * kPickTarget = "Pick Target";
 constexpr const char * kPickFrame = "Pick Frame";
 constexpr const char * kPickTopics = "Pick Topics";
+/// Whether a pick is published at once, without the press on Confirm
+/// (QAR_PANEL_PICK_AUTO_CONFIRM). The pick mode itself is never saved: it is Off after a
+/// configuration is loaded.
+constexpr const char * kPickAutoConfirm = "AR Pick Auto Confirm";
+/// Whether a page of a topic that sends a message by itself (the one zero velocity of a velocity
+/// page that goes away) starts with that switch on. A page keeps the value it has; this one
+/// decides only for pages that are made afterwards.
+constexpr const char * kArAutoSend = "AR Auto Send";
 constexpr const char * kInviteDevice = "Invite Device";
 constexpr const char * kInviteHostname = "Invite Hostname";
 }  // namespace settings_key
@@ -177,8 +194,13 @@ bool canonicalize_setting(
 /// "Hub Port" are dropped. To reach the Hub of another PC, make the Hub of this PC a member of
 /// it and join the Hub of this PC.
 /// Each change is a sentence in @ref SettingsLoadReport::migrated. The keys that version 5 added
-/// ("AR Copy Size", "AR Copy Scale", "AR Copy Overall Scale", "Pick Topics") are missing from an
-/// older configuration, and a missing key reads as its default without a warning.
+/// ("AR Copy Size", "AR Copy Scale", "AR Copy Overall Scale", "Pick Topics") and the keys that
+/// version 6 holds ("AR Motion", "AR Window Shuffle", "AR Web Panel Update", "AR Pick Auto
+/// Confirm", whose default is off, and "AR Auto Send", whose default is on) are missing from an
+/// older configuration, and a missing key reads as its default without a warning or a sentence: a
+/// configuration of version 5 loads as it is, and so does a version 6 configuration that lacks
+/// the last keys. A saved value that a key does not accept is named in one warning and the
+/// default applies.
 SettingsText parse_saved_settings(const SettingsText & config, SettingsLoadReport & report);
 
 /// @brief Whether a loaded configuration wants the default dock size of the panel once.
@@ -227,6 +249,14 @@ std::vector<std::string> removed_environment_sentences(const EnvLookup & env);
 /// Unset or empty is false. The bool words of @ref parse_bool_word are accepted. Any other text is
 /// false and sets @p out_warning (empty otherwise). The variable is not a saved setting.
 bool auto_connect_requested(const EnvLookup & env, std::string & out_warning);
+
+/// @brief Reads the text of QAR_PANEL_SHUFFLE_MOTION: how a window of the stack of AR windows
+/// moves when it steps back or returns.
+///
+/// "animated" (any case, surrounding blanks ignored) gives true. Unset (@p text empty or blank)
+/// and "step" give false: one pose update per move. Any other text gives false and sets
+/// @p out_note (empty otherwise). The variable is not a saved setting.
+bool shuffle_motion_animated(const std::string & text, std::string & out_note);
 
 /// "action_point" | "ground_plane" | "fixed_depth" <-> the target ids of spatial_interaction.hpp.
 /// @return false (and @p out_id unchanged) for any other word.

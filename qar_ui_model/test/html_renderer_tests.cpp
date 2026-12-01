@@ -8,11 +8,14 @@
 
 #include <gtest/gtest.h>
 
+#include <regex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "qar_ui_model/ar_theme.hpp"
 #include "qar_ui_model/html_renderer.hpp"
+#include "qar_ui_model/page_metrics.hpp"
 #include "qar_ui_model/scroll_paging.hpp"
 #include "qar_ui_model/ui_model.hpp"
 
@@ -460,6 +463,20 @@ TEST(HtmlRenderer, CarriesABootDiagnosticTheRuntimeHides)
   EXPECT_EQ(render(sample_model(), bare).find("id=\"qar-diag\""), std::string::npos);
 }
 
+TEST(HtmlRenderer, TheBootHidesTheDiagnosticBoxBeforeThePagerFirstMeasures)
+{
+  // While the box stands the page reads taller than its viewport and the rail would turn on for a
+  // page that fits, so the box is hidden first and the pager is wired after it.
+  const std::string js = runtime_javascript();
+  const std::size_t hidden = js.find("diagBox.hidden = true;");
+  const std::size_t wired = js.find("    wirePager();");
+  ASSERT_NE(hidden, std::string::npos);
+  ASSERT_NE(wired, std::string::npos);
+  EXPECT_LT(hidden, wired);
+  EXPECT_EQ(js.find("    wirePager();", wired + 1), std::string::npos);  // one call
+  EXPECT_LT(wired, js.rfind("scheduleViewportReport('connect');"));
+}
+
 TEST(HtmlRenderer, RuntimeProbesTheCapabilitiesItNeeds)
 {
   const std::string js = runtime_javascript();
@@ -722,4 +739,1017 @@ TEST(HtmlRenderer, RuntimeMirrorsTheFitRules)
   // Still nothing newer than the engine that has to run it.
   EXPECT_EQ(js.find("Object.assign"), std::string::npos);
   EXPECT_EQ(js.find("=>"), std::string::npos);
+}
+
+// ---- the optional primitives of the AR control pages ------------------------------------------
+
+namespace
+{
+
+AnimationShape
+anim_shape(
+  AnimationShapeKind kind, std::vector<double> coords, AnimationInk ink = AnimationInk::Ink)
+{
+  AnimationShape out;
+  out.kind = kind;
+  out.ink = ink;
+  out.coords = std::move(coords);
+  return out;
+}
+
+Widget
+tiny_animation()
+{
+  AnimationShape dot =
+    anim_shape(AnimationShapeKind::Circle, {200.0, 112.5, 10.0}, AnimationInk::A);
+  dot.filled = true;
+  AnimationShape word = anim_shape(AnimationShapeKind::Text, {20.0, 30.0}, AnimationInk::Muted);
+  word.text = "a<b";
+  AnimationFrame first;
+  first.shapes = {anim_shape(AnimationShapeKind::Line, {10.0, 200.0, 390.0, 200.0}), dot};
+  first.caption = "Aim at the floor";
+  AnimationFrame second;
+  second.shapes = {anim_shape(AnimationShapeKind::Polyline, {20.0, 20.0, 60.0, 60.0}),
+    anim_shape(AnimationShapeKind::Rect, {150.0, 100.0, 40.0, 20.0}, AnimationInk::B), word};
+  second.caption = "Press & hold";
+  return widgets::animation("anim", {first, second});
+}
+
+}  // namespace
+
+TEST(Primitives, ARowKeepsItsColumnsAndItsWeights)
+{
+  EXPECT_EQ(render_widget_fragment(widgets::row("r").with_cols(2)),
+    "<div class=\"qar-row\" data-qar-id=\"r\" data-qar-type=\"row\" data-qar-cols=\"2\"></div>");
+  EXPECT_EQ(render_widget_fragment(widgets::row("r").add(widgets::label("a", "A").with_weight(3))
+      .add(widgets::label("b", "B"))),
+    "<div class=\"qar-row\" data-qar-id=\"r\" data-qar-type=\"row\" data-qar-weights=\"1\">"
+    "<p class=\"qar-widget qar-label qar-w3\" data-qar-id=\"a\" data-qar-type=\"label\">A</p>"
+    "<p class=\"qar-widget qar-label\" data-qar-id=\"b\" data-qar-type=\"label\">B</p></div>");
+  // Without them a row is what it was.
+  EXPECT_EQ(render_widget_fragment(widgets::row("r")),
+    "<div class=\"qar-row\" data-qar-id=\"r\" data-qar-type=\"row\"></div>");
+}
+
+TEST(Primitives, ASecondLineStandsInTheSwitchTheButtonAndTheReadout)
+{
+  EXPECT_EQ(render_widget_fragment(
+      widgets::toggle("t", "on", "Power").with_compact().with_detail_binding("t.detail")),
+    "<div class=\"qar-widget qar-toggle-widget\" data-qar-id=\"t\" data-qar-type=\"toggle\" "
+    "data-qar-bind=\"on\"><button type=\"button\" class=\"qar-toggle\" role=\"switch\" "
+    "aria-checked=\"false\" data-qar-role=\"toggle\"><span class=\"qar-toggle-track\">"
+    "<span class=\"qar-toggle-knob\"></span></span><span class=\"qar-toggle-lines\">"
+    "<span class=\"qar-toggle-title\">Power</span><span class=\"qar-detail\" "
+    "data-qar-role=\"detail\"></span></span><span class=\"qar-toggle-text\" "
+    "data-qar-role=\"text\">&mdash;</span></button></div>");
+  EXPECT_EQ(render_widget_fragment(
+      widgets::button("b", "Open", "act").with_compact().with_detail_binding("b.detail")),
+    "<div class=\"qar-widget qar-button-widget qar-button-compact\" data-qar-id=\"b\" "
+    "data-qar-type=\"button\"><button type=\"button\" class=\"qar-btn qar-action\" "
+    "data-qar-role=\"button\" data-qar-action=\"act\"><span class=\"qar-btn-lines\">"
+    "<span data-qar-role=\"text\">Open</span><span class=\"qar-detail\" "
+    "data-qar-role=\"detail\"></span></span></button></div>");
+  const std::string value = render_widget_fragment(
+    widgets::value("v", "a", "A").with_detail_binding("v.detail"));
+  EXPECT_NE(value.find("&mdash;</span></div><span class=\"qar-detail\" data-qar-role=\"detail\">"
+      "</span></div>"), std::string::npos) << value;
+  // A plain toggle puts the line after its caption, above the switch.
+  EXPECT_NE(render_widget_fragment(widgets::toggle("t", "on", "P").with_detail_binding("d"))
+    .find("<div class=\"qar-caption\">P</div><span class=\"qar-detail\""), std::string::npos);
+}
+
+TEST(Primitives, ACompactChoiceAndStatusLightHaveNoCaptionRow)
+{
+  const std::string choice = render_widget_fragment(
+    widgets::choice("c", "tab", "Tab", {{"A", "a"}, {"B", "b"}}).with_compact());
+  EXPECT_EQ(choice.find("qar-caption"), std::string::npos);
+  EXPECT_NE(choice.find("class=\"qar-widget qar-choice-widget qar-choice-compact\""),
+    std::string::npos);
+  const std::string light = render_widget_fragment(
+    widgets::status_light("s", "x", "QarOS").with_compact().with_detail_binding("x.detail"));
+  EXPECT_EQ(light.find("qar-caption"), std::string::npos);
+  EXPECT_NE(light.find("&mdash;</span><span class=\"qar-detail\" data-qar-role=\"detail\">"
+      "</span></div></div>"), std::string::npos) << light;
+  // Without compact both keep the caption row they always had.
+  EXPECT_NE(render_widget_fragment(widgets::choice("c", "tab", "Tab", {{"A", "a"}}))
+    .find("<div class=\"qar-caption\">Tab</div>"), std::string::npos);
+}
+
+TEST(Primitives, AnAnimationIsOneGroupAndOneCaptionPerFrame)
+{
+  const std::string html = render_widget_fragment(tiny_animation());
+  EXPECT_EQ(html.rfind("<div class=\"qar-widget qar-anim\" data-qar-id=\"anim\" "
+      "data-qar-type=\"animation\" data-qar-frame-ms=\"250\" data-qar-hold-ms=\"500\">"
+      "<svg class=\"qar-anim-svg\" viewBox=\"0 0 400 224\" data-qar-role=\"svg\" "
+      "aria-hidden=\"true\"><g data-qar-frame=\"0\">", 0), 0u) << html;
+  EXPECT_NE(html.find("<line class=\"qar-anim-ink\" x1=\"10\" y1=\"200\" x2=\"390\" y2=\"200\">"
+      "</line>"), std::string::npos);
+  EXPECT_NE(html.find("<circle class=\"qar-anim-a qar-anim-fill\" cx=\"200\" cy=\"112.5\" r=\"10\">"
+      "</circle></g><g data-qar-frame=\"1\" style=\"display:none\">"), std::string::npos);
+  EXPECT_NE(html.find("<polyline class=\"qar-anim-ink\" points=\"20,20 60,60\"></polyline>"),
+    std::string::npos);
+  EXPECT_NE(html.find("<rect class=\"qar-anim-b\" x=\"150\" y=\"100\" width=\"40\" height=\"20\">"
+      "</rect>"), std::string::npos);
+  // A text is escaped like any other string of the page.
+  EXPECT_NE(html.find("<text class=\"qar-anim-muted\" x=\"20\" y=\"30\">a&lt;b</text></g></svg>"),
+    std::string::npos);
+  EXPECT_NE(html.find("<p class=\"qar-anim-caption\" data-qar-frame=\"0\">Aim at the floor</p>"
+      "<p class=\"qar-anim-caption\" data-qar-frame=\"1\" style=\"display:none\">"
+      "Press &amp; hold</p></div>"), std::string::npos);
+  EXPECT_EQ(count(html, "<g "), 2u);
+  EXPECT_EQ(count(html, "<p "), 2u);
+}
+
+TEST(Primitives, TheEmbeddedModelCarriesTheFrameCountNotThePictures)
+{
+  UiModel model;
+  model.root = widgets::panel("p", "P").add(widgets::column("c").add(tiny_animation()));
+  const std::string html = render(model);
+  EXPECT_NE(html.find("\"nframes\":2"), std::string::npos);
+  EXPECT_NE(html.find("\"frameMs\":250"), std::string::npos);
+  EXPECT_EQ(html.find("\"frames\""), std::string::npos);
+  // The pictures stand in the markup once and nowhere else.
+  EXPECT_EQ(count(html, "<circle"), 1u);
+  EXPECT_EQ(count(html, "cx=\"200\""), 1u);
+  // The model that was rendered keeps them.
+  EXPECT_EQ(model.root.children[0].children[0].frames.size(), 2u);
+}
+
+TEST(Primitives, TheOverlayChromeHasNoHeaderAndNoStatusLine)
+{
+  UiModel model;
+  model.root = widgets::panel("p", "Title of the page").with_description("a subtitle")
+    .add(widgets::label("l", "Row"));
+  HtmlRenderOptions overlay;
+  overlay.chrome = PageChrome::Overlay;
+  const std::string html = render(model, overlay);
+  // (The stylesheet names these classes; the markup must not use them.)
+  EXPECT_EQ(html.find("class=\"qar-title\""), std::string::npos);
+  EXPECT_EQ(html.find("class=\"qar-header\""), std::string::npos);
+  EXPECT_EQ(html.find("class=\"qar-subtitle\""), std::string::npos);
+  EXPECT_EQ(html.find("class=\"qar-footer\""), std::string::npos);
+  EXPECT_EQ(html.find("id=\"qar-status\""), std::string::npos);
+  EXPECT_NE(html.find("<main class=\"qar-panel qar-panel-overlay\" data-qar-id=\"p\" "
+      "data-qar-type=\"panel\"><div class=\"qar-conn qar-conn-overlay\" id=\"qar-connection\" "
+      "data-qar-state=\"offline\">"), std::string::npos);
+  EXPECT_NE(html.find(
+      "id=\"qar-connection-text\">Offline</span></div><div class=\"qar-panel-body\">"
+      "<p class=\"qar-widget qar-label\""), std::string::npos);
+  // The page chip the runtime fills is still there, once; the standard page is unchanged.
+  EXPECT_EQ(count(html, "id=\"qar-connection\""), 1u);
+  const std::string standard = render(model);
+  EXPECT_NE(standard.find("<h1 class=\"qar-title\">Title of the page</h1>"), std::string::npos);
+  EXPECT_NE(standard.find("id=\"qar-status\""), std::string::npos);
+  EXPECT_EQ(standard.find("qar-panel-overlay"), std::string::npos);
+}
+
+TEST(Primitives, TheStylesheetOfThePrimitivesComesOnlyWithTheirUse)
+{
+  const std::string base_css = render_theme_css(ArTheme::dark());
+  const std::string primitives = render_primitives_css(ArTheme::dark());
+  EXPECT_FALSE(primitives.empty());
+  EXPECT_LT(primitives.size(), 16000u);  // one string literal of the MSVC limit
+  EXPECT_EQ(primitives.find("hover"), std::string::npos);
+  EXPECT_EQ(render_primitives_css(ArTheme::dark()), primitives);  // deterministic
+  for (const char * rule : {".qar-detail", "data-qar-cols=\"2\"", "data-qar-weights",
+      "data-qar-active=\"1\"",
+      "data-qar-active=\"b\"", "data-qar-indent=\"6\"", "data-qar-disabled=\"1\"",
+      "data-qar-socket=\"offline\"", ".qar-panel-overlay", ".qar-scroll-host", ".qar-anim-svg",
+      "data-qar-noanim"})
+  {
+    EXPECT_NE(primitives.find(rule), std::string::npos) << rule;
+  }
+  // The text of a compact button and of a choice chip never wraps: a long one is cut with "...".
+  EXPECT_NE(
+    primitives.find(
+      ".qar-button-compact .qar-btn,.qar-choice-compact .qar-chip"
+      "{white-space:nowrap;overflow:hidden}"),
+    std::string::npos);
+  EXPECT_NE(primitives.find("text-overflow:ellipsis"), std::string::npos);
+  // The plain button keeps its wrapping: a long label of a generated page needs it.
+  EXPECT_EQ(render_theme_css(ArTheme::dark()).find("white-space:nowrap;overflow:hidden"),
+    std::string::npos);
+  // Every length is a calc() over the theme's variables; the one exemption is the drawing.
+  std::string stripped = primitives;
+  for (const char * allowed : {"stroke-width:3", "font-size:18px"}) {
+    for (std::size_t at = stripped.find(allowed); at != std::string::npos;
+      at = stripped.find(allowed)) {
+      stripped.erase(at, std::string(allowed).size());
+    }
+  }
+  for (std::size_t i = 1; i < stripped.size(); ++i) {
+    if (stripped[i] == 'p' && stripped[i + 1] == 'x' && stripped[i - 1] >= '0' &&
+        stripped[i - 1] <= '9') {
+      ADD_FAILURE() << "a bare pixel length near: " << stripped.substr(i > 30 ? i - 30 : 0, 40);
+      break;
+    }
+  }
+
+  // A model that uses none of them renders the stylesheet it always had; one that does gets the
+  // rules after it.
+  UiModel plain;
+  plain.root = widgets::panel("p", "P").add(widgets::value("v", "a"));
+  const std::string plain_html = render(plain);
+  EXPECT_EQ(plain_html.find(".qar-detail"), std::string::npos);
+  EXPECT_FALSE(model_uses_primitives(plain));
+  UiModel used;
+  used.root = widgets::panel("p", "P").add(widgets::button("b", "B", "a").with_compact());
+  const std::string used_html = render(used);
+  EXPECT_TRUE(model_uses_primitives(used));
+  EXPECT_NE(used_html.find(base_css + primitives + "</style>"), std::string::npos);
+  EXPECT_EQ(count(used_html, "\n.qar-detail{"), 1u);
+  for (const auto & widget : {
+      widgets::row("r").with_cols(2), widgets::column("c").with_scroll_host(),
+      widgets::value("v", "a").with_detail_binding("d"), widgets::label("l", "x").with_weight(2),
+      widgets::toggle("t", "a").with_active_binding("m"),
+      widgets::row("w").with_indent_binding("i"),
+      widgets::toggle("e", "a").with_enabled_binding("e"), tiny_animation(),
+      widgets::column("q").with_visible_binding("a").with_visible_equals(UiValue("x"))})
+  {
+    UiModel one;
+    one.root = widgets::panel("p", "P").add(widget);
+    EXPECT_TRUE(model_uses_primitives(one)) << widget.id;
+  }
+  HtmlRenderOptions overlay;
+  overlay.chrome = PageChrome::Overlay;
+  EXPECT_NE(render(plain, overlay).find(".qar-conn-overlay"), std::string::npos);
+}
+
+TEST(Primitives, AScrollHostMarksItselfAndItsPanel)
+{
+  EXPECT_EQ(render_widget_fragment(widgets::column("h").with_scroll_host()),
+    "<div class=\"qar-column qar-scroll-host\" data-qar-id=\"h\" data-qar-type=\"column\"></div>");
+  EXPECT_NE(render_widget_fragment(widgets::section("h", "S").with_scroll_host())
+    .find("<section class=\"qar-section qar-scroll-host\""), std::string::npos);
+  UiModel model;
+  model.root = widgets::panel("p", "P").add(widgets::column("h").with_scroll_host());
+  EXPECT_NE(render(model).find("<main class=\"qar-panel qar-hosted\""), std::string::npos);
+  model.root.children[0].scroll_host = false;
+  EXPECT_EQ(render(model).find("qar-hosted\""), std::string::npos);
+}
+
+TEST(Primitives, TheRuntimeReadsTheNewBindingsAndStaysEs5)
+{
+  const std::string js = runtime_javascript();
+  for (const char * token : {"w.showEq", "sameValue(getPath(doc, entry.showSegs), w.showEq)",
+      "w.detailBind", "w.activeBind", "w.indentBind", "w.enabledBind", "data-qar-active",
+      "data-qar-indent", "data-qar-disabled", "data-qar-socket", "data-qar-noanim",
+      "function sendProbe(", "type: 'probe'", "svg_anim", "inner_scroll", "flex_gap", "boot_ms",
+      "function setupAnimations(", "function stepAnimation(", "offsetParent", "frameMs", "holdMs",
+      "hostEl", ".qar-hosted .qar-scroll-host"})
+  {
+    EXPECT_NE(js.find(token), std::string::npos) << token;
+  }
+  // The word of the active binding is a short lower-case word, 1 to 8 letters.
+  EXPECT_NE(js.find("/^[a-z]{1,8}$/"), std::string::npos);
+  // The level of the indent is clamped to 0..6.
+  EXPECT_NE(js.find("Math.max(0, Math.min(6, Math.floor(level)))"), std::string::npos);
+  // One timer for every animation, and none in a page that has none.
+  EXPECT_EQ(count(js, "stepAnimation(animations["), 1u);
+  EXPECT_NE(js.find("if (animations.length) {"), std::string::npos);
+  // The page sends its probe after its hello.
+  EXPECT_NE(js.find("runtime: RUNTIME });\n      sendProbe();"), std::string::npos);
+  // A page whose socket is not open takes no new value.
+  EXPECT_NE(js.find("if (!(ws && ws.readyState === 1)) { refresh(entry); return null; }"),
+    std::string::npos);
+  EXPECT_EQ(js.find("innerHTML"), std::string::npos);
+  EXPECT_EQ(js.find("eval("), std::string::npos);
+  EXPECT_EQ(js.find("=>"), std::string::npos);
+  EXPECT_EQ(js.find("http://"), std::string::npos);  // the SVG namespace is written in pieces
+  for (unsigned char c : js) {
+    ASSERT_LT(c, 0x80u) << "runtime must be pure ASCII";
+  }
+}
+
+TEST(Primitives, ThePagerRailOfAHostThatHoldsFramesFollowsTheHostsOwnOverflow)
+{
+  // The page of each frame pages itself, so a page whose scroll host holds frames raises its rail
+  // only for what the host holds itself, by the host's own overflow and not by the height of the
+  // document; the check for frames is made once at boot, after the host is known.
+  const std::string js = runtime_javascript();
+  EXPECT_NE(
+    js.find("hostHoldsFrames = !!(hostEl && hostEl.querySelector('[data-qar-type=\"frame\"]'))"),
+    std::string::npos);
+  EXPECT_NE(js.find("if (hostHoldsFrames) {"), std::string::npos);
+  EXPECT_NE(js.find("setPagerMode(view > 0 && content > view + OVERFLOW_TOLERANCE_PX);"),
+    std::string::npos);
+  EXPECT_LT(js.find("hostEl = document.querySelector('.qar-hosted .qar-scroll-host');"),
+    js.find("hostHoldsFrames = !!("));
+}
+
+TEST(Primitives, AnAnimationPageStaysUnderTheByteBudget)
+{
+  // 8 frames of 12 shapes, the size of the animations of the tool help: one widget well under
+  // 8 KB of markup, so that 8 of them stay under 64 KB.
+  std::vector<AnimationFrame> frames;
+  for (int f = 0; f < 8; ++f) {
+    AnimationFrame frame;
+    for (int s = 0; s < 12; ++s) {
+      frame.shapes.push_back(anim_shape(AnimationShapeKind::Line,
+          {10.0 * s, 20.0 + f, 10.0 * s + 40.0, 100.0 + f}));
+    }
+    frame.caption = "Step " + std::to_string(f);
+    frames.push_back(std::move(frame));
+  }
+  const std::string html = render_widget_fragment(widgets::animation("big", frames));
+  EXPECT_LT(html.size(), 8u * 1024u) << html.size();
+}
+
+TEST(Primitives, AReservedColumnAndACompactLabelMarkTheirMarkup)
+{
+  EXPECT_EQ(render_widget_fragment(widgets::column("c").with_min_rows(1)),
+    "<div class=\"qar-column\" data-qar-id=\"c\" data-qar-type=\"column\" "
+    "data-qar-min-rows=\"1\"></div>");
+  EXPECT_EQ(render_widget_fragment(widgets::label("l", "Text").with_compact()),
+    "<p class=\"qar-widget qar-label qar-label-small\" data-qar-id=\"l\" data-qar-type=\"label\">"
+    "Text</p>");
+  EXPECT_EQ(render_widget_fragment(widgets::label("l", "Text")),
+    "<p class=\"qar-widget qar-label\" data-qar-id=\"l\" data-qar-type=\"label\">Text</p>");
+  // The runtime sets the text of a label from the document.
+  EXPECT_NE(runtime_javascript().find("w.type === 'label'"), std::string::npos);
+}
+
+TEST(Primitives, TheMeasureKnowsTheNewPrimitives)
+{
+  const ArTheme theme = ArTheme::dark();
+  const double touch = theme.touch_target_px;
+  const double small = theme.small_font_px * kPageLineHeight;
+  EXPECT_DOUBLE_EQ(
+    measure_widget_height(widgets::button("b", "B", "a").with_compact(), theme), touch);
+  EXPECT_DOUBLE_EQ(
+    measure_widget_height(
+      widgets::button("b", "B", "a").with_compact().with_detail_binding("d"), theme),
+    touch);
+  EXPECT_GT(measure_widget_height(widgets::button("b", "B", "a"), theme), touch) << "the ack line";
+  EXPECT_DOUBLE_EQ(
+    measure_widget_height(widgets::choice("c", "x", "C", {{"A", "a"}}).with_compact(), theme),
+    touch);
+  EXPECT_GT(measure_widget_height(widgets::choice("c", "x", "C", {{"A", "a"}}), theme), touch);
+  EXPECT_DOUBLE_EQ(
+    measure_widget_height(widgets::status_light("s", "x").with_compact(), theme), theme.chip_px);
+  EXPECT_DOUBLE_EQ(measure_widget_height(widgets::label("l", "x").with_compact(), theme), small);
+  EXPECT_GT(measure_widget_height(widgets::label("l", "x"), theme), small);
+  EXPECT_DOUBLE_EQ(
+    measure_widget_height(widgets::toggle("t", "x").with_compact().with_detail_binding("d"), theme),
+    touch);
+  EXPECT_DOUBLE_EQ(
+    measure_widget_height(widgets::value("v", "x", "V").with_detail_binding("d"), theme),
+    measure_widget_height(widgets::value("v", "x", "V"), theme) + small + theme.gap_tight_px);
+
+  // An animation is its picture (400 x 224 design px at the default block) and one line of text.
+  const double picture = theme.block_px * 28.0 / 15.0;
+  EXPECT_DOUBLE_EQ(picture, 224.0);
+  EXPECT_DOUBLE_EQ(
+    measure_widget_height(tiny_animation(), theme),
+    picture + theme.gap_tight_px + theme.base_font_px * kPageLineHeight);
+
+  // A row of four with two columns is two lines; with weights it stays one.
+  Widget grid = widgets::row("g").with_cols(2);
+  Widget strip = widgets::row("s");
+  for (int i = 0; i < 4; ++i) {
+    grid.add(widgets::button("b" + std::to_string(i), "B", "a").with_compact());
+    strip.add(widgets::button("w" + std::to_string(i), "B", "a").with_compact().with_weight(1 + i));
+  }
+  EXPECT_DOUBLE_EQ(measure_widget_height(grid, theme), 2 * touch + theme.gap_px);
+  EXPECT_DOUBLE_EQ(measure_widget_height(strip, theme), touch);
+  Widget wide = widgets::row("w3").with_cols(3);
+  for (int i = 0; i < 3; ++i) {
+    wide.add(widgets::button("c" + std::to_string(i), "B", "a").with_compact());
+  }
+  EXPECT_DOUBLE_EQ(measure_widget_height(wide, theme), touch);
+
+  // A reserved column keeps the height of its rows when it is empty or short, and grows past it.
+  EXPECT_DOUBLE_EQ(measure_widget_height(widgets::column("c").with_min_rows(1), theme), touch);
+  EXPECT_DOUBLE_EQ(
+    measure_widget_height(widgets::column("c").with_min_rows(3), theme),
+    3 * touch + 2 * theme.touch_gap_px);
+  Widget tall = widgets::column("c").with_min_rows(1);
+  tall.add(widgets::button("a", "A", "a").with_compact()).add(
+    widgets::button("b", "B", "a").with_compact());
+  EXPECT_DOUBLE_EQ(measure_widget_height(tall, theme), 2 * touch + theme.gap_px);
+}
+
+// ---- frames, notices and the table rules --------------------------------------------------------
+
+namespace
+{
+
+UiModel
+frame_page()
+{
+  UiModel model;
+  model.root = widgets::panel("p", "P").add(
+    widgets::column("host").with_scroll_host()
+    .add(widgets::frame("fr0", "Topic 0", "frames.f0.src")
+      .with_visible_binding("tabs.slot").with_visible_equals(UiValue("0"))
+      .with_ready_binding("frames.f0.ready").with_loading_binding("frames.f0.loading")));
+  return model;
+}
+
+}  // namespace
+
+TEST(Frames, AFrameIsOneIframeAndOneWaitingTextAndStartsHiddenOnABlankPage)
+{
+  const std::string html = render_widget_fragment(
+    widgets::frame("fr0", "Topic 0", "frames.f0.src").with_visible_binding("tabs.slot")
+    .with_visible_equals(UiValue("0")));
+  EXPECT_EQ(html,
+    "<div class=\"qar-widget qar-frame-host\" data-qar-id=\"fr0\" data-qar-type=\"frame\" "
+    "style=\"display:none\"><iframe class=\"qar-frame\" data-qar-role=\"frame\" "
+    "data-qar-ready=\"0\" src=\"about:blank\" scrolling=\"no\" title=\"Topic 0\"></iframe>"
+    "<div class=\"qar-frame-loading\" data-qar-role=\"loading\"></div></div>");
+  // The address of the page never stands in the markup: it comes from the document.
+  EXPECT_EQ(html.find("/p/"), std::string::npos);
+}
+
+TEST(Frames, TheModelBlockCarriesTheThreeBindingsAndThePageAllowsOnlyItsOwnFrames)
+{
+  const UiModel model = frame_page();
+  EXPECT_TRUE(model_has_frame(model));
+  EXPECT_TRUE(model_uses_primitives(model));
+  const std::string html = render(model);
+  for (const char * key : {"\"srcBind\":\"frames.f0.src\"", "\"readyBind\":\"frames.f0.ready\"",
+      "\"loadingBind\":\"frames.f0.loading\"", "\"type\":\"frame\""})
+  {
+    EXPECT_NE(html.find(key), std::string::npos) << key;
+  }
+  EXPECT_NE(html.find("base-uri 'none'; form-action 'none'; frame-src 'self'\">"),
+    std::string::npos);
+  EXPECT_NE(html.find(".qar-frame-host{"), std::string::npos) << "the rules come with the widget";
+
+  // A page without a frame keeps the policy it always had, and no rule of the frame.
+  const std::string plain = render(sample_model());
+  EXPECT_EQ(plain.find("frame-src"), std::string::npos);
+  EXPECT_NE(plain.find("base-uri 'none'; form-action 'none'\">"), std::string::npos);
+  EXPECT_FALSE(model_has_frame(sample_model()));
+  EXPECT_EQ(plain.find(".qar-frame-host"), std::string::npos);
+
+  // Without the policy meta there is nothing to extend.
+  HtmlRenderOptions bare;
+  bare.include_csp = false;
+  EXPECT_EQ(render(model, bare).find("frame-src"), std::string::npos);
+}
+
+TEST(Frames, TheRuntimeLoadsOnlyAddressesOfThisServerAndWritesTheAddressOnce)
+{
+  const std::string js = runtime_javascript();
+  const std::string key = "var FRAME_SRC = /";
+  const std::size_t begin = js.find(key);
+  ASSERT_NE(begin, std::string::npos);
+  const std::size_t end = js.find("/;", begin);
+  ASSERT_NE(end, std::string::npos);
+  const std::regex allowed(js.substr(begin + key.size(), end - begin - key.size()));
+  const std::string token = "0123456789abcdef0123456789abcdef";
+  EXPECT_TRUE(std::regex_search("/p/" + token + "/", allowed));
+  EXPECT_TRUE(std::regex_search("/p/" + token + "/?frame=1", allowed));
+  const std::vector<std::string> refused = {
+    "http://x/", "https://x/p/" + token + "/", "javascript:alert(1)", "//x/p/" + token + "/",
+    "data:text/html,x", "about:blank", "/", "/p/", "/p/short/", "/p/" + token,
+    "/p/" + token + "/../x", "/p/" + token + "/x", "/p/0123456789ABCDEF0123456789ABCDEF/",
+    "/q/" + token + "/", " /p/" + token + "/", "/p/" + token + "/ ",
+    "/p/" + token + "/?<script>"};
+  for (const std::string & bad : refused) {
+    EXPECT_FALSE(std::regex_search(bad, allowed)) << bad;
+  }
+
+  // The address is an attribute write that happens only when it changes; refused ones are counted.
+  EXPECT_NE(js.find("function refreshFrame("), std::string::npos);
+  EXPECT_NE(js.find("if (entry.frameSrc !== want) {"), std::string::npos);
+  EXPECT_NE(js.find("frame.setAttribute('src', want);"), std::string::npos);
+  EXPECT_NE(js.find("frameRefused++"), std::string::npos);
+  EXPECT_NE(js.find("case 'frame':"), std::string::npos);
+  EXPECT_NE(js.find("w.srcBind"), std::string::npos);
+  EXPECT_NE(js.find("w.readyBind"), std::string::npos);
+  EXPECT_NE(js.find("w.loadingBind"), std::string::npos);
+}
+
+TEST(Frames, TheRuntimeTestsFrameLoadingBeforeItSpeaksOfIt)
+{
+  const std::string js = runtime_javascript();
+  // The test runs only for a page with a frame widget and the probe waits for its answer.
+  EXPECT_NE(js.find("if (hasFrame) { startFrameTest(); }"), std::string::npos);
+  EXPECT_NE(js.find("if (frameTest === 'pending') { probeWaiting = true; return; }"),
+    std::string::npos);
+  EXPECT_NE(js.find("var FRAME_TEST_MS = 5000;"), std::string::npos);
+  EXPECT_NE(js.find("body.frame_load = frameTest === 'ok';"), std::string::npos);
+  // The copy of the page that the test frame loads stops before it connects.
+  EXPECT_NE(js.find("window.location.hash === '#qar-frame-probe') { return; }"),
+    std::string::npos);
+  EXPECT_NE(js.find("'#qar-frame-probe'"), std::string::npos);
+}
+
+TEST(Frames, APageInsideAFrameMarksItselfAndReportsNoViewport)
+{
+  const std::string js = runtime_javascript();
+  EXPECT_NE(js.find("embedded = window.self !== window.top;"), std::string::npos);
+  EXPECT_NE(js.find("setAttribute('data-qar-embedded', '1')"), std::string::npos);
+  EXPECT_NE(js.find("if (embedded) { return false; }"), std::string::npos);
+
+  const std::string css = render_theme_css(ArTheme::dark());
+  for (const char * rule : {"[data-qar-embedded] .qar-header", "[data-qar-embedded] .qar-footer",
+      "[data-qar-embedded] .qar-conn-overlay", "[data-qar-embedded] [data-qar-id=\"tp_back_bar\"]"})
+  {
+    EXPECT_NE(css.find(rule), std::string::npos) << rule;
+  }
+  // The rail of the page itself stays.
+  EXPECT_EQ(css.find("[data-qar-embedded] .qar-scroll"), std::string::npos);
+}
+
+TEST(Frames, TheFrameFillsItsParentAndAnUnreadyFrameIsInvisible)
+{
+  const std::string css = render_primitives_css(ArTheme::dark());
+  for (const char * rule : {
+      ".qar-frame-host{position:relative;flex:1 1 auto;min-height:var(--qar-block)}",
+      ".qar-frame{position:absolute;top:0;left:0;width:100%;height:100%;border:0;",
+      ".qar-frame[data-qar-ready=\"0\"]{visibility:hidden}",
+      ".qar-frame[data-qar-ready=\"1\"]+.qar-frame-loading,.qar-frame-loading:empty{display:none}"})
+  {
+    EXPECT_NE(css.find(rule), std::string::npos) << rule;
+  }
+}
+
+TEST(Frames, TheMeasureCountsAFrameAsFourBlocks)
+{
+  const ArTheme theme;
+  EXPECT_DOUBLE_EQ(
+    measure_widget_height(widgets::frame("f", "F", "a.src"), theme), 4.0 * theme.block_px);
+}
+
+TEST(Notice, AWarnToneMarksTheContainerAndComesWithItsRules)
+{
+  Widget notice = widgets::column("n").with_tone("warn")
+    .add(widgets::label("n_t", "Goal is armed")).add(widgets::label("n_l", "line"))
+    .add(widgets::label("n_h", "hint").with_compact());
+  const std::string html = render_widget_fragment(notice);
+  EXPECT_NE(html.find("<div class=\"qar-column qar-notice qar-notice-warn\" data-qar-id=\"n\""),
+    std::string::npos) << html;
+  EXPECT_NE(render_widget_fragment(
+      widgets::section("s", "S").with_tone("warn")).find("qar-section qar-notice qar-notice-warn"),
+    std::string::npos);
+  // A container without a tone renders as before.
+  EXPECT_EQ(render_widget_fragment(widgets::column("n")).find("qar-notice"), std::string::npos);
+
+  UiModel model;
+  model.root = widgets::panel("p", "P").add(notice);
+  EXPECT_TRUE(model_uses_primitives(model));
+  const std::string css = render_primitives_css(ArTheme::dark());
+  for (const char * rule : {
+      ".qar-notice-warn{border-left:var(--qar-gap-tight) solid var(--qar-warn)}",
+      ".qar-notice-warn>:nth-child(1){font-size:var(--qar-font-value);font-weight:700;"
+      "color:var(--qar-warn)}",
+      ".qar-notice-warn>:nth-child(2){font-size:var(--qar-font);",
+      ".qar-notice-warn>:nth-child(3){font-size:var(--qar-font-small);",
+      ".qar-notice-warn>:empty{display:none}"})
+  {
+    EXPECT_NE(css.find(rule), std::string::npos) << rule;
+  }
+}
+
+TEST(TableCss, AHeaderOverANumberColumnIsRightAlignedAndTextCellsMayWrap)
+{
+  const std::string css = render_theme_css(ArTheme::dark());
+  EXPECT_NE(css.find(".qar-table th.qar-num{text-align:right}"), std::string::npos);
+  EXPECT_NE(css.find(".qar-table td.qar-num{text-align:right}"), std::string::npos);
+  EXPECT_NE(css.find(".qar-table th .qar-unit{text-transform:none}"), std::string::npos);
+  EXPECT_NE(css.find(".qar-table td:not(.qar-num){white-space:normal;word-break:break-word;"
+      "overflow-wrap:anywhere}"), std::string::npos);
+  // The number cells keep the rule that keeps them on one line.
+  EXPECT_NE(css.find(".qar-table th,.qar-table td{height:var(--qar-row);"), std::string::npos);
+
+  // The runtime marks the header of a column whose first filled cell is a number, over all rows.
+  const std::string js = runtime_javascript();
+  EXPECT_NE(js.find("heads[hc].className = numeric ? 'qar-num' : '';"), std::string::npos);
+  EXPECT_NE(js.find("numeric = typeof first === 'number';"), std::string::npos);
+}
+
+TEST(PagerRail, TheChipStandsLeftOfTheRailAndAScrollHostKeepsItsFocusRing)
+{
+  const std::string css = render_primitives_css(ArTheme::dark());
+  EXPECT_NE(css.find("[data-qar-pager] .qar-conn-overlay{right:calc(var(--qar-touch) + "
+      "var(--qar-gap) * 3)}"), std::string::npos);
+  // The reserve of the first row is not needed when the chip is hidden by a frame.
+  EXPECT_NE(css.find("[data-qar-embedded] .qar-panel-overlay .qar-panel-body>:first-child"
+      "{padding-right:0}"), std::string::npos);
+  // The outline of a button at the edge of the scrolling column is not cut by its overflow.
+  EXPECT_NE(css.find(".qar-column.qar-scroll-host{padding:calc(var(--qar-focus) + "
+      "var(--qar-border-w))}"), std::string::npos);
+}
+
+// --- Controls that need no keyboard ------------------------------------------
+
+namespace
+{
+
+std::size_t
+count_of(const std::string & text, const std::string & needle)
+{
+  std::size_t count = 0;
+  for (std::size_t at = text.find(needle); at != std::string::npos;
+    at = text.find(needle, at + needle.size()))
+  {
+    ++count;
+  }
+  return count;
+}
+
+}  // namespace
+
+TEST(KeyboardFree, ATypedEntryOffStepperHasNoInputElement)
+{
+  const std::string typed =
+    render_widget_fragment(widgets::number("n", "x", "X").with_action("set"));
+  EXPECT_NE(typed.find("<input"), std::string::npos) << "the default page is unchanged";
+
+  const std::string fragment = render_widget_fragment(
+    widgets::number("n", "x", "X").with_range(-5, 5).with_step(0.5).with_unit("m")
+    .with_typed_entry(false).with_action("set"));
+  EXPECT_EQ(fragment.find("<input"), std::string::npos) << fragment;
+  EXPECT_NE(fragment.find("data-qar-role=\"dec\""), std::string::npos);
+  EXPECT_NE(fragment.find("data-qar-role=\"inc\""), std::string::npos);
+  EXPECT_NE(fragment.find("<span class=\"qar-readout-value\""), std::string::npos);
+  EXPECT_NE(fragment.find("data-qar-role=\"value\""), std::string::npos);
+}
+
+TEST(KeyboardFree, SliderComponentsRenderThreeRangeRowsWithButtons)
+{
+  const std::string fragment = render_widget_fragment(
+    widgets::vector3("v", "pos", "Position").with_range(-20, 20).with_step(0.05)
+    .with_slider_components().with_typed_entry(false).with_action("set"));
+  EXPECT_EQ(count_of(fragment, "type=\"range\""), 3u) << fragment;
+  EXPECT_EQ(count_of(fragment, "data-qar-role=\"dec\""), 3u);
+  EXPECT_EQ(count_of(fragment, "data-qar-role=\"inc\""), 3u);
+  EXPECT_EQ(fragment.find("type=\"number\""), std::string::npos);
+  EXPECT_EQ(fragment.find("<input class=\"qar-field\""), std::string::npos);
+  EXPECT_NE(fragment.find("min=\"-20"), std::string::npos);
+  EXPECT_NE(fragment.find("max=\"20"), std::string::npos);
+  EXPECT_NE(fragment.find("step=\"0.05\""), std::string::npos);
+  for (const char * name : {"x", "y", "z"}) {
+    EXPECT_NE(fragment.find(std::string("data-qar-role=\"value\" data-qar-component=\"") + name),
+      std::string::npos) << name;
+  }
+  // Not editable: plain readouts, as before.
+  const std::string shown = render_widget_fragment(
+    widgets::vector3("v", "pos", "Position").with_range(-20, 20).with_step(0.05)
+    .with_slider_components().with_editable(false));
+  EXPECT_EQ(shown.find("type=\"range\""), std::string::npos);
+}
+
+TEST(KeyboardFree, TheQuaternionWithSliderComponentsHasRollPitchYawSliders)
+{
+  const std::string fragment = render_widget_fragment(
+    widgets::quaternion("q", "rot", "Orientation").with_slider_components()
+    .with_typed_entry(false).with_step(5).with_action("set"));
+  EXPECT_EQ(count_of(fragment, "type=\"range\""), 3u) << fragment;
+  for (const char * name : {"roll", "pitch", "yaw"}) {
+    EXPECT_NE(fragment.find(std::string("type=\"range\" data-qar-role=\"input\" "
+        "data-qar-component=\"") + name), std::string::npos) << name;
+  }
+  EXPECT_NE(fragment.find("min=\"-180"), std::string::npos);
+  EXPECT_NE(fragment.find("max=\"180"), std::string::npos);
+  EXPECT_NE(fragment.find("step=\"5"), std::string::npos);
+  // x y z w stay read-only values.
+  EXPECT_NE(fragment.find("data-qar-component=\"w\""), std::string::npos);
+  EXPECT_EQ(fragment.find("<input class=\"qar-field\""), std::string::npos);
+}
+
+TEST(KeyboardFree, TheQuaternionKeepsItsDisplayModeInsideItsOpeningTag)
+{
+  // The attribute is part of the tag; written after the tag it showed as text above the widget.
+  for (const char * mode : {"both", "quaternion", "euler"}) {
+    qar_ui_model::QuaternionDisplay display = qar_ui_model::QuaternionDisplay::Both;
+    ASSERT_TRUE(qar_ui_model::quaternion_display_from_string(mode, display));
+    Widget widget = widgets::quaternion("q", "rot", "Orientation");
+    widget.quaternion_display = display;
+    const std::string fragment = render_widget_fragment(widget);
+    const std::string attribute = std::string("data-qar-display=\"") + mode + "\"";
+    const std::size_t at = fragment.find(attribute);
+    ASSERT_NE(at, std::string::npos) << mode << ": " << fragment;
+    EXPECT_LT(at, fragment.find('>')) << mode << ": the attribute is outside the tag";
+    EXPECT_EQ(fragment.find(attribute, at + 1), std::string::npos);
+    EXPECT_EQ(fragment.rfind(">" + attribute), std::string::npos);
+  }
+}
+
+TEST(KeyboardFree, AListPickerRendersArrowsTheValueAndAHiddenPagedList)
+{
+  const std::string fragment = render_widget_fragment(
+    widgets::list_picker("pick", "frame", "Frame", "options.frames").with_action("set"));
+  EXPECT_EQ(fragment.find("<input"), std::string::npos) << "nothing can take focus";
+  EXPECT_EQ(fragment.find("<select"), std::string::npos);
+  EXPECT_NE(fragment.find("data-qar-type=\"listpicker\""), std::string::npos);
+  for (const char * role : {"lp-prev", "lp-current", "lp-next", "lp-up", "lp-down", "lp-close"}) {
+    EXPECT_EQ(count_of(fragment, std::string("data-qar-role=\"") + role + "\""), 1u) << role;
+  }
+  EXPECT_EQ(count_of(fragment, "data-qar-role=\"lp-row\""), 5u);
+  EXPECT_NE(fragment.find("data-qar-role=\"lp-list\" role=\"radiogroup\" style=\"display:none\""),
+    std::string::npos) << "the list starts closed";
+  // The list sits under the row of the three buttons.
+  EXPECT_LT(fragment.find("lp-current"), fragment.find("lp-list"));
+}
+
+TEST(KeyboardFree, EveryNewPressableIsABigButton)
+{
+  const std::string fragments[] = {
+    render_widget_fragment(widgets::list_picker("pick", "frame", "Frame", "options.frames")),
+    render_widget_fragment(
+      widgets::vector3("v", "pos").with_range(-1, 1).with_step(0.1).with_slider_components()),
+    render_widget_fragment(widgets::number("n", "x").with_typed_entry(false)),
+  };
+  for (const std::string & fragment : fragments) {
+    const std::size_t buttons = count_of(fragment, "<button");
+    EXPECT_GT(buttons, 0u);
+    // Every button wears the class whose minimum is the touch target.
+    EXPECT_EQ(count_of(fragment, "<button type=\"button\" class=\"qar-btn"), buttons) << fragment;
+  }
+}
+
+TEST(KeyboardFree, ThePageRuntimeCarriesThePickerAndTheSliderComponentsInEs5)
+{
+  const std::string js = runtime_javascript();
+  EXPECT_NE(js.find("function wireListPicker"), std::string::npos);
+  EXPECT_NE(js.find("function refreshListPicker"), std::string::npos);
+  EXPECT_NE(js.find("function wireSliderComponent"), std::string::npos);
+  EXPECT_NE(js.find("case 'listpicker'"), std::string::npos);
+  EXPECT_NE(js.find("w.sliderComponents"), std::string::npos);
+  EXPECT_NE(js.find("typedEntry"), std::string::npos);
+  EXPECT_EQ(js.find("=>"), std::string::npos);
+  EXPECT_EQ(js.find("let "), std::string::npos);
+  EXPECT_EQ(js.find("const "), std::string::npos);
+  EXPECT_EQ(js.find("`"), std::string::npos);
+  EXPECT_EQ(js.find("<select"), std::string::npos);
+  for (const char c : js) {
+    EXPECT_LT(static_cast<unsigned char>(c), 0x80u) << "the runtime is pure ASCII";
+    if (static_cast<unsigned char>(c) >= 0x80u) {
+      break;
+    }
+  }
+}
+
+TEST(KeyboardFree, ThePageOfAModelWithoutTheNewFieldsCarriesNoneOfThem)
+{
+  UiModel model;
+  model.root = widgets::panel("p", "P").add(widgets::number("n", "x", "X").with_action("set"));
+  model.initial_data = UiValue::object();
+  std::string html;
+  std::vector<UiProblem> problems;
+  ASSERT_TRUE(render_html_page(model, HtmlRenderOptions{}, html, problems));
+  EXPECT_EQ(html.find("\"typedEntry\""), std::string::npos);
+  EXPECT_EQ(html.find("\"sliderComponents\""), std::string::npos);
+  EXPECT_EQ(html.find("\"optionsBind\""), std::string::npos);
+  EXPECT_NE(html.find("type=\"number\""), std::string::npos);
+}
+
+TEST(KeyboardFree, TheMeasureCountsAClosedPickerAsOneTouchTargetAndSliderComponentsTaller)
+{
+  const ArTheme theme = ArTheme::dark();
+  const double number = measure_widget_height(widgets::number("n", "x", "X"), theme, 1);
+  const double picker = measure_widget_height(
+    widgets::list_picker("pick", "frame", "Frame", "options.frames"), theme, 1);
+  EXPECT_DOUBLE_EQ(picker, number);
+  const double stepper_vector = measure_widget_height(widgets::vector3("v", "pos"), theme, 1);
+  const double slider_vector = measure_widget_height(
+    widgets::vector3("v", "pos").with_range(-1, 1).with_step(0.1).with_slider_components(),
+    theme, 1);
+  EXPECT_GT(slider_vector, stepper_vector);
+}
+
+// --- Folding containers, button icons and the pad ----------------------------
+
+TEST(Fold, AColumnWithACollapseGetsACaretHeaderAndAFoldBody)
+{
+  const Widget open = widgets::column("c").with_label("Forward speed").with_collapse("open")
+    .add(widgets::label("l", "inside"));
+  const std::string html = render_widget_fragment(open);
+  EXPECT_NE(html.find("<div class=\"qar-column qar-foldable\" data-qar-id=\"c\""),
+    std::string::npos) << html;
+  EXPECT_EQ(html.find("data-qar-collapsed"), std::string::npos);
+  EXPECT_NE(html.find("<button type=\"button\" class=\"qar-btn qar-fold\" data-qar-role=\"fold\" "
+      "aria-expanded=\"true\">"), std::string::npos) << html;
+  EXPECT_NE(html.find("<span class=\"qar-fold-title\">Forward speed</span>"), std::string::npos);
+  // Both carets stand in the markup; the stylesheet shows the one of the state.
+  EXPECT_NE(html.find("<span class=\"qar-caret-c\">&#9654;</span>"), std::string::npos);
+  EXPECT_NE(html.find("<span class=\"qar-caret-o\">&#9660;</span>"), std::string::npos);
+  // The header comes before the body, and the children are inside the body.
+  const std::size_t header = html.find("qar-fold\"");
+  const std::size_t body = html.find("qar-column qar-fold-body");
+  const std::size_t child = html.find("inside");
+  ASSERT_NE(body, std::string::npos);
+  EXPECT_LT(header, body);
+  EXPECT_LT(body, child);
+
+  const std::string closed = render_widget_fragment(
+    widgets::column("c").with_label("Strafe speed").with_collapse("closed")
+    .add(widgets::label("l", "inside")));
+  EXPECT_NE(closed.find(" data-qar-collapsed=\"1\""), std::string::npos) << closed;
+  EXPECT_NE(closed.find("aria-expanded=\"false\""), std::string::npos);
+  EXPECT_EQ(closed.find("aria-expanded=\"true\""), std::string::npos);
+}
+
+TEST(Fold, ASectionFoldsUnderItsTitleAndAPlainContainerIsUnchanged)
+{
+  const std::string html = render_widget_fragment(
+    widgets::section("s", "Live").with_collapse("closed").with_description("sub")
+    .add(widgets::label("l", "inside")));
+  EXPECT_NE(html.find("<h2 class=\"qar-section-title\"><button type=\"button\" "
+      "class=\"qar-btn qar-fold\""), std::string::npos) << html;
+  EXPECT_NE(html.find("class=\"qar-section qar-foldable\""), std::string::npos);
+  EXPECT_NE(html.find(" data-qar-collapsed=\"1\""), std::string::npos);
+  EXPECT_NE(html.find("<div class=\"qar-section-body\">"), std::string::npos);
+
+  const std::string plain = render_widget_fragment(
+    widgets::section("s", "Live").add(widgets::label("l", "inside")));
+  EXPECT_EQ(plain.find("qar-fold"), std::string::npos);
+  EXPECT_EQ(plain.find("qar-caret"), std::string::npos);
+  EXPECT_EQ(plain.find("aria-expanded"), std::string::npos);
+  EXPECT_NE(plain.find("<h2 class=\"qar-section-title\">Live</h2>"), std::string::npos);
+  const std::string plain_column = render_widget_fragment(
+    widgets::column("c").add(widgets::label("l", "inside")));
+  EXPECT_EQ(plain_column.find("qar-fold"), std::string::npos);
+  EXPECT_EQ(plain_column.find("qar-foldable"), std::string::npos);
+}
+
+TEST(Fold, TheTitleIsEscapedAndTheHeaderIsABigButton)
+{
+  const std::string html = render_widget_fragment(
+    widgets::column("c").with_label("<b>x</b> & y").with_collapse("open"));
+  EXPECT_EQ(html.find("<b>"), std::string::npos);
+  EXPECT_NE(html.find("&lt;b&gt;x&lt;/b&gt; &amp; y"), std::string::npos) << html;
+  const std::string css = render_primitives_css(ArTheme::dark());
+  for (const char * rule : {
+      ".qar-fold{width:100%;justify-content:flex-start;",
+      ".qar-caret-c{display:none}",
+      "[data-qar-collapsed=\"1\"]>.qar-fold .qar-caret-c",
+      "[data-qar-collapsed=\"1\"]>.qar-fold-body,[data-qar-collapsed=\"1\"]>.qar-section-body"}) {
+    EXPECT_NE(css.find(rule), std::string::npos) << rule;
+  }
+  EXPECT_EQ(css.find(":hover"), std::string::npos) << "no hover anywhere";
+  // The class that carries the touch target minimum is the one every button wears.
+  EXPECT_NE(html.find("<button type=\"button\" class=\"qar-btn qar-fold\""), std::string::npos);
+}
+
+TEST(Fold, TheRuntimeTogglesTheStateInTheDomInEs5AndSendsNoControlEvent)
+{
+  const std::string js = runtime_javascript();
+  const std::size_t at = js.find("function wireFold");
+  ASSERT_NE(at, std::string::npos);
+  const std::size_t end = js.find("/* ---- inbound", at);
+  ASSERT_NE(end, std::string::npos);
+  const std::string body = js.substr(at, end - at);
+  EXPECT_NE(body.find("data-qar-collapsed"), std::string::npos);
+  EXPECT_NE(body.find("aria-expanded"), std::string::npos);
+  // The viewport report is the one frame a fold may cause: the content height changed.
+  EXPECT_NE(body.find("scheduleViewportReport"), std::string::npos);
+  EXPECT_EQ(body.find("send("), std::string::npos) << "a fold is the page's own";
+  EXPECT_EQ(body.find("emit"), std::string::npos);
+  EXPECT_EQ(body.find("doc"), std::string::npos) << "a fold reads nothing of the document";
+  EXPECT_NE(js.find("if (w.collapse) { wireFold(entry); }"), std::string::npos);
+  EXPECT_EQ(js.find("=>"), std::string::npos);
+  EXPECT_EQ(js.find("let "), std::string::npos);
+  EXPECT_EQ(js.find("const "), std::string::npos);
+}
+
+TEST(Fold, AModelWithAFoldUsesThePrimitivesAndCarriesTheKeyInItsJson)
+{
+  UiModel model;
+  model.root = widgets::panel("p", "P")
+    .add(widgets::column("c").with_label("A").with_collapse("open"));
+  model.initial_data = UiValue::object();
+  EXPECT_TRUE(model_uses_primitives(model));
+  HtmlRenderOptions options;
+  options.chrome = PageChrome::Standard;
+  std::string html;
+  std::vector<UiProblem> problems;
+  ASSERT_TRUE(render_html_page(model, options, html, problems));
+  EXPECT_NE(html.find("\"collapse\":\"open\""), std::string::npos);
+  EXPECT_NE(html.find(".qar-fold{"), std::string::npos) << "the stylesheet comes with the page";
+
+  UiModel plain;
+  plain.root = widgets::panel("p", "P").add(widgets::column("c").add(widgets::label("l", "x")));
+  plain.initial_data = UiValue::object();
+  options.chrome = PageChrome::Standard;
+  ASSERT_TRUE(render_html_page(plain, options, html, problems));
+  EXPECT_EQ(html.find("qar-fold"), std::string::npos);
+  EXPECT_EQ(html.find("\"collapse\""), std::string::npos);
+}
+
+TEST(Icon, AButtonShowsItsGlyphBeforeTheWord)
+{
+  const struct
+  {
+    const char * icon;
+    const char * entity;
+  } glyphs[] = {
+    {"up", "&#9650;"}, {"down", "&#9660;"}, {"left", "&#9664;"}, {"right", "&#9654;"},
+    {"turn-left", "&#8634;"}, {"turn-right", "&#8635;"}};
+  for (const auto & glyph : glyphs) {
+    const std::string html = render_widget_fragment(
+      widgets::button("b", "Go", "a").with_icon(glyph.icon).with_compact());
+    const std::string expected = std::string("<span class=\"qar-icon\" aria-hidden=\"true\">") +
+      glyph.entity + "</span><span data-qar-role=\"text\">Go</span>";
+    EXPECT_NE(html.find(expected), std::string::npos) << glyph.icon << ": " << html;
+  }
+  const std::string plain = render_widget_fragment(widgets::button("b", "Go", "a"));
+  EXPECT_EQ(plain.find("qar-icon"), std::string::npos);
+  // The markup stays ASCII: the glyph is an entity.
+  for (const char c : render_widget_fragment(widgets::button("b", "Go", "a").with_icon("up"))) {
+    EXPECT_LT(static_cast<unsigned char>(c), 0x80u);
+  }
+}
+
+TEST(Icon, ACurveIconIsAnInlineSvgInTheColourOfTheTextAndMirrorsItsOtherSide)
+{
+  std::string drawn[2];
+  const char * names[2] = {"curve-left", "curve-right"};
+  for (int i = 0; i < 2; ++i) {
+    const std::string html = render_widget_fragment(
+      widgets::button("b", "Curve", "a").with_icon(names[i]).with_compact());
+    const std::string head =
+      "<span class=\"qar-icon\" aria-hidden=\"true\"><svg class=\"qar-icon-svg\" ";
+    ASSERT_NE(html.find(head), std::string::npos) << names[i] << ": " << html;
+    const std::size_t end = html.find("</svg></span><span data-qar-role=\"text\">Curve</span>");
+    ASSERT_NE(end, std::string::npos) << names[i] << ": " << html;
+    drawn[i] = html.substr(html.find("<svg"), end - html.find("<svg"));
+    // The drawing follows the text colour and the font size; no file, no script, no external link.
+    EXPECT_NE(drawn[i].find("stroke=\"currentColor\""), std::string::npos) << names[i];
+    EXPECT_NE(drawn[i].find("fill=\"currentColor\""), std::string::npos) << names[i];
+    EXPECT_NE(drawn[i].find("viewBox=\"0 0 24 24\""), std::string::npos) << names[i];
+    for (const char * forbidden : {"<image", "href", "<script", "url(", "http"}) {
+      EXPECT_EQ(drawn[i].find(forbidden), std::string::npos) << names[i] << " " << forbidden;
+    }
+    for (const char c : html) {
+      EXPECT_LT(static_cast<unsigned char>(c), 0x80u);
+    }
+  }
+  EXPECT_NE(drawn[0], drawn[1]) << "left and right are different drawings";
+  const std::string css = render_primitives_css(ArTheme::dark());
+  EXPECT_NE(css.find(".qar-icon-svg{display:block;width:1.6em;height:1.6em}"), std::string::npos);
+}
+
+TEST(Pad, ThePadToneMakesAClassAndTheButtonsTwoTouchTargetsHigh)
+{
+  const Widget pad = widgets::column("pad").with_tone("pad")
+    .add(widgets::row("r").with_cols(3)
+      .add(widgets::button("b1", "Forward", "x").with_icon("up").with_compact())
+      .add(widgets::button("b2", "STOP", "x").with_compact())
+      .add(widgets::button("b3", "Back", "x").with_icon("down").with_compact()));
+  const std::string html = render_widget_fragment(pad);
+  EXPECT_NE(html.find("<div class=\"qar-column qar-pad\" data-qar-id=\"pad\""), std::string::npos)
+    << html;
+  EXPECT_EQ(html.find("qar-notice"), std::string::npos);
+  const std::string css = render_primitives_css(ArTheme::dark());
+  EXPECT_NE(
+    css.find(".qar-pad .qar-button-widget .qar-action{min-height:calc(var(--qar-touch) * 2)"),
+    std::string::npos);
+
+  // The measure: every row of the pad is two touch targets high.
+  const ArTheme theme = ArTheme::dark();
+  const double row = measure_widget_height(pad.children[0], theme, 1);
+  EXPECT_DOUBLE_EQ(row, theme.touch_target_px);
+  EXPECT_DOUBLE_EQ(measure_widget_height(pad, theme, 1), 2.0 * theme.touch_target_px);
+  const Widget three = widgets::column("pad").with_tone("pad")
+    .add(widgets::row("r1").with_cols(3).add(widgets::button("a", "A", "x").with_compact()))
+    .add(widgets::row("r2").with_cols(3).add(widgets::button("b", "B", "x").with_compact()))
+    .add(widgets::row("r3").with_cols(3).add(widgets::button("c", "C", "x").with_compact()));
+  EXPECT_DOUBLE_EQ(
+    measure_widget_height(three, theme, 1),
+    6.0 * theme.touch_target_px + 2.0 * theme.gap_px);
+}
+
+TEST(Fold, TheMeasureCountsTheHeaderAndTheBodyOnlyWhileItIsOpen)
+{
+  const ArTheme theme = ArTheme::dark();
+  const auto chart = [](bool compact) {
+      Widget c = widgets::time_series("t", "a", "A");
+      c.compact = compact;
+      return c;
+    };
+  const double plain_chart = measure_widget_height(chart(false), theme, 1);
+  const double compact_chart = measure_widget_height(chart(true), theme, 1);
+  EXPECT_LT(compact_chart, plain_chart) << "the caption row goes";
+
+  const double open = measure_widget_height(
+    widgets::column("c").with_label("A").with_collapse("open").add(chart(true)), theme, 1);
+  const double closed = measure_widget_height(
+    widgets::column("c").with_label("A").with_collapse("closed").add(chart(true)), theme, 1);
+  EXPECT_DOUBLE_EQ(closed, theme.touch_target_px);
+  EXPECT_DOUBLE_EQ(open, theme.touch_target_px + theme.gap_px + compact_chart);
+
+  const double section_open = measure_widget_height(
+    widgets::section("s", "S").with_collapse("open").add(chart(true)), theme, 1);
+  const double section_closed = measure_widget_height(
+    widgets::section("s", "S").with_collapse("closed").add(chart(true)), theme, 1);
+  EXPECT_LT(section_closed, section_open);
+}
+
+TEST(Fold, ACompactChartHasNoCaptionRowAndKeepsItsReadout)
+{
+  const std::string full = render_widget_fragment(widgets::time_series("t", "a", "Speed"));
+  Widget compact = widgets::time_series("t", "a", "Speed");
+  compact.compact = true;
+  const std::string bare = render_widget_fragment(compact);
+  EXPECT_NE(full.find("qar-caption"), std::string::npos);
+  EXPECT_EQ(bare.find("qar-caption"), std::string::npos);
+  EXPECT_EQ(bare.find("Speed"), std::string::npos);
+  EXPECT_NE(bare.find("qar-readout"), std::string::npos);
+  EXPECT_NE(bare.find("data-qar-role=\"svg\""), std::string::npos);
 }

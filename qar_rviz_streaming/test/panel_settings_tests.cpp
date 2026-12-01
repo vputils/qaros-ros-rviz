@@ -85,7 +85,8 @@ TEST(PanelSettings, SpecTableKeysAreUniqueAndOrdered)
   const std::vector<std::string> expected = {
     "Resolution", "FPS Cap", "Hub Mode", "AR Copy Size", "AR Copy Scale", "AR Copy Overall Scale",
     "Hidden Displays On Connect", "AR Control Panel", "AR Panel Close Mode", "AR Visibility",
-    "Web Panel Scale", "Pick Target", "Pick Frame", "Pick Topics", "Invite Device",
+    "Web Panel Scale", "AR Motion", "AR Window Shuffle", "AR Web Panel Update", "Pick Target",
+    "Pick Frame", "Pick Topics", "AR Pick Auto Confirm", "AR Auto Send", "Invite Device",
     "Invite Hostname"};
   std::vector<std::string> keys;
   for (const SettingSpec & spec : qar_rviz_streaming::panel_setting_specs()) {
@@ -106,9 +107,14 @@ TEST(PanelSettings, SpecTableKeysAreUniqueAndOrdered)
   EXPECT_STREQ(key::kArPanelCloseMode, "AR Panel Close Mode");
   EXPECT_STREQ(key::kArVisibility, "AR Visibility");
   EXPECT_STREQ(key::kWebPanelScale, "Web Panel Scale");
+  EXPECT_STREQ(key::kArMotion, "AR Motion");
+  EXPECT_STREQ(key::kArWindowShuffle, "AR Window Shuffle");
+  EXPECT_STREQ(key::kArWebPanelUpdate, "AR Web Panel Update");
   EXPECT_STREQ(key::kPickTarget, "Pick Target");
   EXPECT_STREQ(key::kPickFrame, "Pick Frame");
   EXPECT_STREQ(key::kPickTopics, "Pick Topics");
+  EXPECT_STREQ(key::kPickAutoConfirm, "AR Pick Auto Confirm");
+  EXPECT_STREQ(key::kArAutoSend, "AR Auto Send");
   EXPECT_STREQ(key::kInviteDevice, "Invite Device");
   EXPECT_STREQ(key::kInviteHostname, "Invite Hostname");
 
@@ -123,7 +129,11 @@ TEST(PanelSettings, SpecTableKeysAreUniqueAndOrdered)
     {"AR Panel Close Mode", "QAR_PANEL_CLOSE_MODE"},
     {"AR Visibility", "QAR_PANEL_AR_VISIBILITY"},
     {"Web Panel Scale", "QAR_PANEL_WEB_SCALE"},
-    {"Pick Topics", "QAR_PANEL_PICK_TOPICS"}};
+    {"AR Motion", "QAR_PANEL_MOTION"},
+    {"AR Window Shuffle", "QAR_PANEL_SHUFFLE"},
+    {"AR Web Panel Update", "QAR_PANEL_WEB_UPDATE"},
+    {"Pick Topics", "QAR_PANEL_PICK_TOPICS"},
+    {"AR Pick Auto Confirm", "QAR_PANEL_PICK_AUTO_CONFIRM"}};
   for (const SettingSpec & spec : qar_rviz_streaming::panel_setting_specs()) {
     const auto variable = variables.find(spec.key);
     if (variable == variables.end()) {
@@ -197,9 +207,10 @@ TEST(PanelSettings, SavedValueWinsOverDefault)
     {"AR Copy Size", "native"}, {"AR Copy Scale", "1.50"}, {"AR Copy Overall Scale", "1.75"},
     {"Hidden Displays On Connect", "false"}, {"AR Control Panel", "false"},
     {"AR Panel Close Mode", "notice"}, {"AR Visibility", "close"}, {"Web Panel Scale", "1.50"},
+    {"AR Motion", "step"}, {"AR Window Shuffle", "false"}, {"AR Web Panel Update", "inplace"},
     {"Pick Target", "ground_plane"}, {"Pick Frame", "odom"},
-    {"Pick Topics", "point=/my_point;nav_goal=/my_goal"}, {"Invite Device", "headset"},
-    {"Invite Hostname", "HOLO-1"}};
+    {"Pick Topics", "point=/my_point;nav_goal=/my_goal"}, {"AR Pick Auto Confirm", "true"},
+    {"AR Auto Send", "false"}, {"Invite Device", "headset"}, {"Invite Hostname", "HOLO-1"}};
   std::vector<std::string> warnings;
   const ResolvedSettings settings = resolve(saved, env_of({}), &warnings);
   EXPECT_TRUE(warnings.empty());
@@ -237,6 +248,25 @@ TEST(PanelSettings, AutoConnectVariable)
     warning,
     "QAR_PANEL_AUTO_CONNECT='maybe' is not one of on|off|1|0|true|false|yes|no - not connecting by "
     "itself");
+}
+
+TEST(PanelSettings, ShuffleMotionVariable)
+{
+  std::string note = "stale";
+  EXPECT_FALSE(qar_rviz_streaming::shuffle_motion_animated("", note));
+  EXPECT_TRUE(note.empty());
+  EXPECT_FALSE(qar_rviz_streaming::shuffle_motion_animated("  ", note));
+  EXPECT_TRUE(note.empty());
+  EXPECT_FALSE(qar_rviz_streaming::shuffle_motion_animated("step", note));
+  EXPECT_TRUE(note.empty());
+  EXPECT_FALSE(qar_rviz_streaming::shuffle_motion_animated(" STEP ", note));
+  EXPECT_TRUE(note.empty());
+  EXPECT_TRUE(qar_rviz_streaming::shuffle_motion_animated("animated", note));
+  EXPECT_TRUE(note.empty());
+  EXPECT_TRUE(qar_rviz_streaming::shuffle_motion_animated(" Animated ", note));
+  EXPECT_TRUE(note.empty());
+  EXPECT_FALSE(qar_rviz_streaming::shuffle_motion_animated("bogus", note));
+  EXPECT_EQ(note, "QAR_PANEL_SHUFFLE_MOTION='bogus' is not one of step|animated - using step");
 }
 
 TEST(PanelSettings, EnvironmentWinsOverSaved)
@@ -438,17 +468,17 @@ TEST(PanelSettings, UnknownKeysAreReported)
 
 TEST(PanelSettings, NewerVersionReadsKnownKeys)
 {
-  // Version 5 is the version the plugin writes, so the first newer one is 6.
+  // Version 6 is the version the plugin writes, so the first newer one is 7.
   const SettingsText config = {
-    {"Settings Version", "6"}, {"Resolution", "1920x1080"}, {"Future Key", "x"}};
+    {"Settings Version", "7"}, {"Resolution", "1920x1080"}, {"Future Key", "x"}};
   SettingsLoadReport report;
   const SettingsText parsed = qar_rviz_streaming::parse_saved_settings(config, report);
-  EXPECT_EQ(report.version, 6);
+  EXPECT_EQ(report.version, 7);
   EXPECT_EQ(parsed, (SettingsText{{"Resolution", "1920x1080"}}));
   ASSERT_EQ(report.warnings.size(), 1u);
   EXPECT_EQ(
     report.warnings[0],
-    "settings were written by a newer plugin (version 6); unknown keys are ignored");
+    "settings were written by a newer plugin (version 7); unknown keys are ignored");
   EXPECT_TRUE(report.migrated.empty());
   EXPECT_EQ(report.unknown_keys, (std::vector<std::string>{"Future Key"}));
 }
@@ -547,8 +577,8 @@ TEST(PanelSettings, SaveWritesTheVersionKey)
 {
   const SettingsText written = qar_rviz_streaming::settings_to_save({}, resolve({}, env_of({})));
   ASSERT_EQ(written.count(qar_rviz_streaming::kSettingsVersionKey), 1u);
-  EXPECT_EQ(written.at(qar_rviz_streaming::kSettingsVersionKey), "5");
-  EXPECT_EQ(qar_rviz_streaming::kPanelSettingsVersion, 5);
+  EXPECT_EQ(written.at(qar_rviz_streaming::kSettingsVersionKey), "6");
+  EXPECT_EQ(qar_rviz_streaming::kPanelSettingsVersion, 6);
   EXPECT_STREQ(qar_rviz_streaming::kSettingsVersionKey, "Settings Version");
   EXPECT_EQ(written.size(), qar_rviz_streaming::panel_setting_specs().size() + 1);
 
@@ -888,16 +918,16 @@ TEST(PanelSettings, VersionOneConfigIsMigratedToTheCurrentKeys)
   EXPECT_EQ(settings.at(key::kHubMode).source, SettingSource::Default);
   EXPECT_TRUE(qar_rviz_streaming::wants_default_dock_size(report));
 
-  // Saving it writes version 5 and the Hub key with its default; loading that asks no more and
+  // Saving it writes version 6 and the Hub key with its default; loading that asks no more and
   // changes nothing.
   const SettingsText saved = qar_rviz_streaming::settings_to_save(parsed, settings);
-  EXPECT_EQ(saved.at("Settings Version"), "5");
+  EXPECT_EQ(saved.at("Settings Version"), "6");
   EXPECT_EQ(saved.count("Peer Admission"), 0u);
   EXPECT_EQ(saved.at("Hub Mode"), "auto");
   EXPECT_EQ(saved.at("Invite Device"), "headset");
   SettingsLoadReport again;
   const SettingsText reread = qar_rviz_streaming::parse_saved_settings(saved, again);
-  EXPECT_EQ(again.version, 5);
+  EXPECT_EQ(again.version, 6);
   EXPECT_TRUE(again.warnings.empty());
   EXPECT_TRUE(again.migrated.empty());
   EXPECT_TRUE(again.unknown_keys.empty());
@@ -974,19 +1004,22 @@ TEST(PanelSettings, CurrentVersionIsNotMigrated)
 {
   // From version 5 on, a Peer Admission or Hub Host key is an unknown key and a removed word is
   // a rejected value: the migration reads only what older plugins wrote.
-  SettingsLoadReport report;
-  const SettingsText parsed = qar_rviz_streaming::parse_saved_settings(
-    {{"Settings Version", "5"}, {"Peer Admission", "new"}, {"Invite Device", "quest"},
-      {"Hub Mode", "remote"}, {"Hub Host", "hub"}}, report);
-  EXPECT_TRUE(parsed.empty());
-  EXPECT_TRUE(report.migrated.empty());
-  EXPECT_EQ(report.unknown_keys, (std::vector<std::string>{"Hub Host", "Peer Admission"}));
-  ASSERT_EQ(report.warnings.size(), 2u);
-  EXPECT_TRUE(contains(
-      report.warnings,
-      "Hub Mode 'remote' is not one of auto|local - using the default 'auto' instead"));
-  EXPECT_NE(report.warnings[1].find("Invite Device 'quest' is not one of hololens|headset"),
-    std::string::npos);
+  for (const char * version : {"5", "6"}) {
+    SettingsLoadReport report;
+    const SettingsText parsed = qar_rviz_streaming::parse_saved_settings(
+      {{"Settings Version", version}, {"Peer Admission", "new"}, {"Invite Device", "quest"},
+        {"Hub Mode", "remote"}, {"Hub Host", "hub"}}, report);
+    EXPECT_TRUE(parsed.empty()) << version;
+    EXPECT_TRUE(report.migrated.empty()) << version;
+    EXPECT_EQ(report.unknown_keys, (std::vector<std::string>{"Hub Host", "Peer Admission"}))
+      << version;
+    ASSERT_EQ(report.warnings.size(), 2u) << version;
+    EXPECT_TRUE(contains(
+        report.warnings,
+        "Hub Mode 'remote' is not one of auto|local - using the default 'auto' instead"));
+    EXPECT_NE(report.warnings[1].find("Invite Device 'quest' is not one of hololens|headset"),
+      std::string::npos);
+  }
 }
 
 TEST(PanelSettings, TheEnvironmentVariablesThatHaveNoEffectAreNamedOnce)
@@ -1044,7 +1077,8 @@ TEST(PanelSettings, DefaultDockSizeIsWantedBelowVersionTwo)
     {"version 3", {{"Settings Version", "3"}, {"FPS Cap", "30"}}, 3, false},
     {"version 4", {{"Settings Version", "4"}, {"FPS Cap", "30"}}, 4, false},
     {"version 5", {{"Settings Version", "5"}, {"FPS Cap", "30"}}, 5, false},
-    {"version 6, newer", {{"Settings Version", "6"}, {"FPS Cap", "30"}}, 6, false},
+    {"version 6", {{"Settings Version", "6"}, {"FPS Cap", "30"}}, 6, false},
+    {"version 7, newer", {{"Settings Version", "7"}, {"FPS Cap", "30"}}, 7, false},
     {"version 99", {{"Settings Version", "99"}}, 99, false},
     {"version with white space", {{"Settings Version", " 2 "}}, 2, false},
   };
@@ -1076,7 +1110,7 @@ TEST(PanelSettings, WhatIsSavedNeverAsksForTheDefaultDockSizeAgain)
 
 TEST(PanelSettings, Version5HasTheArCopyKeysWithDefaults)
 {
-  EXPECT_EQ(qar_rviz_streaming::kPanelSettingsVersion, 5);
+  EXPECT_EQ(qar_rviz_streaming::kPanelSettingsVersion, 6);
   const SettingSpec & size = spec_of(key::kArCopySize);
   EXPECT_EQ(size.kind, SettingKind::Choice);
   EXPECT_EQ(std::string(size.default_value), "enlarged");
@@ -1260,7 +1294,7 @@ TEST(PanelSettings, AVersion4ConfigThatSaysEnlargedReadsUnchanged)
   EXPECT_EQ(settings.at(key::kArCopyOverallScale).value, "1.50");
   EXPECT_EQ(settings.at(key::kArCopyOverallScale).source, SettingSource::Default);
   const SettingsText saved = qar_rviz_streaming::settings_to_save(parsed, settings);
-  EXPECT_EQ(saved.at("Settings Version"), "5");
+  EXPECT_EQ(saved.at("Settings Version"), "6");
   EXPECT_EQ(saved.at(key::kArCopySize), "enlarged");
   EXPECT_EQ(saved.at(key::kArCopyOverallScale), "1.50");
 }
@@ -1286,9 +1320,9 @@ TEST(PanelSettings, AVersion3ConfigReadsWithoutWarnings)
   EXPECT_EQ(settings.at(key::kArCopyScale).source, SettingSource::Default);
   EXPECT_EQ(settings.at(key::kWebPanelScale).value, "1.50");
 
-  // Saving it writes version 5 with both keys.
+  // Saving it writes version 6 with both keys.
   const SettingsText saved = qar_rviz_streaming::settings_to_save(parsed, settings);
-  EXPECT_EQ(saved.at("Settings Version"), "5");
+  EXPECT_EQ(saved.at("Settings Version"), "6");
   EXPECT_EQ(saved.count(key::kArCopySize), 1u);
   EXPECT_EQ(saved.count(key::kArCopyScale), 1u);
 }
@@ -1364,20 +1398,21 @@ TEST(PanelSettings, ArStateIsAKnownKey)
   EXPECT_EQ(report.unknown_keys, (std::vector<std::string>{"Nonsense"}));
 }
 
-TEST(PanelSettings, Version5SavesSixteenKeys)
+TEST(PanelSettings, Version6SavesTwentyOneKeys)
 {
-  EXPECT_EQ(qar_rviz_streaming::kPanelSettingsVersion, 5);
+  EXPECT_EQ(qar_rviz_streaming::kPanelSettingsVersion, 6);
   const SettingsText written = qar_rviz_streaming::settings_to_save({}, resolve({}, env_of({})));
-  // The 16 settings and the version key; the AR state is written by the panel, not here.
-  EXPECT_EQ(qar_rviz_streaming::panel_setting_specs().size(), 16u);
-  EXPECT_EQ(written.size(), 17u);
+  // The 21 settings and the version key; the AR state is written by the panel, not here.
+  EXPECT_EQ(qar_rviz_streaming::panel_setting_specs().size(), 21u);
+  EXPECT_EQ(written.size(), 22u);
   EXPECT_EQ(written.count("AR State"), 0u);
   EXPECT_EQ(written.count("Hub Host"), 0u);
   EXPECT_EQ(written.count("Hub Port"), 0u);
   for (const char * name :
     {"Resolution", "FPS Cap", "Hub Mode", "AR Copy Size", "AR Copy Scale", "AR Copy Overall Scale",
       "Hidden Displays On Connect", "AR Control Panel", "AR Panel Close Mode", "AR Visibility",
-      "Web Panel Scale", "Pick Target", "Pick Frame", "Pick Topics", "Invite Device",
+      "Web Panel Scale", "AR Motion", "AR Window Shuffle", "AR Web Panel Update", "Pick Target",
+      "Pick Frame", "Pick Topics", "AR Pick Auto Confirm", "AR Auto Send", "Invite Device",
       "Invite Hostname"})
   {
     EXPECT_EQ(written.count(name), 1u) << name;
@@ -1386,9 +1421,10 @@ TEST(PanelSettings, Version5SavesSixteenKeys)
 
 TEST(PanelSettings, NeverSavedValuesAreNotInTheSpecs)
 {
-  // The pick mode, the confirmation of a pick, the priming of the next frame, the advanced
-  // options and the selected tab are choices of the moment: no setting holds them, so nothing
-  // writes them and nothing reads them back.
+  // The pick mode, the priming of the next frame, the advanced options and the selected tab are
+  // choices of the moment: no setting holds them, so nothing writes them and nothing reads them
+  // back. The one key with "Confirm" in it is the choice to publish a pick at once; it says
+  // nothing about which pick mode is armed.
   for (const char * never :
     {"Pick Mode", "Publish without confirming", "Auto Confirm", "Prime next frame",
       "Prime Next Frame", "Show advanced options", "Show Advanced Options", "Selected Tab",
@@ -1405,7 +1441,7 @@ TEST(PanelSettings, NeverSavedValuesAreNotInTheSpecs)
     EXPECT_TRUE(
       key.find("Mode") == std::string::npos || key == "AR Panel Close Mode" || key == "Hub Mode")
       << key;
-    EXPECT_TRUE(key.find("Confirm") == std::string::npos) << key;
+    EXPECT_TRUE(key.find("Confirm") == std::string::npos || key == "AR Pick Auto Confirm") << key;
     EXPECT_TRUE(key.find("Prime") == std::string::npos) << key;
     EXPECT_TRUE(key.find("advanced") == std::string::npos &&
       key.find("Advanced") == std::string::npos) << key;
@@ -1496,7 +1532,7 @@ SettingsText own_v4_file()
 
 }  // namespace
 
-TEST(PanelSettings, AVendorVersion4FileLoadsUnchangedAndSavesVersion5)
+TEST(PanelSettings, AVendorVersion4FileLoadsUnchangedAndSavesVersion6)
 {
   SettingsLoadReport report;
   const SettingsText parsed = qar_rviz_streaming::parse_saved_settings(vendor_v4_file(), report);
@@ -1514,25 +1550,25 @@ TEST(PanelSettings, AVendorVersion4FileLoadsUnchangedAndSavesVersion5)
   EXPECT_EQ(parsed.size(), 7u) << "every value of the file, and nothing else";
   EXPECT_FALSE(qar_rviz_streaming::wants_default_dock_size(report));
 
-  // The keys that version 5 added read as their defaults; the next save writes version 5 with
+  // The keys that version 5 added read as their defaults; the next save writes version 6 with
   // every value kept.
   const ResolvedSettings settings = resolve(parsed, env_of({}));
   EXPECT_EQ(settings.at(key::kArCopySize).source, SettingSource::Default);
   EXPECT_EQ(settings.at(key::kPickTopics).source, SettingSource::Default);
   const SettingsText saved = qar_rviz_streaming::settings_to_save(parsed, settings);
-  EXPECT_EQ(saved.at("Settings Version"), "5");
+  EXPECT_EQ(saved.at("Settings Version"), "6");
   for (const auto & entry : parsed) {
     EXPECT_EQ(saved.at(entry.first), entry.second) << entry.first;
   }
   SettingsLoadReport again;
   qar_rviz_streaming::parse_saved_settings(saved, again);
-  EXPECT_EQ(again.version, 5);
+  EXPECT_EQ(again.version, 6);
   EXPECT_TRUE(again.warnings.empty());
   EXPECT_TRUE(again.migrated.empty());
   EXPECT_TRUE(again.unknown_keys.empty());
 }
 
-TEST(PanelSettings, AnUnshippedVersion4FileLoadsUnchangedAndSavesVersion5)
+TEST(PanelSettings, AnUnshippedVersion4FileLoadsUnchangedAndSavesVersion6)
 {
   SettingsLoadReport report;
   const SettingsText parsed = qar_rviz_streaming::parse_saved_settings(own_v4_file(), report);
@@ -1547,12 +1583,12 @@ TEST(PanelSettings, AnUnshippedVersion4FileLoadsUnchangedAndSavesVersion5)
   EXPECT_EQ(parsed.at("AR Panel Close Mode"), "notice");
   EXPECT_EQ(parsed.count("Hub Mode"), 0u);
 
-  // A missing Hub Mode reads as its default; the save writes version 5 and keeps every value.
+  // A missing Hub Mode reads as its default; the save writes version 6 and keeps every value.
   const ResolvedSettings settings = resolve(parsed, env_of({}));
   EXPECT_EQ(settings.at(key::kHubMode).value, "auto");
   EXPECT_EQ(settings.at(key::kHubMode).source, SettingSource::Default);
   const SettingsText saved = qar_rviz_streaming::settings_to_save(parsed, settings);
-  EXPECT_EQ(saved.at("Settings Version"), "5");
+  EXPECT_EQ(saved.at("Settings Version"), "6");
   for (const auto & entry : parsed) {
     EXPECT_EQ(saved.at(entry.first), entry.second) << entry.first;
   }
@@ -1574,7 +1610,7 @@ TEST(PanelSettings, AVersion5FileRoundTripsWithEveryKey)
   EXPECT_TRUE(report.unknown_keys.empty());
   const SettingsText saved =
     qar_rviz_streaming::settings_to_save(parsed, resolve(parsed, env_of({})));
-  EXPECT_EQ(saved.at("Settings Version"), "5");
+  EXPECT_EQ(saved.at("Settings Version"), "6");
   for (const auto & entry : parsed) {
     EXPECT_EQ(saved.at(entry.first), entry.second) << entry.first;
   }
@@ -1596,7 +1632,7 @@ TEST(PanelSettings, AVersion3FileWithARemoteHubLoadsAsLocal)
   EXPECT_EQ(report.migrated.size(), 3u);
   const SettingsText saved =
     qar_rviz_streaming::settings_to_save(parsed, resolve(parsed, env_of({})));
-  EXPECT_EQ(saved.at("Settings Version"), "5");
+  EXPECT_EQ(saved.at("Settings Version"), "6");
   EXPECT_EQ(saved.at("Hub Mode"), "local");
   EXPECT_EQ(saved.count("Hub Host"), 0u);
   EXPECT_EQ(saved.count("Hub Port"), 0u);
@@ -1636,4 +1672,394 @@ TEST(PanelSettings, TheArCopyVariablesAreNeverWritten)
     EXPECT_NE(entry.second, "2.50") << entry.first;
     EXPECT_NE(entry.second, "1.90") << entry.first;
   }
+}
+
+// --- Version 6: the motion, the window shuffle and the web panel update ------------------------
+
+TEST(PanelSettings, Version6HasTheMotionShuffleAndUpdateKeysWithDefaults)
+{
+  EXPECT_EQ(qar_rviz_streaming::kPanelSettingsVersion, 6);
+  const SettingSpec & motion = spec_of(key::kArMotion);
+  EXPECT_EQ(motion.kind, SettingKind::Choice);
+  EXPECT_EQ(std::string(motion.default_value), "animated");
+  EXPECT_EQ(motion.choices, (std::vector<std::string>{"animated", "step"}));
+  EXPECT_EQ(std::string(motion.env), "QAR_PANEL_MOTION");
+  const SettingSpec & shuffle = spec_of(key::kArWindowShuffle);
+  EXPECT_EQ(shuffle.kind, SettingKind::Bool);
+  EXPECT_EQ(std::string(shuffle.default_value), "true");
+  EXPECT_EQ(std::string(shuffle.env), "QAR_PANEL_SHUFFLE");
+  const SettingSpec & update = spec_of(key::kArWebPanelUpdate);
+  EXPECT_EQ(update.kind, SettingKind::Choice);
+  EXPECT_EQ(std::string(update.default_value), "frames");
+  EXPECT_EQ(update.choices, (std::vector<std::string>{"frames", "buffer", "inplace"}));
+  EXPECT_EQ(std::string(update.env), "QAR_PANEL_WEB_UPDATE");
+
+  const ResolvedSettings settings = resolve({}, env_of({}));
+  EXPECT_EQ(qar_rviz_streaming::setting_text(settings, key::kArMotion), "animated");
+  EXPECT_TRUE(qar_rviz_streaming::setting_bool(settings, key::kArWindowShuffle));
+  EXPECT_EQ(qar_rviz_streaming::setting_text(settings, key::kArWebPanelUpdate), "frames");
+
+  // The words are read without regard to case; `on` and `off` are the bool words of the shuffle.
+  EXPECT_EQ(canonical("AR Motion", " STEP "), "step");
+  EXPECT_EQ(canonical("AR Window Shuffle", "On"), "true");
+  EXPECT_EQ(canonical("AR Window Shuffle", "off"), "false");
+  EXPECT_EQ(canonical("AR Web Panel Update", "InPlace"), "inplace");
+  EXPECT_EQ(canonical("AR Motion", "fast"), "!not one of animated|step");
+  EXPECT_EQ(canonical("AR Web Panel Update", "live"), "!not one of frames|buffer|inplace");
+}
+
+TEST(PanelSettings, AVersion5ConfigLoadsUnchangedAndGetsTheDefaults)
+{
+  const SettingsText config = {
+    {"Settings Version", "5"}, {"Class", "x"}, {"Name", "y"}, {"Resolution", "1920x1080"},
+    {"FPS Cap", "30"}, {"AR Control Panel", "false"}, {"Pick Frame", "odom"},
+    {"AR Copy Size", "native"}};
+  SettingsLoadReport report;
+  const SettingsText parsed = qar_rviz_streaming::parse_saved_settings(config, report);
+  EXPECT_EQ(report.version, 5);
+  EXPECT_TRUE(report.warnings.empty());
+  EXPECT_TRUE(report.migrated.empty());
+  EXPECT_TRUE(report.unknown_keys.empty());
+  EXPECT_FALSE(qar_rviz_streaming::wants_default_dock_size(report));
+  // Every saved value is read as it was; the three keys are not there.
+  EXPECT_EQ(parsed.size(), 5u);
+  EXPECT_EQ(parsed.at("Resolution"), "1920x1080");
+  EXPECT_EQ(parsed.at("AR Control Panel"), "false");
+  EXPECT_EQ(parsed.at("AR Copy Size"), "native");
+  EXPECT_EQ(parsed.count(key::kArMotion), 0u);
+  EXPECT_EQ(parsed.count(key::kArWindowShuffle), 0u);
+  EXPECT_EQ(parsed.count(key::kArWebPanelUpdate), 0u);
+
+  const ResolvedSettings settings = resolve(parsed, env_of({}));
+  for (const char * name : {key::kArMotion, key::kArWindowShuffle, key::kArWebPanelUpdate}) {
+    EXPECT_EQ(settings.at(name).source, SettingSource::Default) << name;
+  }
+  EXPECT_EQ(settings.at(key::kArMotion).value, "animated");
+  EXPECT_EQ(settings.at(key::kArWindowShuffle).value, "true");
+  EXPECT_EQ(settings.at(key::kArWebPanelUpdate).value, "frames");
+
+  // The next save is version 6, keeps every value and adds the three keys with their defaults;
+  // reading that gives no warning and the same values.
+  const SettingsText saved = qar_rviz_streaming::settings_to_save(parsed, settings);
+  EXPECT_EQ(saved.at("Settings Version"), "6");
+  for (const auto & entry : parsed) {
+    EXPECT_EQ(saved.at(entry.first), entry.second) << entry.first;
+  }
+  EXPECT_EQ(saved.at("AR Motion"), "animated");
+  EXPECT_EQ(saved.at("AR Window Shuffle"), "true");
+  EXPECT_EQ(saved.at("AR Web Panel Update"), "frames");
+  SettingsLoadReport again;
+  const SettingsText reread = qar_rviz_streaming::parse_saved_settings(saved, again);
+  EXPECT_EQ(again.version, 6);
+  EXPECT_TRUE(again.warnings.empty());
+  EXPECT_TRUE(again.migrated.empty());
+  EXPECT_TRUE(again.unknown_keys.empty());
+  EXPECT_EQ(reread.size(), qar_rviz_streaming::panel_setting_specs().size());
+}
+
+TEST(PanelSettings, TheVersion6KeysRoundTripThroughTheSave)
+{
+  const SettingsText user = {
+    {"AR Motion", "step"}, {"AR Window Shuffle", "off"}, {"AR Web Panel Update", "inplace"}};
+  const SettingsText saved = qar_rviz_streaming::settings_to_save(user, resolve(user, env_of({})));
+  EXPECT_EQ(saved.at("AR Motion"), "step");
+  EXPECT_EQ(saved.at("AR Window Shuffle"), "false");
+  EXPECT_EQ(saved.at("AR Web Panel Update"), "inplace");
+  SettingsLoadReport report;
+  const SettingsText read = qar_rviz_streaming::parse_saved_settings(saved, report);
+  EXPECT_EQ(report.version, 6);
+  EXPECT_TRUE(report.warnings.empty());
+  EXPECT_EQ(read.at("AR Motion"), "step");
+  EXPECT_EQ(read.at("AR Window Shuffle"), "false");
+  EXPECT_EQ(read.at("AR Web Panel Update"), "inplace");
+  const ResolvedSettings settings = resolve(read, env_of({}));
+  EXPECT_EQ(settings.at(key::kArMotion).source, SettingSource::Saved);
+  EXPECT_EQ(settings.at(key::kArWindowShuffle).source, SettingSource::Saved);
+  EXPECT_FALSE(qar_rviz_streaming::setting_bool(settings, key::kArWindowShuffle));
+  EXPECT_EQ(qar_rviz_streaming::setting_text(settings, key::kArWebPanelUpdate), "inplace");
+}
+
+// --- The choice to publish a pick at once ------------------------------------------------------
+
+TEST(PanelSettings, TheAutoConfirmOfAPickIsABoolThatIsOffByDefault)
+{
+  const SettingSpec & auto_confirm = spec_of(key::kPickAutoConfirm);
+  EXPECT_EQ(auto_confirm.kind, SettingKind::Bool);
+  EXPECT_EQ(std::string(auto_confirm.default_value), "false");
+  EXPECT_EQ(std::string(auto_confirm.env), "QAR_PANEL_PICK_AUTO_CONFIRM");
+  EXPECT_FALSE(qar_rviz_streaming::setting_bool(resolve({}, env_of({})), key::kPickAutoConfirm));
+  // The bool words of the other switches are accepted; the canonical text is true or false.
+  EXPECT_EQ(canonical("AR Pick Auto Confirm", " On "), "true");
+  EXPECT_EQ(canonical("AR Pick Auto Confirm", "NO"), "false");
+  EXPECT_EQ(canonical("AR Pick Auto Confirm", "maybe"), "!not one of on|off|1|0|true|false|yes|no");
+}
+
+TEST(PanelSettings, TheAutoConfirmNeedsNoNewVersionAndAnOlderConfigReadsItAsOff)
+{
+  // The key has a default, so a version 6 configuration without it loads as it is: no warning,
+  // no sentence, the key is not in the parsed text and the next save adds it with its default.
+  SettingsLoadReport report;
+  const SettingsText parsed = qar_rviz_streaming::parse_saved_settings(
+    {{"Settings Version", "6"}, {"AR Motion", "step"}, {"Resolution", "1920x1080"}}, report);
+  EXPECT_EQ(report.version, 6);
+  EXPECT_TRUE(report.warnings.empty());
+  EXPECT_TRUE(report.migrated.empty());
+  EXPECT_TRUE(report.unknown_keys.empty());
+  EXPECT_EQ(parsed.count(key::kPickAutoConfirm), 0u);
+  const ResolvedSettings settings = resolve(parsed, env_of({}));
+  EXPECT_EQ(settings.at(key::kPickAutoConfirm).source, SettingSource::Default);
+  EXPECT_FALSE(qar_rviz_streaming::setting_bool(settings, key::kPickAutoConfirm));
+  const SettingsText saved = qar_rviz_streaming::settings_to_save(parsed, settings);
+  EXPECT_EQ(saved.at("Settings Version"), "6");
+  EXPECT_EQ(saved.at("AR Pick Auto Confirm"), "false");
+  EXPECT_EQ(saved.at("AR Motion"), "step");
+}
+
+TEST(PanelSettings, TheAutoConfirmRoundTripsAndTheVariableDecidesOverTheSavedValue)
+{
+  const SettingsText user = {{"AR Pick Auto Confirm", "on"}};
+  const SettingsText saved = qar_rviz_streaming::settings_to_save(user, resolve(user, env_of({})));
+  EXPECT_EQ(saved.at("AR Pick Auto Confirm"), "true");
+  SettingsLoadReport report;
+  const SettingsText read = qar_rviz_streaming::parse_saved_settings(saved, report);
+  EXPECT_TRUE(report.warnings.empty());
+  const ResolvedSettings settings = resolve(read, env_of({}));
+  EXPECT_EQ(settings.at(key::kPickAutoConfirm).source, SettingSource::Saved);
+  EXPECT_TRUE(qar_rviz_streaming::setting_bool(settings, key::kPickAutoConfirm));
+  EXPECT_TRUE(qar_rviz_streaming::setting_edit_is_kept(settings, key::kPickAutoConfirm));
+
+  // A variable decides, is never written, and the page's edit is not kept while it decides.
+  const ResolvedSettings by_variable =
+    resolve(read, env_of({{"QAR_PANEL_PICK_AUTO_CONFIRM", "off"}}));
+  EXPECT_FALSE(qar_rviz_streaming::setting_bool(by_variable, key::kPickAutoConfirm));
+  EXPECT_EQ(by_variable.at(key::kPickAutoConfirm).source, SettingSource::Environment);
+  EXPECT_FALSE(qar_rviz_streaming::setting_edit_is_kept(by_variable, key::kPickAutoConfirm));
+  EXPECT_EQ(
+    qar_rviz_streaming::settings_to_save(read, by_variable).at("AR Pick Auto Confirm"), "true");
+
+  // A text that is no bool word is reported once and the default applies.
+  std::vector<std::string> warnings;
+  const ResolvedSettings bad =
+    resolve({{"AR Pick Auto Confirm", "maybe"}}, env_of({}), &warnings);
+  EXPECT_EQ(warnings.size(), 1u);
+  EXPECT_FALSE(qar_rviz_streaming::setting_bool(bad, key::kPickAutoConfirm));
+}
+
+// --- The starting value of the switch of a page that sends a message by itself -----------------
+
+TEST(PanelSettings, TheAutoSendIsABoolThatIsOnByDefaultAndHasNoVariable)
+{
+  const SettingSpec & auto_send = spec_of(key::kArAutoSend);
+  EXPECT_EQ(auto_send.kind, SettingKind::Bool);
+  EXPECT_EQ(std::string(auto_send.default_value), "true");
+  EXPECT_EQ(auto_send.env, nullptr);
+  EXPECT_TRUE(qar_rviz_streaming::setting_bool(resolve({}, env_of({})), key::kArAutoSend));
+  // A lookup of a key that is not resolved reads as the default of the spec: on.
+  EXPECT_TRUE(qar_rviz_streaming::setting_bool(ResolvedSettings{}, key::kArAutoSend));
+  EXPECT_EQ(canonical("AR Auto Send", " Off "), "false");
+  EXPECT_EQ(canonical("AR Auto Send", "YES"), "true");
+  EXPECT_EQ(canonical("AR Auto Send", "maybe"), "!not one of on|off|1|0|true|false|yes|no");
+}
+
+TEST(PanelSettings, AConfigWithoutTheAutoSendLoadsAsOnWithoutANewVersion)
+{
+  // A configuration written before the key existed, of every version that loads: no warning, no
+  // sentence, the key reads as its default (on), and the next save adds it.
+  for (const char * version : {"5", "6"}) {
+    SettingsLoadReport report;
+    const SettingsText parsed = qar_rviz_streaming::parse_saved_settings(
+      {{"Settings Version", version}, {"Resolution", "1920x1080"}, {"AR Control Panel", "false"}},
+      report);
+    EXPECT_EQ(report.version, std::stoi(version));
+    EXPECT_TRUE(report.warnings.empty()) << version;
+    EXPECT_TRUE(report.migrated.empty()) << version;
+    EXPECT_TRUE(report.unknown_keys.empty()) << version;
+    EXPECT_EQ(parsed.count(key::kArAutoSend), 0u);
+    const ResolvedSettings settings = resolve(parsed, env_of({}));
+    EXPECT_EQ(settings.at(key::kArAutoSend).source, SettingSource::Default) << version;
+    EXPECT_TRUE(qar_rviz_streaming::setting_bool(settings, key::kArAutoSend)) << version;
+    const SettingsText saved = qar_rviz_streaming::settings_to_save(parsed, settings);
+    EXPECT_EQ(saved.at("Settings Version"), "6");
+    EXPECT_EQ(saved.at("AR Auto Send"), "true");
+    EXPECT_EQ(saved.at("Resolution"), "1920x1080");
+  }
+}
+
+TEST(PanelSettings, TheAutoSendRoundTripsThroughTheSaveAsTheOperatorsOwnValue)
+{
+  const SettingsText user = {{"AR Auto Send", "off"}};
+  const SettingsText saved = qar_rviz_streaming::settings_to_save(user, resolve(user, env_of({})));
+  EXPECT_EQ(saved.at("AR Auto Send"), "false");
+  SettingsLoadReport report;
+  const SettingsText read = qar_rviz_streaming::parse_saved_settings(saved, report);
+  EXPECT_EQ(report.version, 6);
+  EXPECT_TRUE(report.warnings.empty());
+  EXPECT_EQ(read.at("AR Auto Send"), "false");
+  const ResolvedSettings settings = resolve(read, env_of({}));
+  EXPECT_EQ(settings.at(key::kArAutoSend).source, SettingSource::Saved);
+  EXPECT_FALSE(qar_rviz_streaming::setting_bool(settings, key::kArAutoSend));
+  EXPECT_TRUE(qar_rviz_streaming::setting_edit_is_kept(settings, key::kArAutoSend));
+
+  // A text that is no bool word is reported once and the default (on) applies.
+  SettingsLoadReport bad_report;
+  const SettingsText bad = qar_rviz_streaming::parse_saved_settings(
+    {{"Settings Version", "6"}, {"AR Auto Send", "maybe"}}, bad_report);
+  EXPECT_EQ(bad_report.warnings.size(), 1u);
+  EXPECT_EQ(bad.count(key::kArAutoSend), 0u);
+  EXPECT_TRUE(
+    qar_rviz_streaming::setting_bool(resolve(bad, env_of({})), key::kArAutoSend));
+}
+
+TEST(PanelSettings, TheFramesWordIsTheDefaultAndABufferOrInplaceConfigKeepsItsChoice)
+{
+  // The word is read without regard to case and is what the Topics panel uses by default.
+  EXPECT_EQ(canonical("AR Web Panel Update", " Frames "), "frames");
+  EXPECT_EQ(
+    qar_rviz_streaming::setting_text(resolve({}, env_of({})), key::kArWebPanelUpdate), "frames");
+
+  // A version 6 configuration that chose `buffer` or `inplace` keeps it, loaded and saved again.
+  for (const char * word : {"buffer", "inplace", "frames"}) {
+    SettingsLoadReport report;
+    const SettingsText parsed = qar_rviz_streaming::parse_saved_settings(
+      {{"Settings Version", "6"}, {"AR Web Panel Update", word}}, report);
+    EXPECT_EQ(report.version, 6) << word;
+    EXPECT_TRUE(report.warnings.empty()) << word;
+    ASSERT_EQ(parsed.count(key::kArWebPanelUpdate), 1u) << word;
+    EXPECT_EQ(parsed.at(key::kArWebPanelUpdate), word);
+    const ResolvedSettings settings = resolve(parsed, env_of({}));
+    EXPECT_EQ(settings.at(key::kArWebPanelUpdate).value, word);
+    EXPECT_EQ(settings.at(key::kArWebPanelUpdate).source, SettingSource::Saved) << word;
+    const SettingsText saved = qar_rviz_streaming::settings_to_save(parsed, settings);
+    EXPECT_EQ(saved.at("Settings Version"), "6");
+    EXPECT_EQ(saved.at("AR Web Panel Update"), word);
+  }
+
+  // The variable decides over the saved word, in the new word as well.
+  const ResolvedSettings by_variable = resolve(
+    {{"AR Web Panel Update", "buffer"}}, env_of({{"QAR_PANEL_WEB_UPDATE", "FRAMES"}}));
+  EXPECT_EQ(by_variable.at(key::kArWebPanelUpdate).value, "frames");
+  EXPECT_EQ(by_variable.at(key::kArWebPanelUpdate).source, SettingSource::Environment);
+}
+
+TEST(PanelSettings, AVersion6ValueThatIsNotAcceptableFallsBackToTheDefaultWithOneWarning)
+{
+  SettingsLoadReport report;
+  const SettingsText parsed = qar_rviz_streaming::parse_saved_settings(
+    {{"Settings Version", "6"}, {"AR Motion", "fast"}, {"AR Window Shuffle", "maybe"},
+      {"AR Web Panel Update", "live"}, {"Resolution", "1920x1080"}}, report);
+  EXPECT_EQ(parsed, (SettingsText{{"Resolution", "1920x1080"}}));
+  ASSERT_EQ(report.warnings.size(), 3u);
+  EXPECT_EQ(
+    report.warnings[0], "AR Motion 'fast' is not one of animated|step - using the default "
+    "'animated' instead");
+  EXPECT_EQ(
+    report.warnings[1],
+    "AR Window Shuffle 'maybe' is not one of on|off|1|0|true|false|yes|no - using the default "
+    "'true' instead");
+  EXPECT_EQ(
+    report.warnings[2],
+    "AR Web Panel Update 'live' is not one of frames|buffer|inplace - using the default 'frames' "
+    "instead");
+  EXPECT_TRUE(report.unknown_keys.empty());
+
+  // A value that reaches the resolution through the panel's own edits is judged the same way.
+  std::vector<std::string> warnings;
+  const ResolvedSettings settings = resolve(
+    {{"AR Motion", "fast"}, {"AR Web Panel Update", "live"}}, env_of({}), &warnings);
+  EXPECT_EQ(warnings.size(), 2u);
+  EXPECT_EQ(settings.at(key::kArMotion).value, "animated");
+  EXPECT_EQ(settings.at(key::kArWebPanelUpdate).value, "frames");
+  EXPECT_EQ(settings.at(key::kArMotion).source, SettingSource::Default);
+}
+
+TEST(PanelSettings, TheVersion6VariablesWinAndAreNeverWritten)
+{
+  // The variables of the shuffle and the motion are read with the words of their own, and the
+  // value in force is theirs; the operator's choice stays in the file.
+  const SettingsText user = {
+    {"AR Motion", "step"}, {"AR Window Shuffle", "true"}, {"AR Web Panel Update", "buffer"}};
+  std::vector<std::string> warnings;
+  const ResolvedSettings settings = resolve(
+    user,
+    env_of({{"QAR_PANEL_MOTION", "ANIMATED"}, {"QAR_PANEL_SHUFFLE", "no"},
+      {"QAR_PANEL_WEB_UPDATE", " inplace "}}), &warnings);
+  EXPECT_TRUE(warnings.empty());
+  EXPECT_EQ(settings.at(key::kArMotion).value, "animated");
+  EXPECT_EQ(settings.at(key::kArMotion).source, SettingSource::Environment);
+  EXPECT_EQ(settings.at(key::kArMotion).env_name, "QAR_PANEL_MOTION");
+  EXPECT_FALSE(qar_rviz_streaming::setting_bool(settings, key::kArWindowShuffle));
+  EXPECT_EQ(settings.at(key::kArWindowShuffle).source, SettingSource::Environment);
+  EXPECT_EQ(settings.at(key::kArWebPanelUpdate).value, "inplace");
+  EXPECT_FALSE(qar_rviz_streaming::setting_edit_is_kept(settings, key::kArMotion));
+  EXPECT_FALSE(qar_rviz_streaming::setting_edit_is_kept(settings, key::kArWindowShuffle));
+  EXPECT_FALSE(qar_rviz_streaming::setting_edit_is_kept(settings, key::kArWebPanelUpdate));
+  const SettingsText saved = qar_rviz_streaming::settings_to_save(user, settings);
+  EXPECT_EQ(saved.at("AR Motion"), "step");
+  EXPECT_EQ(saved.at("AR Window Shuffle"), "true");
+  EXPECT_EQ(saved.at("AR Web Panel Update"), "buffer");
+
+  // A key that the operator never chose and the environment decides is left out of the file.
+  const SettingsText bare = qar_rviz_streaming::settings_to_save(
+    {}, resolve({}, env_of({{"QAR_PANEL_MOTION", "step"}, {"QAR_PANEL_SHUFFLE", "off"}})));
+  EXPECT_EQ(bare.count("AR Motion"), 0u);
+  EXPECT_EQ(bare.count("AR Window Shuffle"), 0u);
+  EXPECT_EQ(bare.at("AR Web Panel Update"), "frames");
+
+  // A variable that is not acceptable is named once; the saved value stays in force.
+  warnings.clear();
+  const ResolvedSettings bad = resolve(
+    user, env_of({{"QAR_PANEL_MOTION", "fast"}, {"QAR_PANEL_SHUFFLE", "2"},
+      {"QAR_PANEL_WEB_UPDATE", "live"}}), &warnings);
+  EXPECT_EQ(warnings.size(), 3u);
+  EXPECT_TRUE(contains(
+      warnings,
+      "QAR_PANEL_MOTION='fast' is not one of animated|step - using the saved value 'step'"));
+  EXPECT_EQ(bad.at(key::kArMotion).value, "step");
+  EXPECT_EQ(bad.at(key::kArMotion).source, SettingSource::Saved);
+  EXPECT_EQ(bad.at(key::kArWindowShuffle).value, "true");
+  EXPECT_EQ(bad.at(key::kArWebPanelUpdate).value, "buffer");
+}
+
+TEST(PanelSettings, AnOlderConfigStillMigratesAndGetsTheVersion6Keys)
+{
+  SettingsLoadReport report;
+  const SettingsText parsed = qar_rviz_streaming::parse_saved_settings(
+    {{"Settings Version", "3"}, {"Hub Mode", "remote"}, {"Hub Host", "hub.example.org"},
+      {"Resolution", "1920x1080"}}, report);
+  EXPECT_EQ(report.version, 3);
+  EXPECT_EQ(parsed, (SettingsText{{"Hub Mode", "local"}, {"Resolution", "1920x1080"}}));
+  EXPECT_EQ(report.migrated.size(), 2u);
+  EXPECT_TRUE(report.warnings.empty());
+  const SettingsText saved =
+    qar_rviz_streaming::settings_to_save(parsed, resolve(parsed, env_of({})));
+  EXPECT_EQ(saved.at("Settings Version"), "6");
+  EXPECT_EQ(saved.at("Hub Mode"), "local");
+  EXPECT_EQ(saved.at("AR Motion"), "animated");
+  EXPECT_EQ(saved.at("AR Window Shuffle"), "true");
+  EXPECT_EQ(saved.at("AR Web Panel Update"), "frames");
+  EXPECT_EQ(saved.count("Hub Host"), 0u);
+
+  // A configuration of version 5 is not migrated again: a Hub Host is an unknown key there.
+  SettingsLoadReport five;
+  qar_rviz_streaming::parse_saved_settings(
+    {{"Settings Version", "5"}, {"Hub Host", "hub"}}, five);
+  EXPECT_TRUE(five.migrated.empty());
+  EXPECT_EQ(five.unknown_keys, (std::vector<std::string>{"Hub Host"}));
+}
+
+TEST(PanelSettings, AVersion7ConfigWarnsAndKeepsTheVersion6Keys)
+{
+  SettingsLoadReport report;
+  const SettingsText parsed = qar_rviz_streaming::parse_saved_settings(
+    {{"Settings Version", "7"}, {"AR Motion", "step"}, {"AR Web Panel Update", "inplace"},
+      {"AR Window Shuffle", "false"}, {"AR Future", "x"}}, report);
+  EXPECT_EQ(report.version, 7);
+  EXPECT_EQ(parsed.at("AR Motion"), "step");
+  EXPECT_EQ(parsed.at("AR Web Panel Update"), "inplace");
+  EXPECT_EQ(parsed.at("AR Window Shuffle"), "false");
+  ASSERT_EQ(report.warnings.size(), 1u);
+  EXPECT_EQ(
+    report.warnings[0],
+    "settings were written by a newer plugin (version 7); unknown keys are ignored");
+  EXPECT_EQ(report.unknown_keys, (std::vector<std::string>{"AR Future"}));
 }

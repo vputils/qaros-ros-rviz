@@ -29,6 +29,7 @@ const TypeName kTypeNames[] = {
   {MessageType::Ping, "ping"},
   {MessageType::Pong, "pong"},
   {MessageType::Viewport, "viewport"},
+  {MessageType::Probe, "probe"},
 };
 
 ProtocolMessage
@@ -148,6 +149,14 @@ make_viewport(std::uint64_t seq, ViewportBody viewport)
   return message;
 }
 
+ProtocolMessage
+make_probe(std::uint64_t seq, ProbeBody probe)
+{
+  ProtocolMessage message = envelope(MessageType::Probe, seq);
+  message.body = std::move(probe);
+  return message;
+}
+
 // ---------------------------------------------------------------------------
 // Encoding
 // ---------------------------------------------------------------------------
@@ -222,6 +231,18 @@ to_value(const ProtocolMessage & message)
     if (!viewport->reason.empty()) {
       out.set("reason", viewport->reason);
     }
+  } else if (const ProbeBody * probe = message.as<ProbeBody>()) {
+    out.set("svg", probe->svg);
+    out.set("svg_anim", probe->svg_anim);
+    out.set("inner_scroll", probe->inner_scroll);
+    out.set("sticky", probe->sticky);
+    out.set("iframe", probe->iframe_present);
+    out.set("flex_gap", probe->flex_gap);
+    if (probe->frame_load != FrameLoad::Untested) {
+      out.set("frame_load", probe->frame_load == FrameLoad::Ok);
+    }
+    out.set("boot_ms", probe->boot_ms);
+    out.set("engine", probe->engine);
   }
   return out;
 }
@@ -301,7 +322,55 @@ optional_extent(const UiValue & object, const char * key, double & out, std::str
   return true;
 }
 
+/// A probe answer: absent reads as "no", present must be a bool.
+bool
+optional_flag(const UiValue & object, const char * key, bool & out, std::string & error)
+{
+  const UiValue * v = object.find(key);
+  if (v == nullptr || v->is_null()) {
+    out = false;
+    return true;
+  }
+  if (!v->is_bool()) {
+    error = std::string("'") + key + "' must be a boolean";
+    return false;
+  }
+  out = v->as_bool();
+  return true;
+}
+
+/// The result of the frame test: absent is "not tested", a bool is the answer.
+bool
+optional_frame_load(const UiValue & object, const char * key, FrameLoad & out, std::string & error)
+{
+  const UiValue * v = object.find(key);
+  if (v == nullptr || v->is_null()) {
+    out = FrameLoad::Untested;
+    return true;
+  }
+  if (!v->is_bool()) {
+    error = std::string("'") + key + "' must be a boolean";
+    return false;
+  }
+  out = v->as_bool() ? FrameLoad::Ok : FrameLoad::No;
+  return true;
+}
+
 }  // namespace
+
+const char *
+to_string(FrameLoad result)
+{
+  switch (result) {
+    case FrameLoad::Untested:
+      return "untested";
+    case FrameLoad::Ok:
+      return "ok";
+    case FrameLoad::No:
+      return "no";
+  }
+  return "untested";
+}
 
 bool
 message_from_value(const UiValue & value, ProtocolMessage & out_message, std::string & out_error)
@@ -478,6 +547,31 @@ message_from_value(const UiValue & value, ProtocolMessage & out_message, std::st
         out_error = "viewport frame without a positive 'css_w' and 'css_h'";
         return false;
       }
+      message.body = std::move(body);
+      break;
+    }
+    case MessageType::Probe: {
+      ProbeBody body;
+      if (!optional_flag(value, "svg", body.svg, out_error) ||
+        !optional_flag(value, "svg_anim", body.svg_anim, out_error) ||
+        !optional_flag(value, "inner_scroll", body.inner_scroll, out_error) ||
+        !optional_flag(value, "sticky", body.sticky, out_error) ||
+        !optional_flag(value, "iframe", body.iframe_present, out_error) ||
+        !optional_flag(value, "flex_gap", body.flex_gap, out_error) ||
+        !optional_frame_load(value, "frame_load", body.frame_load, out_error) ||
+        !optional_extent(value, "boot_ms", body.boot_ms, out_error) ||
+        !require_string(value, "engine", body.engine, out_error, false))
+      {
+        return false;
+      }
+      // The browser's name for itself is echoed into log lines: keep printable ASCII and a
+      // bounded length.
+      std::string printable;
+      for (std::size_t i = 0; i < body.engine.size() && i < 200; ++i) {
+        const unsigned char c = static_cast<unsigned char>(body.engine[i]);
+        printable.push_back((c >= 0x20 && c < 0x7f) ? static_cast<char>(c) : '?');
+      }
+      body.engine = std::move(printable);
       message.body = std::move(body);
       break;
     }

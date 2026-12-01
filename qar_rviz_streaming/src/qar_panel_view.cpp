@@ -117,10 +117,12 @@ int minimum_rows_height(QWidget & widget, int rows, bool by_style)
 const char * const kWritableToggleToolTip =
   "Make the selected topic tool again with the other publish flag. \"Allow publishing\" gives "
   "its page a draft and a Publish button that asks for a second press in AR; \"Make "
-  "read-only\" takes them away. A service or an action keeps its form, so the button is grey "
-  "for them. The old page stops working. With \"Hide panels in AR instead of closing them\" "
-  "on, the AR panel is kept and shows the page of the remade tool, in its place and as shown "
-  "or hidden as it was; with it off, the old AR panel is closed. "
+  "read-only\" takes them away. Only types that can be set without a keyboard (switches, "
+  "sliders, lists, buttons) can publish: the button is grey for any other topic, and for a "
+  "service or an action, which keeps its form. The old page stops working. With \"Hide panels "
+  "in AR instead of closing them\" on, the AR panel is kept and shows the page of the remade "
+  "tool, in its place and as shown or hidden as it was; with it off, the old AR panel is "
+  "closed. "
   "Publishing to a topic is a command to a robot.";
 
 QarPanelView build_qar_panel_view(QWidget & root, const QarPanelViewInputs & inputs)
@@ -427,7 +429,8 @@ QarPanelView build_qar_panel_view(QWidget & root, const QarPanelViewInputs & inp
   v.spatial_auto_confirm = new QCheckBox("Publish without confirming", picking_page);
   v.spatial_auto_confirm->setToolTip(
     "Off by default: a pick waits for Confirm so a stray gesture cannot drive "
-    "the robot.");
+    "the robot. The setting is saved with the RViz configuration and is the same as the "
+    "Auto-confirm switch of the AR control panel; the pick mode itself is never saved.");
   spatial_form->addRow("Mode", v.spatial_mode_combo);
   spatial_form->addRow("Topic", v.spatial_topic_combo);
   spatial_form->addRow("Target", v.spatial_target_combo);
@@ -517,8 +520,45 @@ QarPanelView build_qar_panel_view(QWidget & root, const QarPanelViewInputs & inp
     "connects, and shows it in AR in front of each user once that user's view is being "
     "streamed. In the offline preview only the page is served: \"Copy page URL\" opens it in a "
     "desktop browser. Applies at every connect.");
+  // The three AR layout settings. An environment variable decides each of them for the session
+  // (applySettingsToUi() says which); the value is read when the panel connects.
+  v.ar_motion_combo = new QComboBox(session_group);
+  v.ar_motion_combo->addItem("Animated", "animated");
+  v.ar_motion_combo->addItem("Step", "step");
+  v.ar_motion_combo->setToolTip(
+    "How a panel moves in AR when a topic is popped out or back. Animated: five short steps. "
+    "Step: one jump, for a runtime that shows the steps as a stutter. It does not apply to the "
+    "windows of a stack. Applies at every connect.");
+  v.ar_shuffle_checkbox = new QCheckBox(
+    "A new window comes in front of its owner in AR", session_group);
+  v.ar_shuffle_checkbox->setToolTip(
+    "On: a dialog or another window that opens from a panel in AR appears in front of it and "
+    "the panel steps back; both return when the window closes. Off: the window appears beside "
+    "its owner. Applies at every connect.");
+  v.ar_web_update_combo = new QComboBox(session_group);
+  v.ar_web_update_combo->addItem("One page with a frame for every topic (frames)", "frames");
+  v.ar_web_update_combo->addItem("Swap a hidden panel (buffer)", "buffer");
+  v.ar_web_update_combo->addItem("Refresh in place (inplace)", "inplace");
+  v.ar_web_update_combo->setToolTip(
+    "How the Topics panel of AR gets the page of a topic that is added. Frames: the panel shows "
+    "one page that holds a frame for every topic, so adding a topic never changes the panel; a "
+    "browser that cannot load frames falls back to buffer. Buffer: a hidden spare panel gets the "
+    "new page and takes the place of the shown one. In place: the one panel is sent to the new "
+    "page (an experiment: a visible panel that is sent to a page can crash the QarOS browser). "
+    "Applies at every connect.");
+  v.ar_auto_send_checkbox = new QCheckBox(
+    "Send automatic stop messages by default", session_group);
+  v.ar_auto_send_checkbox->setToolTip(
+    "Some AR pages send one message by themselves: a velocity page sends one zero velocity when "
+    "the page goes away. Each page has a switch at its top. This box is the value that a page "
+    "starts with; a page that exists keeps its own switch, and the switch is saved with the tool. "
+    "Applies to pages that are made afterwards.");
   session_form->addRow(v.hidden_displays_checkbox);
   session_form->addRow(v.ar_control_checkbox);
+  session_form->addRow("AR motion:", v.ar_motion_combo);
+  session_form->addRow(v.ar_shuffle_checkbox);
+  session_form->addRow("AR web panel update:", v.ar_web_update_combo);
+  session_form->addRow(v.ar_auto_send_checkbox);
   settings_layout->addWidget(session_group);
 
   v.show_advanced_checkbox = new QCheckBox("Show advanced options", settings_page);
@@ -668,6 +708,7 @@ QarPanelView build_qar_panel_view(QWidget & root, const QarPanelViewInputs & inp
   for (QWidget * control : {
       static_cast<QWidget *>(v.resolution_combo), static_cast<QWidget *>(v.fps_combo),
       static_cast<QWidget *>(v.ar_copy_size_combo), static_cast<QWidget *>(v.close_mode_combo),
+      static_cast<QWidget *>(v.ar_motion_combo), static_cast<QWidget *>(v.ar_web_update_combo),
       static_cast<QWidget *>(v.ar_panel_scale_spin), static_cast<QWidget *>(v.peer_kind_combo),
       static_cast<QWidget *>(v.spatial_mode_combo), static_cast<QWidget *>(v.spatial_target_combo),
       static_cast<QWidget *>(v.spatial_topic_combo)})
@@ -748,6 +789,10 @@ void for_each_pair(const QarPanelView & o, const QarPanelView & t, Pair && pair)
   pair(o.ar_copy_size_combo, t.ar_copy_size_combo);
   pair(o.hidden_displays_checkbox, t.hidden_displays_checkbox);
   pair(o.ar_control_checkbox, t.ar_control_checkbox);
+  pair(o.ar_motion_combo, t.ar_motion_combo);
+  pair(o.ar_shuffle_checkbox, t.ar_shuffle_checkbox);
+  pair(o.ar_web_update_combo, t.ar_web_update_combo);
+  pair(o.ar_auto_send_checkbox, t.ar_auto_send_checkbox);
   pair(o.show_advanced_checkbox, t.show_advanced_checkbox);
   pair(o.advanced_group, t.advanced_group);
   pair(o.prime_checkbox, t.prime_checkbox);

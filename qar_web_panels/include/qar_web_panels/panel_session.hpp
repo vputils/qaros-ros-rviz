@@ -40,6 +40,7 @@
 #include <QObject>
 #include <QWebSocketProtocol>
 
+#include "qar_ui_model/html_renderer.hpp"
 #include "qar_ui_model/ui_model.hpp"
 #include "qar_ui_model/ui_protocol.hpp"
 #include "qar_ui_model/ui_value.hpp"
@@ -84,6 +85,19 @@ struct PanelViewportReport
   std::string describe() const;
 };
 
+/// @brief What one viewer's page found out about its browser (the page's `probe` frame).
+struct PanelProbeReport
+{
+  std::uint64_t client_id = 0;
+  std::optional<double> timestamp;
+  qar_ui_model::ProbeBody probe;
+
+  /// "engine='...' svg=ok svg_anim=ok inner_scroll=ok sticky=no iframe=present flexgap=ok
+  /// boot_ms=123" - the log line without its prefix. A page that tested frame loading adds
+  /// `frame_load=ok` or `frame_load=no` before `boot_ms`; a page that did not test says nothing.
+  std::string describe() const;
+};
+
 /// @brief One inbound control event, with what an ack needs to find its way back.
 struct PanelControlEvent
 {
@@ -123,6 +137,7 @@ struct PanelSessionDiagnostics
   std::uint64_t frames_ignored = 0;     ///< Malformed, foreign, unknown type, non-increasing seq.
   std::uint64_t controls = 0;
   std::uint64_t viewports = 0;          ///< Viewport reports accepted from pages.
+  std::uint64_t probes = 0;             ///< Probe reports accepted from pages.
   std::uint64_t publishes = 0;
   std::uint64_t publishes_refused = 0;  ///< Patch failed to apply (nothing was sent).
   std::uint64_t closed_by_policy = 0;   ///< Bad first frame, foreign version, wrong panel, binary.
@@ -161,6 +176,14 @@ public:
   /// older than this frame type). A host sizing a panel treats the absence as
   /// "fall back to the estimate", never as zero.
   const std::optional<PanelViewportReport> & last_viewport() const { return last_viewport_; }
+
+  /// @brief The most recent probe report of any viewer, or nullopt while no page has sent one.
+  const std::optional<PanelProbeReport> & last_probe() const { return last_probe_; }
+
+  /// @brief The page chrome this session's page is rendered with, or nullopt
+  /// for the server's render option. Set before the first page is served.
+  void set_chrome(qar_ui_model::PageChrome chrome) { chrome_ = chrome; }
+  const std::optional<qar_ui_model::PageChrome> & chrome() const { return chrome_; }
 
   // --- Host -> viewers -----------------------------------------------------
 
@@ -201,6 +224,8 @@ public:
     const QString & reason = QString());
 
   std::size_t client_count() const { return clients_.size(); }
+  /// @brief True while the viewer with @p client_id (the id of its control events) is connected.
+  bool has_client(std::uint64_t client_id) const;
   PanelSessionDiagnostics diagnostics() const;
 
 Q_SIGNALS:
@@ -209,6 +234,8 @@ Q_SIGNALS:
   /// @brief A viewer reported the CSS viewport it was laid out into. Emitted
   /// for every accepted report, including repeats with the same numbers.
   void viewport_reported(const qar_web_panels::PanelViewportReport & report);
+  /// @brief A viewer reported what its browser can do. Emitted for every accepted probe frame.
+  void probe_reported(const qar_web_panels::PanelProbeReport & report);
   void client_count_changed(std::size_t count);
 
 private:
@@ -231,6 +258,8 @@ private:
   std::vector<ClientPtr> clients_;
   std::vector<std::pair<std::string, PanelResource>> resources_;
   std::optional<PanelViewportReport> last_viewport_;
+  std::optional<PanelProbeReport> last_probe_;
+  std::optional<qar_ui_model::PageChrome> chrome_;
   std::uint64_t next_client_id_ = 1;
   bool destroying_ = false;
   PanelSessionDiagnostics diagnostics_;
@@ -240,5 +269,6 @@ private:
 
 Q_DECLARE_METATYPE(qar_web_panels::PanelControlEvent)
 Q_DECLARE_METATYPE(qar_web_panels::PanelViewportReport)
+Q_DECLARE_METATYPE(qar_web_panels::PanelProbeReport)
 
 #endif  // QAR_WEB_PANELS__PANEL_SESSION_HPP_

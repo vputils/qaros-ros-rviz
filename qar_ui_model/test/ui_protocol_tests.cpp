@@ -358,3 +358,108 @@ TEST(Viewport, TypeNameRoundTrips)
   ASSERT_TRUE(message_type_from_string("viewport", type));
   EXPECT_EQ(type, MessageType::Viewport);
 }
+
+// ---------------------------------------------------------------------------
+// The probe frame: what the page found out about its browser.
+// ---------------------------------------------------------------------------
+
+TEST(Probe, ExactWireBytesAndRoundTrip)
+{
+  ProbeBody body;
+  body.svg = true;
+  body.svg_anim = true;
+  body.inner_scroll = true;
+  body.sticky = false;
+  body.iframe_present = true;
+  body.flex_gap = false;
+  body.boot_ms = 142.0;
+  body.engine = "Ultralight/1.3";
+  EXPECT_EQ(encode_message(make_probe(4, body)),
+    "{\"v\":1,\"type\":\"probe\",\"seq\":4,\"svg\":true,\"svg_anim\":true,\"inner_scroll\":true,"
+    "\"sticky\":false,\"iframe\":true,\"flex_gap\":false,\"boot_ms\":142.0,"
+    "\"engine\":\"Ultralight/1.3\"}");
+
+  const ProtocolMessage back = decode_ok(encode_message(make_probe(4, body)));
+  ASSERT_EQ(back.type, MessageType::Probe);
+  EXPECT_EQ(back.seq, 4u);
+  const ProbeBody * decoded = back.as<ProbeBody>();
+  ASSERT_NE(decoded, nullptr);
+  EXPECT_TRUE(decoded->svg);
+  EXPECT_TRUE(decoded->svg_anim);
+  EXPECT_TRUE(decoded->inner_scroll);
+  EXPECT_FALSE(decoded->sticky);
+  EXPECT_TRUE(decoded->iframe_present);
+  EXPECT_FALSE(decoded->flex_gap);
+  EXPECT_DOUBLE_EQ(decoded->boot_ms, 142.0);
+  EXPECT_EQ(decoded->engine, "Ultralight/1.3");
+  EXPECT_STREQ(to_string(MessageType::Probe), "probe");
+  MessageType type = MessageType::Unknown;
+  ASSERT_TRUE(message_type_from_string("probe", type));
+  EXPECT_EQ(type, MessageType::Probe);
+}
+
+TEST(Probe, RefusesWhatIsNotAnAnswer)
+{
+  EXPECT_NE(decode_fail("{\"v\":1,\"type\":\"probe\",\"seq\":1,\"svg\":\"yes\"}").find("svg"),
+    std::string::npos);
+  EXPECT_NE(decode_fail("{\"v\":1,\"type\":\"probe\",\"seq\":1,\"sticky\":1}").find("sticky"),
+    std::string::npos);
+  EXPECT_NE(decode_fail("{\"v\":1,\"type\":\"probe\",\"seq\":1,\"boot_ms\":-5}").find("boot_ms"),
+    std::string::npos);
+  EXPECT_NE(decode_fail("{\"v\":1,\"type\":\"probe\",\"seq\":1,\"engine\":7}").find("engine"),
+    std::string::npos);
+  EXPECT_FALSE(decode_fail("{\"v\":1,\"type\":\"probe\",\"seq\":\"x\"}").empty());
+}
+
+TEST(Probe, AnAbsentAnswerReadsAsNoAndTheEngineIsPrintable)
+{
+  const ProtocolMessage bare = decode_ok("{\"v\":1,\"type\":\"probe\",\"seq\":2}");
+  const ProbeBody * body = bare.as<ProbeBody>();
+  ASSERT_NE(body, nullptr);
+  EXPECT_FALSE(body->svg);
+  EXPECT_FALSE(body->iframe_present);
+  EXPECT_DOUBLE_EQ(body->boot_ms, 0.0);
+  EXPECT_TRUE(body->engine.empty());
+
+  // The name the browser gives itself reaches log lines: anything outside printable ASCII
+  // becomes '?' and the
+  // text is cut at 200 bytes.
+  const std::string long_engine(300, 'x');
+  const ProtocolMessage odd = decode_ok(
+    "{\"v\":1,\"type\":\"probe\",\"seq\":3,\"engine\":\"caf\\u00e9 " + long_engine + "\"}");
+  const ProbeBody * odd_body = odd.as<ProbeBody>();
+  ASSERT_NE(odd_body, nullptr);
+  EXPECT_EQ(odd_body->engine.size(), 200u);
+  EXPECT_EQ(odd_body->engine.compare(0, 4, "caf?"), 0) << odd_body->engine.substr(0, 8);
+}
+
+TEST(Probe, TheFrameLoadResultIsAbsentUntilThePageTestedIt)
+{
+  ProbeBody body;
+  body.iframe_present = true;
+  body.engine = "Chrome/144";
+  EXPECT_EQ(body.frame_load, FrameLoad::Untested);
+  const std::string untested = encode_message(make_probe(5, body));
+  EXPECT_EQ(untested.find("frame_load"), std::string::npos) << untested;
+  const ProbeBody * none = decode_ok(untested).as<ProbeBody>();
+  ASSERT_NE(none, nullptr);
+  EXPECT_EQ(none->frame_load, FrameLoad::Untested);
+
+  body.frame_load = FrameLoad::Ok;
+  const std::string ok = encode_message(make_probe(6, body));
+  EXPECT_NE(ok.find("\"frame_load\":true"), std::string::npos) << ok;
+  EXPECT_EQ(decode_ok(ok).as<ProbeBody>()->frame_load, FrameLoad::Ok);
+
+  body.frame_load = FrameLoad::No;
+  const std::string no = encode_message(make_probe(7, body));
+  EXPECT_NE(no.find("\"frame_load\":false"), std::string::npos) << no;
+  EXPECT_EQ(decode_ok(no).as<ProbeBody>()->frame_load, FrameLoad::No);
+
+  EXPECT_STREQ(to_string(FrameLoad::Untested), "untested");
+  EXPECT_STREQ(to_string(FrameLoad::Ok), "ok");
+  EXPECT_STREQ(to_string(FrameLoad::No), "no");
+
+  // Anything but a bool is a malformed probe.
+  EXPECT_NE(decode_fail("{\"v\":1,\"type\":\"probe\",\"seq\":8,\"frame_load\":\"yes\"}")
+    .find("frame_load"), std::string::npos);
+}

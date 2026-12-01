@@ -19,6 +19,7 @@
 #include <QDialog>
 #include <QString>
 
+#include <optional>
 #include <vector>
 
 #include "qar_rviz_streaming/ar_ros_entity.hpp"
@@ -49,13 +50,16 @@ struct AddTopicSelection
   /// Generate an AR panel for it and open it in the headset. True for "Add", false
   /// for "Add display only" (topics only); always true for a service or an action.
   bool expose_as_ar_tool = true;
-  /// Topics only: the AR panel also offers a publish form. The box starts in the
-  /// state `default_write_for` gives the type (a switch, a button or velocity
-  /// sliders can be used without a keyboard); a publication still needs a second
-  /// press in AR.
+  /// Topics only: the AR panel also offers a publish form. The box is enabled only for a
+  /// type that `write_rule_for` lets write (every field can be set without a keyboard) and
+  /// starts in the state the rule gives (a switch, a button or velocity sliders start
+  /// ticked); a publication still needs a second press in AR.
   bool allow_publish = false;
   /// Topics only: the operator changed the box from the default of its type.
   bool write_chosen = false;
+  /// The page switch of the message that the tool sends by itself, when the tool is made again
+  /// or restored with the value it had; none = a new page starts with the global setting.
+  std::optional<bool> auto_send;
 
   bool empty() const { return name.isEmpty(); }
 };

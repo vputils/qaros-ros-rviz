@@ -260,6 +260,19 @@ constexpr double kDesignViewportCss = 500.0;
 /// feeds @ref UrlPanelSizeResult::visible_fraction.
 void use_design_viewport(UrlPanelSizing & sizing, double content_css_height = 0.0);
 
+/// @brief The design viewport of the tall variant of the Topics panel: @ref kDesignViewportCss
+/// wide and this high, the aspect 1.5 of a panel that is 0.825 m high at 0.55 m wide.
+constexpr double kTallDesignViewportCssHeight = 750.0;
+
+/// @brief Use a design viewport of @p css_width x @p css_height CSS px, which need not be square.
+/// The size that comes out keeps the aspect of this viewport exactly (a panel is
+/// `viewport_css x meters_per_css_px` on both axes). The square one of
+/// @ref use_design_viewport stays the default of every panel; the overload exists for a panel
+/// that is taller than wide. A width or height that is not a positive finite number leaves the
+/// square design viewport.
+void use_design_viewport(
+  UrlPanelSizing & sizing, double content_css_height, double css_width, double css_height);
+
 /// @brief Copy a page's reported viewport into @p sizing. Right only for a
 /// runtime whose viewport does not follow the panel; see the file comment.
 void use_reported_viewport(

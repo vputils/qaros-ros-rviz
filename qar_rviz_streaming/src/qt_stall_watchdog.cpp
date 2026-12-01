@@ -120,7 +120,8 @@ QtStallWatchdog::QtStallWatchdog(
   const StallWatchdogConfig & config, const StallClock * clock, StallSink * sink,
   StallDumpWriter * dump)
 : config_(config), clock_(clock), sink_(sink), dump_(dump),
-  step_(kStallStepOutsideTick), stall_limit_ns_(config.stall_after_ns), report_step_("")
+  step_(kStallStepOutsideTick), stall_limit_ns_(config.stall_after_ns),
+  stretch_step_(kStallStepOutsideTick), short_step_(""), report_step_("")
 {
 }
 
@@ -129,17 +130,53 @@ QtStallWatchdog::~QtStallWatchdog()
   stop();
 }
 
+void QtStallWatchdog::close_stretch(std::int64_t now_ns)
+{
+  const std::int64_t since = step_since_ns_.load(std::memory_order_relaxed);
+  if (since == 0) {
+    return;  // no step has begun yet
+  }
+  const std::int64_t length = now_ns - since;
+  if (length > stretch_ns_.load(std::memory_order_relaxed)) {
+    stretch_ns_.store(length, std::memory_order_relaxed);
+    stretch_step_.store(step_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  }
+}
+
 void QtStallWatchdog::tick()
 {
   const std::int64_t now = clock_->steady_ns();
   const std::int64_t previous = last_tick_ns_.load(std::memory_order_relaxed);
-  if (previous != 0 && !paused_.load(std::memory_order_relaxed) &&
-    now - previous >= stall_limit_ns_.load(std::memory_order_relaxed))
-  {
-    long_gap_ns_.store(now - previous, std::memory_order_relaxed);
-    long_gap_began_ns_.store(previous, std::memory_order_relaxed);
-    long_gaps_.fetch_add(1, std::memory_order_release);
+  close_stretch(now);
+  if (previous != 0) {
+    const std::int64_t gap = now - previous;
+    const std::int64_t limit = stall_limit_ns_.load(std::memory_order_relaxed);
+    const std::int64_t stretch = stretch_ns_.load(std::memory_order_relaxed);
+    const char * const step = stretch > 0 ?
+      stretch_step_.load(std::memory_order_relaxed) : kStallStepOutsideTick;
+    if (!window_valid_ || gap > window_gap_ns_) {
+      window_valid_ = true;
+      window_gap_ns_ = gap;
+      window_began_ns_ = previous;
+      window_step_ = step;
+      window_step_ns_ = stretch;
+    }
+    const bool paused = paused_.load(std::memory_order_relaxed);
+    if (!paused && gap >= limit) {
+      long_gap_ns_.store(gap, std::memory_order_relaxed);
+      long_gap_began_ns_.store(previous, std::memory_order_relaxed);
+      long_gaps_.fetch_add(1, std::memory_order_release);
+    } else if (!paused && gap >= short_stall_threshold_ns()) {
+      // Handed to the watchdog thread: this thread formats and writes nothing.
+      short_seq_.fetch_add(1, std::memory_order_acq_rel);  // odd: being written
+      short_gap_ns_.store(gap, std::memory_order_relaxed);
+      short_end_ns_.store(now, std::memory_order_relaxed);
+      short_step_.store(step, std::memory_order_relaxed);
+      short_seq_.fetch_add(1, std::memory_order_release);  // even: complete
+    }
   }
+  stretch_ns_.store(0, std::memory_order_relaxed);
+  stretch_step_.store(kStallStepOutsideTick, std::memory_order_relaxed);
   step_.store(kStallStepOutsideTick, std::memory_order_relaxed);
   step_since_ns_.store(now, std::memory_order_relaxed);
   last_tick_ns_.store(now, std::memory_order_relaxed);
@@ -148,8 +185,28 @@ void QtStallWatchdog::tick()
 
 void QtStallWatchdog::set_step(const char * step)
 {
-  step_since_ns_.store(clock_->steady_ns(), std::memory_order_relaxed);
+  const std::int64_t now = clock_->steady_ns();
+  close_stretch(now);
+  step_since_ns_.store(now, std::memory_order_relaxed);
   step_.store(step != nullptr ? step : "", std::memory_order_release);
+}
+
+bool QtStallWatchdog::take_window_gap(StallWindowGap * gap)
+{
+  if (!window_valid_) {
+    return false;
+  }
+  if (gap != nullptr) {
+    gap->gap_ms = static_cast<double>(window_gap_ns_) / 1.0e6;
+    gap->step = window_step_;
+    gap->step_ms = static_cast<double>(window_step_ns_) / 1.0e6;
+    gap->began_ms_of_day = clock_->local_ms_of_day(window_began_ns_);
+  }
+  window_valid_ = false;
+  window_gap_ns_ = 0;
+  window_step_ = "";
+  window_step_ns_ = 0;
+  return true;
 }
 
 void QtStallWatchdog::set_paused(bool paused)
@@ -166,6 +223,14 @@ void QtStallWatchdog::set_tick_period_ms(double period_ms)
   const double period_ns = period_ms > 0.0 ? period_ms * 1.0e6 : 0.0;
   const std::int64_t four_periods = static_cast<std::int64_t>(4.0 * period_ns);
   stall_limit_ns_.store(std::max(config_.stall_after_ns, four_periods), std::memory_order_relaxed);
+  tick_period_ns_.store(static_cast<std::int64_t>(period_ns), std::memory_order_relaxed);
+}
+
+std::int64_t QtStallWatchdog::short_stall_threshold_ns() const
+{
+  const double two_and_a_half = 2.5 * static_cast<double>(
+    tick_period_ns_.load(std::memory_order_relaxed));
+  return std::max(config_.short_stall_ns, static_cast<std::int64_t>(two_and_a_half));
 }
 
 bool QtStallWatchdog::take_report(StallReport * report)
@@ -258,6 +323,37 @@ void QtStallWatchdog::poll()
   poll_thread(never_abandoned);
 }
 
+void QtStallWatchdog::write_short_stall(std::int64_t now_ns)
+{
+  const std::uint64_t seq = short_seq_.load(std::memory_order_acquire);
+  if ((seq & 1U) != 0 || seq == short_seen_) {
+    return;  // being written, or already seen
+  }
+  const std::int64_t gap_ns = short_gap_ns_.load(std::memory_order_relaxed);
+  const std::int64_t end_ns = short_end_ns_.load(std::memory_order_relaxed);
+  const char * const step = short_step_.load(std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_acquire);
+  if (short_seq_.load(std::memory_order_relaxed) != seq) {
+    return;  // rewritten while it was read: the next look takes it
+  }
+  short_seen_ = seq;
+  if (short_written_ && now_ns - short_written_ns_ < config_.short_line_every_ns) {
+    return;
+  }
+  short_written_ = true;
+  short_written_ns_ = now_ns;
+  LineBuilder line;
+  line.text("[qar-stall] ");
+  line.clock(clock_->local_ms_of_day(end_ns));
+  line.text(" short stall ");
+  line.unsigned_number(gap_ns > 0 ? static_cast<std::uint64_t>(gap_ns / kNsPerMs) : 0);
+  line.text(" ms in '");
+  line.text(step);
+  line.text("'");
+  short_lines_.fetch_add(1, std::memory_order_relaxed);
+  write_text(line.data(), line.finish());
+}
+
 bool QtStallWatchdog::poll_thread(const std::atomic<bool> & abandoned)
 {
   const std::int64_t now = clock_->steady_ns();
@@ -269,6 +365,7 @@ bool QtStallWatchdog::poll_thread(const std::atomic<bool> & abandoned)
   if (ticks == 0) {
     return false;  // not armed before the first tick
   }
+  write_short_stall(now);
   const std::int64_t last_tick = last_tick_ns_.load(std::memory_order_relaxed);
   const std::int64_t limit = stall_limit_ns_.load(std::memory_order_relaxed);
 

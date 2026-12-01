@@ -16,7 +16,7 @@
 ///   * `v`    — protocol major version. A receiver ignores frames whose `v`
 ///              it does not speak (and shows "protocol mismatch").
 ///   * `type` — one of hello / data / control / status / ack / ping / pong /
-///              viewport.
+///              viewport / probe.
 ///              Unknown types are ignored, not fatal: forward compatibility.
 ///   * `seq`  — only grows: server per connection, page per load, both from 1.
 ///   * `ts`   — optional, seconds since the Unix epoch on the sender's clock.
@@ -62,6 +62,8 @@ enum class MessageType
   /// Appended rather than inserted, so no existing value moves. See
   /// @ref ViewportBody for why a new frame type is not a version change.
   Viewport,
+  /// Appended like @ref Viewport: a server that does not know it drops the frame.
+  Probe,
   Unknown
 };
 const char * to_string(MessageType type);
@@ -147,6 +149,36 @@ struct ViewportBody
   std::string reason;
 };
 
+/// @brief What the page found out about the browser it runs in, sent once after the hello.
+///
+/// The in-AR browser is a reduced WebKit; whether it runs inline SVG, scrolls an inner box or
+/// lays out a flex `gap` is a fact that only the page can read. Every member is a plain answer
+/// of a test the page ran itself.
+enum class FrameLoad : std::uint8_t
+{
+  Untested = 0,  ///< the page holds no frame, so the test did not run
+  Ok,            ///< a test frame fired its load event
+  No             ///< no load event within the time limit
+};
+/// "untested", "ok", "no"
+const char * to_string(FrameLoad result);
+
+struct ProbeBody
+{
+  bool svg = false;             ///< inline SVG elements can be created
+  bool svg_anim = false;        ///< a `display` change of an SVG group reads back
+  bool inner_scroll = false;    ///< a box with its own overflow keeps a scroll offset
+  bool sticky = false;          ///< `position: sticky` (also prefixed) is accepted
+  bool iframe_present = false;  ///< the engine knows the frame element (nothing is loaded)
+  bool flex_gap = false;        ///< `gap` is applied to flex containers
+  /// a hidden test frame that loads this page's own address fires `load` (only a page that
+  /// holds a frame widget runs the test; the probe of such a page waits for its result)
+  FrameLoad frame_load = FrameLoad::Untested;
+  double boot_ms = 0.0;         ///< script start to the first refresh of every widget
+  /// what the browser calls itself, printable ASCII, at most 200 bytes
+  std::string engine;
+};
+
 struct PingBody
 {
 };
@@ -165,7 +197,7 @@ struct ProtocolMessage
   /// The raw `type` string; meaningful when type == Unknown.
   std::string type_name;
   std::variant<std::monostate, HelloBody, DataBody, ControlBody, StatusBody, AckBody, PingBody,
-    PongBody, ViewportBody> body;
+    PongBody, ViewportBody, ProbeBody> body;
 
   template<typename T>
   const T * as() const
@@ -194,6 +226,8 @@ ProtocolMessage make_pong(std::uint64_t seq, std::uint64_t ping_seq);
 /// server built before it existed decodes it as MessageType::Unknown and drops
 /// it. Both keep working.
 ProtocolMessage make_viewport(std::uint64_t seq, ViewportBody viewport);
+/// @brief Page -> server, appended like the viewport frame (see @ref make_viewport).
+ProtocolMessage make_probe(std::uint64_t seq, ProbeBody probe);
 
 // --- Codec ------------------------------------------------------------------
 

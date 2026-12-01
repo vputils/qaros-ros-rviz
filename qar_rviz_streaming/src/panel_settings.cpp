@@ -280,6 +280,16 @@ std::vector<SettingSpec> build_specs()
   scale.decimals = 2;
   specs.push_back(scale);
 
+  // The saved counterparts of the variables of the motion and the shuffle of AR panels. The shuffle
+  // is a Bool: `on` and `off` (and the other bool words) are accepted, the canonical text is
+  // `true` or `false` like every other bool.
+  specs.push_back(choice_spec(
+      settings_key::kArMotion, "QAR_PANEL_MOTION", "animated", {"animated", "step"}));
+  specs.push_back(bool_spec(settings_key::kArWindowShuffle, "QAR_PANEL_SHUFFLE", "true"));
+  specs.push_back(choice_spec(
+      settings_key::kArWebPanelUpdate, "QAR_PANEL_WEB_UPDATE", "frames",
+      {"frames", "buffer", "inplace"}));
+
   specs.push_back(choice_spec(
       settings_key::kPickTarget, nullptr, "action_point",
       {"action_point", "ground_plane", "fixed_depth"}));
@@ -305,6 +315,13 @@ std::vector<SettingSpec> build_specs()
   topics.max_length = 1000;
   topics.allowed_chars = "/_=,;";
   specs.push_back(topics);
+
+  // A pick publishes at once when it is on; off, a pick waits for the press on Confirm.
+  specs.push_back(bool_spec(
+      settings_key::kPickAutoConfirm, "QAR_PANEL_PICK_AUTO_CONFIRM", "false"));
+
+  // The starting value of the switch of a page that sends a message by itself; on.
+  specs.push_back(bool_spec(settings_key::kArAutoSend, nullptr, "true"));
 
   specs.push_back(choice_spec(
       settings_key::kInviteDevice, nullptr, "hololens", {"hololens", "headset"}));
@@ -489,6 +506,10 @@ const char * migrated_invite_device(const std::string & word)
   return nullptr;
 }
 
+/// The settings version from which on a configuration needs no migration: versions 5 and 6 only
+/// added keys, and a missing key reads as its default.
+constexpr int kLastMigratedSettingsVersion = 5;
+
 /// The keys of the pairing with the Hub of another PC, dropped in version 4.
 constexpr const char * kDroppedHubHostKey = "Hub Host";
 constexpr const char * kDroppedHubPortKey = "Hub Port";
@@ -579,7 +600,7 @@ SettingsText parse_saved_settings(const SettingsText & saved_config, SettingsLoa
     report.version = 1;
   }
 
-  if (report.version >= 1 && report.version < kPanelSettingsVersion) {
+  if (report.version >= 1 && report.version < kLastMigratedSettingsVersion) {
     migrate_saved_config(config, report);
   }
 
@@ -752,6 +773,21 @@ bool auto_connect_requested(const EnvLookup & env, std::string & out_warning)
     return false;
   }
   return value;
+}
+
+bool shuffle_motion_animated(const std::string & text, std::string & out_note)
+{
+  out_note.clear();
+  const std::string word = lowered(trimmed(text));
+  if (word.empty() || word == "step") {
+    return false;
+  }
+  if (word == "animated") {
+    return true;
+  }
+  out_note = "QAR_PANEL_SHUFFLE_MOTION='" + trimmed(text) +
+    "' is not one of step|animated - using step";
+  return false;
 }
 
 bool pick_target_id_from_word(const std::string & word, int & out_id)

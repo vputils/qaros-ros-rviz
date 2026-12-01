@@ -279,3 +279,43 @@ TEST(PageMetrics, AColumnStacksAndARowDoesNot)
   EXPECT_GT(measure_page(column_model).height_px, measure_page(row_model).height_px);
   EXPECT_EQ(measure_page(row_model).widget_count, 2u);
 }
+
+TEST(PageMetrics, SliderComponentsOfAVectorAndAnEulerRowStandOneUnderTheOther)
+{
+  // The renderer gives every slider component `flex-basis:100%`, so the three components of an
+  // editable vector (and of the roll / pitch / yaw row) are three rows, each as high as a
+  // component with its readout and its row of [-] range [+], with the touch gap between them.
+  for (double k : {1.0, 0.8, 0.5}) {
+    const ArTheme theme = ArTheme::dark().scaled(k);
+    const double line = qar_ui_model::kPageLineHeight;
+    const double component = 2.0 * theme.pad_micro_px + theme.small_font_px * line +
+      theme.value_font_px * line + 2.0 * theme.gap_micro_px + theme.touch_target_px;
+    const double three_rows = 3.0 * component + 2.0 * theme.touch_gap_px;
+
+    Widget vector = widgets::vector3("v", "msg.linear", "Linear");
+    vector.editable = true;
+    vector.slider_components = true;
+    const double slider_vector = measure_widget_height(vector, theme, 1);
+    EXPECT_GE(slider_vector + 0.5, three_rows) << "at k=" << k;
+
+    Widget plain = widgets::vector3("p", "msg.linear", "Linear");
+    plain.editable = true;
+    EXPECT_GT(slider_vector, measure_widget_height(plain, theme, 1) + 1.5 * component)
+      << "a slider vector is taller than a stepper vector, at k=" << k;
+
+    // The components named by the widget are the rows that are counted.
+    Widget two = widgets::vector3("t", "msg.size", "Size");
+    two.editable = true;
+    two.slider_components = true;
+    two.components = {"x", "y"};
+    EXPECT_NEAR(
+      slider_vector - measure_widget_height(two, theme, 1), component + theme.touch_gap_px, 1.0)
+      << "at k=" << k;
+
+    Widget euler = widgets::quaternion("q", "msg.orientation", "Orientation");
+    euler.editable = true;
+    euler.slider_components = true;
+    euler.quaternion_display = QuaternionDisplay::Euler;
+    EXPECT_GE(measure_widget_height(euler, theme, 1) + 0.5, three_rows) << "at k=" << k;
+  }
+}

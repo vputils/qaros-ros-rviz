@@ -4,6 +4,7 @@
 #ifndef QAR_RVIZ_STREAMING__QAR_STREAMING_PANEL_HPP_
 #define QAR_RVIZ_STREAMING__QAR_STREAMING_PANEL_HPP_
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -82,7 +83,13 @@
 #include "qar_rviz_streaming/ar_copy_scale.hpp"
 #include "qar_rviz_streaming/ar_exposure_registry.hpp"
 #include "qar_rviz_streaming/ar_restore_state.hpp"
+#include "qar_rviz_streaming/ar_outgoing.hpp"
 #include "qar_rviz_streaming/ar_panel_generator.hpp"
+#include "qar_rviz_streaming/ar_tf_page.hpp"
+#include "qar_rviz_streaming/ar_velocity_guard.hpp"
+#include "qar_rviz_streaming/ar_popout_ring.hpp"
+#include "qar_rviz_streaming/ar_topics_buffer.hpp"
+#include "qar_rviz_streaming/ar_topics_panel_state.hpp"
 #include "qar_rviz_streaming/connection_health.hpp"
 #include "qar_rviz_streaming/connection_view.hpp"
 #include "qar_rviz_streaming/display_class_catalog.hpp"
@@ -104,6 +111,7 @@
 #include "qar_rviz_streaming/rviz_peer_panel_model.hpp"
 #include "qar_rviz_streaming/spatial_interaction.hpp"
 #include "qar_rviz_streaming/stable_panel_layout.hpp"
+#include "qar_rviz_streaming/tf_tree_bridge.hpp"
 #include "qar_rviz_streaming/video_source_executor.hpp"
 #include "qar_rviz_streaming/windows_scheduling.hpp"
 
@@ -149,6 +157,8 @@ class RVizRenderLock;
 class AnimatedMockSenderFactory;
 class ElidedLabel;
 class RvizFrameBreadcrumbs;
+class ObservedUrlPanel;
+class ObservedUrlPanelFactory;
 
 /// @brief The Qar Streaming RViz2 panel.
 ///
@@ -598,25 +608,22 @@ private:
   /// @brief Start the HTTP/WebSocket server that serves generated panels, once.
   QString ensureWebPanelServer();
 
-  /// @brief Introspect, generate, serve and (later) open one AR tool.
-  /// Everything QarOS-facing is deferred to the render tick, so this never
-  /// blocks the Qt thread — the same rule the asynchronous connect follows.
+  /// @brief Introspect, generate and serve one AR tool, and make it a tab of the Topics panel.
+  /// The tool has no QarOS panel of its own: its page is composed into the page of the Topics
+  /// panel (see the Topics panel section below). Nothing here makes a QarOS call, so this never
+  /// blocks the Qt thread. A 13th tool is refused with ar_topics::kRefusalFull.
   QString exposeEntity(const AddTopicSelection & selection);
 
-  /// @brief Tear one exposure down: page, session, subscription, registry row, and its QarOS
-  /// panel. With hiding as the way of the switch the QarOS panel is parked (see
-  /// parked_tool_panels_): the next tool tick hides it and logs the retire line, and a new
-  /// exposure of the same entity takes it over; otherwise it is closed. A tool that has no QarOS
-  /// panel yet has nothing to park or close, and the line says so. With hiding the call itself
-  /// makes no QarOS call.
+  /// @brief Tear one exposure down: page, session, subscription, registry row and its tab of the
+  /// Topics panel (a tool that is made again keeps its tab, see reexposeWithWritable()). Makes no
+  /// QarOS call.
   void retireExposure(RosEntityKind kind, const QString & name);
 
   /// @brief Make the AR tool of the topic in @p row again with @p writable as its publish flag:
-  /// the entity is copied, retireExposure() takes the old tool down (with hiding as the way of the
-  /// switch its QarOS panel is parked) and exposeEntity() makes the new one, which takes the
-  /// parked panel over, so no QarOS panel is closed. The old page meets a 404, as after "Remove
-  /// tool". If the new tool cannot be made, the old flag is tried again. Empty on success, else
-  /// the reason. Qt thread only; makes no QarOS call (the next tool tick does).
+  /// the entity is copied, retireExposure() takes the old tool down and exposeEntity() makes the
+  /// new one, which takes the tab of the old one over (same content id, same place). The old page
+  /// meets a 404, as after "Remove tool". If the new tool cannot be made, the old flag is tried
+  /// again. Empty on success, else the reason. Qt thread only; makes no QarOS call.
   QString reexposeWithWritable(const ExposedEntity & row, bool writable);
   /// @brief The index of the tool with @p panel_id in ar_tools_ / of the row in the registry; the
   /// size of the list when there is none.
@@ -624,24 +631,18 @@ private:
   std::size_t exposureIndex(const std::string & panel_id) const;
   /// @brief After reexposeWithWritable() made a tool again: moves it from the end of ar_tools_
   /// (index @p tool_index) and of the registry (@p row_index) back to its old place, so that the
-  /// slot of its AR panel and the order of the lists stay; a tool that was hidden in AR
-  /// (@p was_hidden) stays hidden.
+  /// order of the lists stays.
   void putExposureBack(
-    RosEntityKind kind, const std::string & name, std::size_t tool_index, std::size_t row_index,
-    bool was_hidden);
+    RosEntityKind kind, const std::string & name, std::size_t tool_index, std::size_t row_index);
 
   /// @brief Set the text and the state of the writable toggle from the selected tool.
   void refreshExposureWritableButton();
-  /// @brief True while closing is the way of the switch and a QarOS session runs: the toggle
-  /// would close the QarOS panel of the tool and make a new one, so it stays grey.
-  bool writableToggleNeedsHiding() const;
 
   /// @brief Mirror the registry into exposure_list_.
   void refreshExposureList();
 
-  /// @brief Per-tick work for the generated panels: hide the QarOS panels that retirements
-  /// parked, open the QarOS panels that are still pending, push new ROS values at each panel's
-  /// own cadence, and give the service/action bridges their timeout tick.
+  /// @brief Per-tick work for the generated panels: push new ROS values at each panel's own
+  /// cadence, and give the service/action bridges their timeout tick.
   void tickArToolPanels();
 
   /// @brief Currently selected row of exposure_list_, or nullptr.
@@ -1059,8 +1060,27 @@ private:
   /// panel is destroyed. GUI thread; makes no QAROS call and never waits.
   void ensureSessionOwner();
   /// @brief Starts the process exit guard once per process (QAR_EXIT_GUARD=off turns it off) and
-  /// connects its arming to the quit of the application. Called before the first owner is made.
+  /// connects its arming to the quit of the application. Also starts the thread on which the
+  /// owner of a closed panel ends and notes the quit for ownerEndsOffTheQtThread(). Called before
+  /// the first owner is made.
   void startExitGuardOnce();
+  /// @brief True while RViz keeps running after this panel: the application is not quitting and
+  /// the thread for a leaving owner runs. Qt thread.
+  bool ownerEndsOffTheQtThread() const;
+  /// @brief Ends the session owner of this panel (destructor). When RViz keeps running the last
+  /// reference goes to the owner thread, so that its bounded wait never holds the GUI; otherwise
+  /// the wait is here, as the exit has no window left to freeze. Qt thread.
+  void endSessionOwner();
+  /// @brief A Connect click that waited for an owner that is still ending: starts the connect
+  /// when the previous owner is gone and keeps the wait text on screen meanwhile. Called by every
+  /// render tick; waits for nothing.
+  void tickConnectWait();
+  /// @brief Writes `GRAPH: reading the ROS graph took <ms> ms (<n> topics)` when a read of the
+  /// graph of RViz's node on the Qt thread, begun at @p began, took 20 ms or more. At most one
+  /// line a second. Qt thread.
+  void noteGraphRead(std::chrono::steady_clock::time_point began, std::size_t topics);
+  /// When the last graph-read line was written.
+  std::chrono::steady_clock::time_point graph_read_logged_{};
   /// @brief The configuration of the owner: the settings in force and the environment. Logs how
   /// the QAROS library logging was decided; call it when the owner is made.
   qar_qar_adapter::SessionOwnerConfig makeSessionOwnerConfig();
@@ -1109,6 +1129,21 @@ private:
   /// first step pins the watched topics, each later step exposes one tool. Only local work: no
   /// QarOS call, no ROS call that waits. Called on every tick; does nothing when no step is left.
   void restoreArToolsStep();
+  /// @brief The TF tree of the plan, as a step of restoreArToolsStep(): the bridge, the tab and
+  /// the view (mode, list, rotation and the frames A and B).
+  void restoreTfTab();
+  /// @brief The last steps of the restore of the Topics panel, once every tab is exposed and the
+  /// Qt panels of the plan are started: the tabs of the ring are popped out (the ring serves them
+  /// one a second), the active tab and the Topics panel are set, the main page gets its tab and
+  /// help view, and when the ring holds what it should, one line `Restored: ...` goes to every
+  /// control page. Only local work. Called on every tick; does nothing when no restore is left.
+  void restoreTopicsLayoutStep(std::chrono::steady_clock::time_point now);
+  /// @brief Sends @p text as the answer of every control page (the pages of the instances and the
+  /// preview), once in the log.
+  void answerAllArControlPages(const std::string & text);
+  /// @brief Remembers the tab, the filter and the help view of @p view as the ones to seed new
+  /// pages with and to save; the configuration is marked changed when they differ.
+  void noteControlViewSeeds(const ArControlPanelView & view);
   /// @brief The owner is in kRunning: makes the render factory and starts its attach, which the
   /// owner's thread carries out. pollAttach() finishes the connect.
   void onSessionRunning();
@@ -1302,6 +1337,13 @@ private:
   QComboBox * fps_combo_ = nullptr;
   QCheckBox * hidden_displays_checkbox_ = nullptr;
   QCheckBox * ar_control_checkbox_ = nullptr;
+  /// "AR Motion", "AR Window Shuffle" and "AR Web Panel Update" (QAR_PANEL_MOTION,
+  /// QAR_PANEL_SHUFFLE, QAR_PANEL_WEB_UPDATE): read when the session connects.
+  QComboBox * ar_motion_combo_ = nullptr;
+  QCheckBox * ar_shuffle_checkbox_ = nullptr;
+  QComboBox * ar_web_update_combo_ = nullptr;
+  /// "AR Auto Send": whether a new page starts with the switch of its automatic message on.
+  QCheckBox * ar_auto_send_checkbox_ = nullptr;
   QCheckBox * show_advanced_checkbox_ = nullptr;
   /// "Closed AR panels:" - destroy or notice (QAR_PANEL_CLOSE_MODE). Disabled while hiding is on
   /// (refreshCloseModeControl()).
@@ -1482,9 +1524,11 @@ private:
   std::uint64_t pick_graph_queries_ = 0;
   /// A change of the topic dropped the waiting pick; the page says so until the next pick action.
   bool pick_topic_dropped_ = false;
-  /// What the topic switches of the page stood for when its snapshot was last built.
-  SpatialMode pick_page_mode_ = SpatialMode::Off;
-  std::vector<PickTopicOption> pick_page_options_;
+  /// What the topic switches of a pick tool's page stood for when the snapshot was last built: the
+  /// options of each mode that has a tool with controls, indexed by pick_mode_slot() (Point,
+  /// NavGoal, InitialPose). A press on a switch of a page names the slot, the mode is the one of
+  /// the tool open on that page.
+  std::array<std::vector<PickTopicOption>, 3> pick_page_options_;
   /// What the drop-down of the Picking tab holds.
   SpatialMode pick_combo_mode_ = SpatialMode::Off;
   std::vector<PickTopicOption> pick_combo_options_;
@@ -1527,12 +1571,15 @@ private:
   QString publishSpatialPick(const SpatialPublishRequest & request);
 
   /// Asks the ROS graph for the topics (the graph cache of the node: no QarOS call, but the Qt
-  /// thread) when a mode is armed and @p force is set or five seconds have passed since the last
-  /// query. A topic whose type the graph now reports differently is taken back to its mode's
-  /// conventional topic.
+  /// thread) when a mode is armed or a pick tool's page is open, and @p force is set or five
+  /// seconds have passed since the last query. A topic whose type the graph now reports
+  /// differently is taken back to its mode's conventional topic.
   void refreshPickGraphTopics(std::chrono::steady_clock::time_point now, bool force);
   /// The options of @p mode: the conventional topic, the setting's, the graph's.
   std::vector<PickTopicOption> pickTopicOptionsFor(SpatialMode mode) const;
+  /// True while a page of the AR control panel has a tool with a pick mode open: its topic
+  /// switches then need the topics of the ROS graph although no mode is armed.
+  bool pickToolPageOpen() const;
   /// Makes @p topic the topic of @p mode when it is acceptable (pick_topic_acceptable), drops a
   /// pick that waits for Confirm, logs, and writes the "Pick Topics" setting when @p save is set.
   /// @return false, with the words for the operator in @p out_reason, when it is refused.
@@ -1563,6 +1610,11 @@ private:
   // all of them borrow its session, and none may outlive the hand-back. Null until the first
   // connect (or forget) in QAR_PANEL_LIVE_STREAM mode.
   std::shared_ptr<qar_qar_adapter::QarSessionOwner> session_owner_;
+  // A Connect click arrived while the owner of an earlier panel was still ending on its thread:
+  // the connect starts when that owner is gone (tickConnectWait()). The whole seconds of the
+  // wait on screen, -1 when none is shown.
+  bool connect_waits_for_owner_ = false;
+  int connect_wait_shown_s_ = -1;
   // Sender factory backed by the real QAR C API. Non-null only in
   // QAR_PANEL_LIVE_STREAM mode, between the owner's kRunning and the release of the session;
   // then it (not mock_factory_) is the manager's sender factory.
@@ -1884,6 +1936,13 @@ private:
     double text_scale = 0.0;
   };
   std::map<const QWidget *, PendingDialogScale> pending_dialog_scale_;
+  /// The dialogs of pending_dialog_scale_ whose destruction is watched (an entry of a dialog that
+  /// is deleted while it waits is dropped).
+  std::set<const QWidget *> watched_dialogs_;
+  /// The poses (x, y, z of the top centre after the ground rule, and the raise) of the last
+  /// dialogs whose raise was logged; a pose that is asked for again is not logged again.
+  std::vector<std::array<float, 4>> dialog_raise_logged_;
+  static constexpr std::size_t kDialogRaiseMemory = 16;
   /// The height the fit of each copy ended with, by key and by the factor of the style (0: none).
   std::map<std::pair<std::string, double>, int> ar_copy_fitted_height_;
   /// The keys whose copy could not be made: the panel is streamed as built from then on, so the
@@ -2000,105 +2059,88 @@ private:
     std::shared_ptr<qar_ros_ui::TopicSubscription> subscription;
     std::shared_ptr<qar_ros_ui::TopicPublisher> publisher;
     std::shared_ptr<qar_ros_ui::ActionGoalHandle> goal;
-    std::shared_ptr<qar_ar_core::IQarUrlPanelAdapter> ar_panel;
-    /// The QarOS panel is created on a render tick, never on the click.
-    bool ar_panel_pending = true;
-    bool pending_logged = false;
-    /// The operator asked for the panel to come back while hiding is the way of the switch:
-    /// the next tick asks QarOS to show it again and, if that fails, reports it (nothing is
-    /// closed or made again while hiding is the way of the switch).
-    bool pending_show = false;
-    /// The AR control panel (or the operator) switched the tool off: the next tick hides its
-    /// QarOS panel. The exposure, the page and the ROS entity stay.
-    bool pending_hide = false;
-    /// The QarOS panel exists and QarOS accepted a hide: the tool's switch reads off.
-    bool ar_hidden = false;
-    /// The last value of ar_panel->closed_in_ar() the tick saw: the operator closed the panel in
-    /// AR. Only shown (list row, one log line per change); the panel is never closed or made
-    /// again because of it.
-    bool ar_closed_seen = false;
-    /// The RViz configuration says the tool was hidden in AR: its QarOS panel is hidden as soon
-    /// as it is made.
-    bool restore_hidden = false;
-    /// When the QarOS panel could not be made or taken over, the earliest time to try again (a
-    /// refused attempt must not be repeated on every render tick).
-    std::chrono::steady_clock::time_point open_retry_at{};
-    /// QarOS refused the placement that was last asked for after it had accepted the call: the
-    /// next viewport report places the panel again.
-    bool placement_refused = false;
-    /// What the live panel was last given, so a resize can compare with it
-    /// without recomputing where it hangs in the room.
-    qar_ar_core::UrlPanelPlacement placement;
-    /// The pose of the tool's slot before the ground rule: the rule is applied to it again when
-    /// the panel is resized, so that a panel that becomes shorter comes back down.
-    QarPose nominal_pose{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
+    /// The tab of the Topics panel that shows this tool ("c<n>"); it stays the same when the tool
+    /// is made again with another publish flag.
+    std::string content_id;
+    /// The model of the router: what the composed page of the Topics panel is made from.
+    qar_ui_model::UiModel page_model;
     /// The CSS viewport the page reported measuring itself into, once it has. A diagnostic: it
-    /// is logged and never decides the size of the panel.
+    /// is logged and never decides the size of a panel.
     std::optional<qar_ui_model::ViewportBody> viewport;
-    qar_web_panels::UrlPanelResizeGuard resize_guard;  ///< at most 3 resizes in 10 s
     /// Coalescing clock: a 500 Hz topic still costs one conversion per refresh.
     std::chrono::steady_clock::time_point last_push{};
+    /// When the exposure was made, and when the newest message was taken (zero: none yet); a
+    /// topic with no message for 5 s is stale.
+    std::chrono::steady_clock::time_point exposed_at{};
+    std::chrono::steady_clock::time_point last_data_at{};
     double refresh_hz = 5.0;
     std::uint64_t last_status_published = 0;
     bool result_published = false;
+    /// The message the page sends (the draft, the request or the goal): what the plugin fills
+    /// (stamp, frame) before it leaves.
+    qar_ui_model::MessageDescriptionPtr outgoing_description;
+    /// The bindings of the frame pickers of the page (empty: the page has none), and whether the
+    /// person picked a frame (the default frame then stays as it is).
+    std::vector<std::string> frame_bindings;
+    bool frame_chosen = false;
+    /// A Twist or TwistStamped topic. `velocity_guard` keeps whether the last message that AR
+    /// sent on it was not zero (whichever control sent it), where its page was shown at the last
+    /// tick, and the viewer of the last not-zero message; it decides the one zero that a page
+    /// leave owes. `drive_frame` is the frame of the last not-zero message, `velocity_prefix` the
+    /// path of the twist inside the message ("" or "twist").
+    bool velocity_command = false;
+    VelocityGuard velocity_guard;
+    /// What the runtime last reported for the panel that shows the page - the pop-out panel of
+    /// the tab, or the Topics panel while the tab is the one on show in its strip (the person
+    /// minimising, hiding or closing it in AR); read each tick through the adapter's reported
+    /// state, which asks QarOS nothing.
+    PanelWatch panel_watch;
+    std::string drive_frame;
+    std::string velocity_prefix;
+    /// The timed motion of the pad: the running jog, the message it re-sends (the stamp is made
+    /// again for each send) and the speed table of the page (empty: no pad).
+    VelocityJog jog;
+    qar_ui_model::UiValue jog_payload;
+    JogTable jog_table;
+    /// The worker thread that publishes the zero of a jog when this thread has not (made by the
+    /// first jog of the tool; it goes before the publisher does).
+    std::unique_ptr<JogDeadline> jog_deadline;
+    /// The label of the switch at the top of the page (empty: the page sends nothing by itself)
+    /// and its value: off = nothing is sent when the page goes away. A new page starts with the
+    /// setting "AR Auto Send"; the value stays with the tool when it is made again.
+    std::string auto_send_label;
+    bool auto_send = true;
+    /// Whether the tool may publish, call or send a goal: a topic's publish flag, a service's or
+    /// an action's rule verdict. Checked again before every outgoing call, behind the router.
+    bool may_act = false;
   };
   ArToolPanel * findArTool(const std::string & panel_id);
-  /// A page told us the CSS viewport it was actually laid out into. Logs it, shows it in the
-  /// status line, and sizes the live AR panel again from the design viewport (the report does not
-  /// enter the size). See qar_web_panels/url_panel_sizing.hpp for why.
+  /// The tool that the tab @p content_id of the Topics panel shows, or null.
+  ArToolPanel * findArToolByContent(const std::string & content_id);
+  /// A page told us the CSS viewport it was actually laid out into. Logs it and shows it in the
+  /// status line. See qar_web_panels/url_panel_sizing.hpp for why the size is not taken from it.
   void onArToolViewport(
     const std::string & panel_id, const qar_web_panels::PanelViewportReport & report);
-  /// Open the QarOS URL panel for @p tool, or take over the parked panel of the same entity
-  /// (parked_tool_panels_): it is pointed at the new page, sized and shown. Empty on success,
-  /// else the reason (which leaves the tool pending so a later tick retries).
-  QString openArPanelFor(ArToolPanel & tool);
-
-  /// What takeOverParkedToolPanel() found and did.
-  enum class ParkedToolPanelTakeOver { NoPanel, Done, Refused };
-  /// If the entity of @p tool has a parked QarOS panel, points it at the page of @p row, gives
-  /// it @p placement and shows it: the tool then owns it. QarOS refusing a step leaves the panel
-  /// parked, sets the last error of @p row and holds the tool's next attempt back for a moment;
-  /// nothing is closed or made. @p size_note is the sizing remark for the log.
-  ParkedToolPanelTakeOver takeOverParkedToolPanel(
-    ArToolPanel & tool, ExposedEntity & row, const qar_ar_core::UrlPanelPlacement & placement,
-    const QString & size_note);
-  /// "Re-open in AR", from the desktop or from the AR control panel. With hiding as the way of
-  /// the switch the next tick shows the QarOS panel again; otherwise (and when there is nothing
-  /// to show) it is closed and made again on the next tick.
-  void reopenArTool(ArToolPanel & tool, ExposedEntity & row);
-  /// The tick that follows reopenArTool() with hiding: asks QarOS to show the panel again. If
-  /// QarOS refuses, hiding as the way of the switch reports it and leaves the panel as it is;
-  /// with closing as the way of the switch the panel is closed and made again.
-  void showArToolAgain(ArToolPanel & tool);
-  /// The tick that follows a switch-off of the tool: asks QarOS to hide the panel. A refusal is
-  /// reported and the panel stays visible; nothing is closed.
-  void hideArTool(ArToolPanel & tool);
-  /// Gives the live QarOS panel of @p tool the size @p size, hung from the pose of its slot
-  /// raised above the RViz ground for that height. @return false when the call is refused at once
-  /// (the reason is the panel's last error and the placement is unchanged); true means accepted,
-  /// and a refusal that follows arrives through drainArToolResults().
-  bool placeArToolPanel(ArToolPanel & tool, const QarGuiPanelSize & size);
-  /// Takes the outcomes of the calls the QarOS panel of @p tool only queued
-  /// (IQarUrlPanelAdapter::drain_results) and carries out the failure branch of each: a panel that
-  /// could not be made is tried again later, a refused hide or show is reported and undone, a
-  /// refused navigation or placement is recorded on the row of the tool.
-  void drainArToolResults(ArToolPanel & tool);
-  /// Compares IQarUrlPanelAdapter::closed_in_ar() of @p tool with the value the last tick saw.
-  /// On a change it logs one line and refreshes the list and the AR control page. It closes
-  /// nothing and makes no panel.
-  void noteArToolClosedInAr(ArToolPanel & tool);
-  /// The hide of @p tool was refused: the panel stays visible, nothing is closed, the page's
-  /// switch is told the truth.
-  void reportArToolHideRefused(ArToolPanel & tool, const QString & reason);
-  /// The show of @p tool was refused: left as it is when hiding is the way of the switch, else
-  /// closed and made again by the next open.
-  void reportArToolShowRefused(ArToolPanel & tool, const QString & reason);
+  /// "Re-open in AR", from the desktop or from the AR control panel: the tool's tab is shown (if
+  /// it was hidden), becomes the active tab, and the Topics panel is shown.
+  void reopenArTool(ArToolPanel & tool);
   /// Push whatever ROS has produced since the last push, at the tool's cadence.
   void pushArToolData(ArToolPanel & tool, std::chrono::steady_clock::time_point now);
-  /// Run one routed control intent against the bridges and ack the viewer.
+  /// Writes @p value at @p path into the document of the tool's own page and, when the tool is the
+  /// active tab of the Topics panel, into the document of the composed page at the prefixed path.
+  /// Inactive contents are not written: a tab that is switched to gets the whole document.
+  void setToolValue(
+    ArToolPanel & tool, const std::string & path, const qar_ui_model::UiValue & value);
+  /// Run one routed control intent against the bridges and ack the viewer on @p origin, the page
+  /// the event came from (the tool's own page, or the composed page of the Topics panel).
   void executeControlIntent(
     ArToolPanel & tool, const ControlIntent & intent,
-    const qar_web_panels::PanelControlEvent & event);
+    const qar_web_panels::PanelControlEvent & event, qar_web_panels::PanelSession & origin);
+  /// The second guard behind the router: true (and the page told, the refusal logged) when the
+  /// tool may not publish, call or send a goal, so nothing outgoing starts.
+  bool refuseUnwritable(
+    const ArToolPanel & tool, const qar_web_panels::PanelControlEvent & event,
+    qar_web_panels::PanelSession & origin);
 
   /// @brief `RosActionKind::OpenVideoPanel`: open (or revive) the streamed AR
   /// video panel for @p tool's Image/CompressedImage topic, and ack the viewer
@@ -2113,7 +2155,9 @@ private:
   /// means a fresh `VideoPanelWidget`, since its `LatestVideoFrame` is fixed at construction;
   /// the frame SOURCE may still be reused). The viewer is answered at once; the AR panel is made
   /// by tickVideoPanels() once the first frame has arrived (startPendingVideoPanel()).
-  void openVideoPanel(ArToolPanel & tool, const qar_web_panels::PanelControlEvent & event);
+  void openVideoPanel(
+    ArToolPanel & tool, const qar_web_panels::PanelControlEvent & event,
+    qar_web_panels::PanelSession & origin);
 
   /// What startPendingVideoPanel() did.
   enum class VideoPanelStart { Waiting, Made, Failed };
@@ -2215,11 +2259,31 @@ private:
 
   using SteadyTime = std::chrono::steady_clock::time_point;
 
+  /// What one page of the control panel shows and remembers: the state behind its document, the
+  /// view of the person who looks at it, and the words of its last answer and refusal. Each
+  /// instance has one, and so has the page the desktop copies the URL of.
+  struct ArControlPage
+  {
+    ArControlPanelState state;
+    ArControlPanelView view;
+    bool resync = false;  ///< send the whole document with the next publish
+    std::string answer;   ///< the answer to the last command of this page
+    SteadyTime answer_until{};
+    std::string refusal;  ///< why the last command of this page was refused
+    SteadyTime refusal_until{};
+    std::vector<std::uint64_t> probed_clients;  ///< the viewers whose browser probe was logged
+  };
+
   /// One QarOS URL panel that shows the page.
   struct ArControlInstance
   {
     std::string key;                       ///< "everybody", or "peer:" and the 32 hex digits
     ControlPanelInstanceRequest request;   ///< who it is for and where it was placed
+    /// The page of this instance (null until the instance's first creation attempt); its URL, and
+    /// what it shows.
+    std::shared_ptr<qar_web_panels::PanelSession> session;
+    std::string page_url;
+    ArControlPage page;
     /// Null until the QarOS panel exists (or after it could not be made).
     std::shared_ptr<qar_ar_core::IQarUrlPanelAdapter> adapter;
     qar_ar_core::UrlPanelPlacement placement;  ///< what the QarOS panel was last given
@@ -2236,14 +2300,26 @@ private:
     std::chrono::steady_clock::time_point next_attempt{};
     std::chrono::steady_clock::time_point record_asked_at{};  ///< the last read of its record
     qar_web_panels::UrlPanelResizeGuard resize_guard;  ///< at most 3 resizes in 10 s
+    /// The pose the runtime reported for the panel at its last pose read (the panel as the person
+    /// moved it), and when; none before the first answer.
+    std::optional<QarPose> read_pose;
+    SteadyTime read_at{};
+    bool read_open = false;  ///< a pose read was queued and its outcome is not in
+    /// The second press of `Show AR control panel` replaces the panel where it stands: the pose is
+    /// read first, and the panel is made again when the outcome is in or at @ref recreate_due.
+    bool recreate_waits = false;
+    SteadyTime recreate_due{};
+    std::optional<QarPose> replace_pose;  ///< the place the replacement takes
   };
 
   /// A command of the page that the next render tick carries out.
   struct QueuedControlCommand
   {
     ControlPanelCommandKind kind = ControlPanelCommandKind::None;
-    std::string key;    ///< the panel's manager key, or the tool's panel id
+    std::string key;    ///< the panel's manager key, the tool's panel id, or the topic's name
     std::string title;  ///< what the operator knows it as
+    std::string type;   ///< SetTopicOn, SetTopicWritable: the type the chooser listed it with
+    std::string page_key;  ///< the page that sent it, for its answer or its refusal
     bool on = false;
   };
 
@@ -2251,8 +2327,7 @@ private:
   /// page is told the truth when they disagree.
   struct PendingToggle
   {
-    std::string key;     ///< the panel's manager key, or the tool's panel id when @ref tool is set
-    bool tool = false;   ///< the switch of an AR tool, not of a streamed panel
+    std::string key;     ///< the panel's manager key
     bool on = false;
     bool failed = false;
     std::chrono::steady_clock::time_point at{};
@@ -2268,15 +2343,182 @@ private:
     std::chrono::steady_clock::time_point since{};
   };
 
+  /// The page whose URL the desktop's "Copy page URL" copies (no QarOS panel shows it), and what
+  /// it shows. The pages of the instances are held by the instances.
   std::shared_ptr<qar_web_panels::PanelSession> ar_control_session_;
-  ArControlPanelState ar_control_state_;
+  ArControlPage ar_control_preview_;
   std::string ar_control_page_url_;
+  /// The snapshot of the last publish, shared by every page; a view command is judged against it.
+  ControlPanelSnapshot ar_control_base_;
+  bool ar_control_base_valid_ = false;
+  /// The topics of the ROS graph the chooser lists, and when they were read (zero: never).
+  struct ChooserTopicRow
+  {
+    std::string name;
+    std::string type;
+  };
+  std::vector<ChooserTopicRow> topic_census_;
+  std::chrono::steady_clock::time_point topic_census_at_{};
+  bool topic_census_failed_logged_ = false;
+  /// The RViz tool list is not the class that fillRvizTools() was written for: said once.
+  bool rviz_tool_census_refused_ = false;
+  /// A page opened the Topics tab: the graph is read at the next publish, whatever its age.
+  bool topic_census_due_ = false;
   /// Why the page is not served (empty = nothing went wrong).
   QString ar_control_page_error_;
   ControlPanelPlacementPolicy control_policy_;
   bool control_flip_facing_ = false;
   std::vector<ArControlInstance> control_instances_;
   std::vector<QueuedControlCommand> control_commands_;
+
+  // --- The Topics panel -------------------------------------------------------------------------
+  // The topics that were chosen are the tabs of ONE web panel, the Topics panel. Its page is
+  // composed of the pages of the tools (ar_topics_page.hpp), served by web_panel_server_ and
+  // shown by a QarOS URL panel or two (ar_topics_buffer.hpp). Declared after the server, the URL
+  // panel factory and the AR control instances, like them: its QarOS panels are let go first.
+
+  /// How many web panels this session made, by kind, for the line `AR PANELS: web panels made this
+  /// session ...`. The AR tools have no panel of their own, so `tools` stays 0.
+  struct WebPanelsMade
+  {
+    std::size_t main = 0;        ///< the AR control panel instances
+    std::size_t topics = 0;      ///< the panel or panels of the Topics panel
+    std::size_t ring = 0;        ///< the pop-out ring
+    std::size_t tools = 0;
+    std::size_t reattached = 0;  ///< of all of them, panels of an earlier session found again
+  };
+
+  struct TopicsHost
+  {
+    /// Makes the panels of the buffer and of the ring and lets the host reach each one for a pose
+    /// read and for its gestures. Declared first so that it outlives them.
+    std::unique_ptr<ObservedUrlPanelFactory> observed_factory;
+    ArTopicsPanelState state;
+    /// Made with the first page and let go with the QarOS session.
+    std::unique_ptr<ArTopicsBuffer> buffer;
+    /// How a page change reaches the panel, and whether the page is the tall variant: read when
+    /// the session connects (the setting "AR Web Panel Update", QAR_PANEL_WEB_UPDATE and
+    /// QAR_PANEL_TOPICS_TALL), so that a change takes effect at the next connect.
+    WebPanelUpdate update = WebPanelUpdate::Buffer;
+    bool tall = false;
+    bool policy_read = false;
+    /// The Topics panel is wanted on show (the switch of the Topics tab, and a tab that was added).
+    bool shown = false;
+    /// The page served last, and the one before it: a hidden panel may still show the older one.
+    std::shared_ptr<qar_web_panels::PanelSession> session;
+    std::shared_ptr<qar_web_panels::PanelSession> previous;
+    /// The content ids that each of the two pages holds ("tf" for the TF tree): a page does not
+    /// get the active tab of a content that it lacks.
+    std::set<std::string> session_contents;
+    std::set<std::string> previous_contents;
+    TopicsPageInfo page;                 ///< what the buffer was told about @ref session
+    std::uint64_t composed_version = 0;  ///< the composition version of the page of @ref session
+    std::uint64_t noted_version = 0;     ///< the version the buffer was told is out of date
+    std::string active_published;        ///< the tab whose whole document the pages were given
+    bool composed = false;               ///< a page was composed at least once
+    SteadyTime compose_retry_at{};       ///< a page that could not be served is tried again then
+    std::vector<std::uint64_t> probed_clients;
+    /// Where the panel hangs: the anchor, and the nominal poses of the five places of the circle
+    /// (Topics panel, pop-outs 1 to 4) before the ground rule.
+    bool placed = false;
+    qar_ar_core::UrlPanelPlacement placement;
+    std::string anchor;
+    std::array<QarPose, 5> layout{};
+    SteadyTime anchor_wait_since{};
+    bool anchor_wait_logged = false;
+    /// The buffer's counters at the last look, to log every creation.
+    std::size_t made_seen = 0;
+    std::size_t reattached_seen = 0;
+    /// The pop-out ring: made with the buffer and let go with the QarOS session. A tab of the state
+    /// that is popped out and not held by the ring (a restore, a re-join) is given to it again.
+    std::unique_ptr<ArPopoutRing> ring;
+    RingMotion ring_motion = RingMotion::Animated;
+    bool ring_nav_visible = false;       ///< inplace: navigate a ring panel while it is visible
+    bool ring_spare_wanted = false;
+    bool ring_spare_url_given = false;   ///< the ring knows the page of its spares
+    SteadyTime spare_retry_at{};         ///< that page is served again then, when it could not be
+    std::size_t ring_made_seen = 0;
+    std::size_t ring_reattached_seen = 0;
+    /// The page a ring panel shows until it gets a topic's, and the page of the popped-out TF tree
+    /// (the TF tree has no tool of its own).
+    std::shared_ptr<qar_web_panels::PanelSession> spare_page;
+    std::shared_ptr<qar_web_panels::PanelSession> tf_page;
+    /// A press on `Pop out` whose pop-out has not started: it waits for the pose reads, or its
+    /// panel is not made yet and is asked again at every tick; it is answered to the page that
+    /// pressed when the panel takes the topic or the 3 s are over.
+    struct PendingPopOut
+    {
+      std::string content_id;
+      int slot = -1;
+      std::string origin_token;
+      std::uint64_t client_id = 0;
+      std::uint64_t seq = 0;
+      /// The poses of the panels the pop-out is placed by are being read; the pop-out starts when
+      /// they are in or at @ref reads_until (then with the poses the host set).
+      bool reading = false;
+      SteadyTime reads_until{};
+    };
+    /// The presses in the order they came: a burst of presses is a list, each with its own topic,
+    /// slot and reserved place.
+    std::vector<PendingPopOut> pending_popouts;
+    /// When the pose reads of the last press were asked (zero: never) and until when they are
+    /// waited for; a press that comes while they are open or fresh uses them.
+    SteadyTime reads_asked_at{};
+    SteadyTime reads_until{};
+    /// When each ring panel took its topic: the newest pop-out is the left-most one, so its pose is
+    /// the one a press reads back.
+    std::array<SteadyTime, kRingPanels> ring_started_at{};
+    /// The frames page: the page of @ref session is the one page made for the Frames policy.
+    bool page_is_frames = false;
+    /// The content ids whose frame was given its address, and whose frame was logged ready.
+    std::set<std::string> frame_given;
+    std::set<std::string> frame_ready_logged;
+    /// The browser of the Topics page reported that frames do not load: the page is composed.
+    bool frames_fallback = false;
+    /// The Topics panel is placed beside the AR control panel: the pose read of that panel was
+    /// asked at @ref reference_asked_at (and not before) and is waited for 500 ms.
+    bool reference_asked = false;
+    SteadyTime reference_asked_at{};
+    /// The pose the runtime reported for the panel of the Topics panel and for each ring panel at
+    /// the pose reads of a pop-out press, and when; they are the references of the pop-out.
+    std::optional<QarPose> topics_read_pose;
+    SteadyTime topics_read_at{};
+    std::array<std::optional<QarPose>, kRingPanels> ring_read_pose{};
+    /// The gestures of the Topics panel (non-hover) of the last seconds, newest last; the panel's
+    /// subscription is made once the panel exists.
+    std::vector<qar_ar_core::UrlPanelGesture> gestures;
+    bool gestures_subscribed = false;
+    /// The person a pop-out is placed for: set at the press and kept until the pop-out started.
+    struct Presser
+    {
+      QarVector3 head{};
+      std::string who;
+    };
+    std::optional<Presser> presser;
+    /// The pose reads of the Topics panel and of the ring panels that a press on `Pop out` asked
+    /// for and whose outcome is not in.
+    std::size_t pose_reads_open = 0;
+    /// The panel is switched on again while it is hidden and nothing is popped out: it is placed
+    /// again beside the AR control panel as the person stands now, and shown when that is done (at
+    /// the latest 2 s after the switch).
+    bool replace_pending = false;
+    SteadyTime replace_since{};
+    /// The page (instance key) whose command is being carried out: the person it is for.
+    std::string command_page;
+    /// The TF tree: its view, the bridge (made when the tree is first switched on, let go with
+    /// the ROS entities) and the clocks of its 200 ms loop and its 10 s line.
+    ArTfViewState tf_view;
+    std::unique_ptr<TfTreeBridge> tf_bridge;
+    SteadyTime tf_last{};
+    SteadyTime tf_stats_at{};
+    /// A ROS graph read is wanted for the tabs (they say when a topic left the graph).
+    SteadyTime graph_read_at{};
+  };
+  TopicsHost topics_;
+  WebPanelsMade web_panels_made_;
+  /// While reexposeWithWritable() makes a tool again: the tab it keeps.
+  std::string reexpose_content_id_;
+  bool reexposing_ = false;
   std::vector<PendingToggle> control_toggles_;
   /// Hides and shows of streamed panels waiting for the manager's answer, by manager key.
   std::map<std::string, VisibilityRequest> visibility_requests_;
@@ -2350,10 +2592,46 @@ private:
   ArRestorePlan restore_plan_;
   /// The plan's panels wait for the first connect after the load (queuePanelsOfTheConfig()).
   bool restore_pending_ = false;
-  /// The plan's watched topics and tools are exposed by restoreArToolsStep(), one tool per tick.
+  /// The plan's watched topics and tabs are exposed by restoreArToolsStep(), one tab per tick.
   bool restore_tools_pending_ = false;
   bool restore_watched_done_ = false;
-  std::size_t restore_tool_next_ = 0;
+  /// One tab of the plan, in the order it is exposed: the tabs of the strip left to right, then
+  /// the tabs of the ring slots.
+  struct RestoreTab
+  {
+    bool tf = false;          ///< the TF tree
+    std::size_t tool = 0;     ///< the index in restore_plan_.tools (not for the TF tree)
+    int slot = -1;            ///< the ring slot 0 .. 3 it is popped out into, -1 = the strip
+    bool hidden = false;      ///< kept by the desktop's Hide
+  };
+  std::vector<RestoreTab> restore_tabs_;
+  std::size_t restore_tab_next_ = 0;
+  /// The layout of the plan, resolved (the defaults when the record had no layout): what the
+  /// Topics panel is set to once the tabs are exposed and the Qt panels are started.
+  ArTopicsLayoutResult restore_result_;
+  /// The last steps of the restore (restoreTopicsLayoutStep()) are still to run.
+  bool restore_layout_pending_ = false;
+  /// A tab of the plan is being exposed: its tab does not make the Topics panel wanted.
+  bool restoring_tab_ = false;
+  /// The counts of the line `Restored: ...`: the topics that came back, those that could not.
+  std::size_t restore_topics_ = 0;
+  std::size_t restore_unavailable_ = 0;
+  /// The restore of the ring: the tabs were popped out; the ring serves them one a second and the
+  /// line is sent when it holds them all (or after 90 s, whatever it holds).
+  bool restore_popouts_open_ = false;
+  std::size_t restore_popped_ = 0;     ///< the tabs that were popped out to be served
+  bool restore_report_pending_ = false;
+  SteadyTime restore_report_since_{};
+  SteadyTime restore_popout_at_{};
+  /// The words that seed the page of each person and that the configuration keeps: the tab of
+  /// the control panel, the filter of its chooser and its help view; the last choice on any page.
+  ControlTab seed_tab_ = ControlTab::Panels;
+  TopicsFilter seed_filter_ = TopicsFilter::All;
+  ToolView seed_help_view_ = ToolView::Animation;
+  /// The places of the Topics panel (0) and of the first four ring panels (1 .. 4) that the
+  /// configuration holds; none = the circle slot. Kept as they were read: no panel reports that it
+  /// was moved.
+  std::array<std::optional<ArPlace>, kArRingPlaces + 1> saved_places_;
   /// The panels of the plan or of the last session, for a save while no session streams.
   std::vector<ArPanelState> ar_panels_kept_;
   /// What is wrong with the streams of a joined session, for the status strip.
@@ -2386,13 +2664,268 @@ private:
   void tickArControlPanel();
   void runArControlCommands(SteadyTime now);
   void runPanelSwitch(const QueuedControlCommand & command, SteadyTime now);
-  /// Switches an AR tool on or off for the page: asks the next tick to show or hide the tool's
-  /// QarOS panel, and remembers the switch the page has drawn ahead of the tool. A switch from the
-  /// desktop (@p from_page false) leaves nothing to remember: the page has drawn nothing yet.
-  void runToolSwitch(
-    const QueuedControlCommand & command, SteadyTime now, bool from_page = true);
+  /// Switches an AR tool on or off from the desktop's list: its tab leaves the strip of the Topics
+  /// panel (hidden, and kept) or comes back as the active tab.
+  void runToolSwitch(const QueuedControlCommand & command);
   void tickArControlPlacement(SteadyTime now);
   bool createArControlInstance(ArControlInstance & instance, SteadyTime now);
+  /// Serves a page of the control panel under its own token: the model of the page, this panel as
+  /// its control sink, and the signals of the viewers' reports. @p key names the page in logs.
+  /// @return null with @p error set when the panel server refuses the page.
+  std::shared_ptr<qar_web_panels::PanelSession> addControlSession(
+    const std::string & key, std::string & url, std::string & error);
+  /// Gives @p instance its own page, once.
+  /// @return false when the page could not be served.
+  bool ensureControlInstanceSession(ArControlInstance & instance);
+  /// The page that @p session belongs to (an instance's, or the preview), or null; @p key gets
+  /// the name of the page in logs.
+  ArControlPage * controlPageOf(const qar_web_panels::PanelSession & session, std::string * key);
+  /// How the desktop stands towards QarOS, in the words of the page.
+  ConnectionState controlConnectionState() const;
+  /// Fills the tool census of the snapshot from RViz's tool bar.
+  void fillRvizTools(ControlPanelSnapshot & snapshot);
+  /// Reads the topics of the ROS graph for the chooser when a page shows the Topics tab (at most
+  /// every 5 s, at once when a page opens it).
+  void refreshTopicCensus(SteadyTime now);
+  /// The groups or the topics of the Topics tab for @p view, from the topics the last census read.
+  void fillViewEntries(ControlPanelSnapshot & snapshot, const ArControlPanelView & view);
+  /// The page with the key @p key ("preview", or an instance key), or null.
+  ArControlPage * controlPageByKey(const std::string & key);
+  /// Gives a page the tab, the filter and the help view that a person last chose on any page (or
+  /// that the configuration saved), and says so to the topics census when the tab is Topics.
+  void seedControlView(ArControlPage & page);
+  /// The sum of the viewers of every page of the control panel.
+  std::size_t controlViewerTotal() const;
+
+  // The Topics panel. Nothing here makes a QarOS call except the buffer's queued ones, and no call
+  // waits.
+  /// Reads the setting "AR Web Panel Update" (and QAR_PANEL_WEB_UPDATE, which decides it) and
+  /// QAR_PANEL_TOPICS_TALL; called when the QarOS session connects.
+  void readTopicsPolicy();
+  /// Makes the tab of @p tool in the Topics panel (a topic, a service or an action), or hands the
+  /// tab of a tool that is made again over to it. @return the reason when the panel is full.
+  QString addTopicsTab(ArToolPanel & tool);
+  /// Takes the tab of @p content_id out of the Topics panel; the page keeps its content until the
+  /// next page is composed.
+  void removeTopicsTab(const std::string & content_id);
+  /// The tab of @p tool, or null.
+  const TopicsTab * topicsTabOf(const ArToolPanel & tool) const;
+  /// Shows the Topics panel (a tab was added or chosen, or its switch was pressed).
+  void wantTopicsPanel(bool shown);
+  /// Per-tick work of the Topics panel: marks of the tabs, composing and showing the page, the
+  /// chrome document, the data of the active tab and the TF tree.
+  void tickTopicsPanel(SteadyTime now);
+  /// Where the Topics panel hangs: the circle round the head of the anchor. False while there is
+  /// nothing to place it by yet.
+  bool placeTopicsPanel(SteadyTime now);
+  /// Sets the place of the Topics panel (topics_.layout[0]) left of the AR control panel
+  /// @p reference as the head of the person it is for sees it, facing that person, and logs where.
+  /// The place on the circle stays when there is no head or no panel.
+  void placeTopicsBesideControlPanel(
+    const ArControlInstance * reference, const QarGuiPanelSize & size);
+  /// True while the Topics panel shows ONE page that holds a frame for every topic (the Frames
+  /// policy): adding or removing a topic never makes, swaps or navigates a panel.
+  bool topicsFramesMode() const {return topics_.update == WebPanelUpdate::Frames;}
+  /// The panels of the Topics buffer and of the ring are made through this factory, which lets the
+  /// host reach them. Made with the first panel of a session.
+  qar_ar_core::IQarUrlPanelFactory & topicsPanelFactory();
+  /// The Topics panel as the host can reach it (its panel `a`), or null.
+  std::shared_ptr<ObservedUrlPanel> observedTopicsPanel();
+  /// Gives every tab of the Frames page the address of its tool's page and feeds the ready rule of
+  /// every frame; logs the frame of a tab once when it is given and once when it is ready.
+  void feedTopicsFrames(SteadyTime now);
+  /// The browser of the Topics page cannot load frames: the page is composed, with the buffer.
+  void fallBackFromFrames();
+  /// The head and the gaze of @p peer from the eye poses its stream reported last, in room
+  /// space; false while the stream has none.
+  bool currentHeadOf(const QarPeerId & peer, QarVector3 & head, QarVector3 & gaze);
+  /// Moves the gestures that reached the Topics panel's adapter into the host's list, subscribing
+  /// first when that has not happened; a mutex and a copy, no QarOS call.
+  void drainTopicsGestures();
+  /// Reads the outcomes of the pose reads of the Topics panel and of the ring panels and subscribes
+  /// to the gestures of the Topics panel.
+  void collectTopicsPoseReads(SteadyTime now);
+  /// Asks the Topics panel and the newest pop-outs on show (at most two) for their poses; the
+  /// number asked.
+  std::size_t requestPopOutPoseReads();
+  /// The person who pressed `Pop out` just now: the newest gesture on the Topics panel within
+  /// 600 ms, else the gaze that points at it, else the nearest head; false without a head. Gives
+  /// the ring the head and the words of the log.
+  bool choosePopOutPresser();
+  /// Composes the page of the tabs into a new session and gives it to the buffer.
+  void composeTopicsPage(SteadyTime now);
+  /// The paths of the composed page's document that hold what the host knows: the chrome, the
+  /// document of every tool that has a tab and the TF section.
+  std::vector<qar_ui_model::PatchEntry> topicsFullPatch();
+  /// Sends @p patch to the composed pages that are served (the newest and the one before it).
+  void publishTopics(const std::vector<qar_ui_model::PatchEntry> & patch);
+  /// The whole document of the active tab, at the paths of the composed page; remembers which tab
+  /// the pages were given. A tab that is switched to missed the data while it was hidden.
+  std::vector<qar_ui_model::PatchEntry> topicsActiveContent();
+  /// Publishes what changed in the chrome of the Topics panel and, with @p with_content, the whole
+  /// document of the active tab (a tab that was switched to missed the data while it was hidden).
+  void publishTopicsChrome(bool with_content);
+  /// Logs the pages' viewport and probe, and tells the buffer that a page has a viewer.
+  void onTopicsViewers(const std::shared_ptr<qar_web_panels::PanelSession> & session);
+  void onTopicsProbe(const qar_web_panels::PanelProbeReport & report);
+  /// A control event of the composed page: a press in the chrome, in the TF tree or in the page of
+  /// a topic.
+  void onTopicsEvent(
+    qar_web_panels::PanelSession & session, const qar_web_panels::PanelControlEvent & event);
+  /// Makes sure that the tool of the TF tree exists; the reason when it cannot be made.
+  QString ensureTfBridge();
+  /// Fills the TF section of the composed page at 5 Hz while its tab is on show, and logs the
+  /// counters every 10 s.
+  void tickTfTree(SteadyTime now);
+  /// Pushes the frames that the pickers of the AR tools list (the fixed frame of RViz first, then
+  /// the TF tree) when the tree changed, at most once a second, and moves a default frame that the
+  /// person did not change. @p force pushes at once to @p only (a tool that was just made).
+  void tickFrameOptions(SteadyTime now);
+  void updateFrameOptions(
+    ArToolPanel & tool, const TfTreeModel & model, const std::string & fixed);
+  /// The fixed frame of RViz without the leading slash; empty without a display context.
+  std::string fixedFrameName();
+  /// What the plugin knows when a message leaves: the clock of RViz's node and the frame of an
+  /// empty header.
+  OutgoingFacts outgoingFacts(const ArToolPanel & tool) const;
+  /// Stamps and completes the payload of a publish, a call or a goal; one log line when it
+  /// changed something.
+  void prepareOutgoing(ArToolPanel & tool, qar_ui_model::UiValue & payload);
+  /// Every Twist or TwistStamped tool, each tick: where its page is shown (an edge is a page
+  /// leave, see @ref pageLeft), whether the browser of its last not-zero message is still there,
+  /// and the timing of its jog.
+  void tickVelocityGuard(SteadyTime now);
+  /// Follows the state that the runtime reports for the panel that shows the page of @p tool: its
+  /// pop-out panel while the tab is popped out and the panel is on show, or the panel of the Topics
+  /// panel that is on show while the tab is the active one of the strip. Logs a change once. Reads
+  /// one atomic of the adapter: no QarOS call, nothing waits.
+  void watchVelocityPanel(ArToolPanel & tool, SteadyTime now);
+  /// Where the page of @p tool is shown at @p now, and why not when it is not.
+  VelocityPlace velocityPlace(const ArToolPanel & tool, SteadyTime now) const;
+  /// The switch of the page, the publisher and the jog of @p tool as the guard takes them.
+  VelocityContext velocityContext(const ArToolPanel & tool) const;
+  /// The page of @p tool stopped being shown (@p why): ends a running jog, sends ONE zero velocity
+  /// when the last message from AR was not zero and the page switch is on, and logs the decision.
+  void pageLeft(ArToolPanel & tool, const std::string & why);
+  /// The same for every velocity tool at once (the session ended, RViz closes).
+  void pageLeftAll(const std::string & why);
+  /// Carries out a decision of the guard (the jog is cancelled, the zero published) and logs it.
+  void settleVelocityLeave(ArToolPanel & tool, const VelocityLeave & leave);
+  /// Publishes one zero velocity on @p tool. Empty result: it went out; else the reason it did not.
+  std::string sendVelocityZero(ArToolPanel & tool);
+  /// A message of AR went out on a velocity tool: the guard learns whether it was zero, and the
+  /// frame of a not-zero one is kept for the zero.
+  void noteVelocitySent(
+    ArToolPanel & tool, const qar_ui_model::UiValue & payload, const std::string & page,
+    std::uint64_t client);
+  /// The jog of @p tool: re-sends at 10 Hz, ends with one zero (tried again when it did not go
+  /// out) and takes what the worker thread of the jog did.
+  void tickVelocityJog(ArToolPanel & tool, SteadyTime now);
+  /// Arms the worker thread of @p tool for the end of its jog plus 0.5 s; @p rebuild makes the
+  /// action anew (a jog that starts), else the one kept runs. Never waits for the worker.
+  void armJogDeadline(ArToolPanel & tool, bool rebuild);
+  /// The worker has nothing to do: the zero went out or the jog was replaced.
+  void disarmJogDeadline(ArToolPanel & tool);
+  /// What the worker publishes: ONE zero velocity with a fresh stamp, made of copies only (it runs
+  /// on another thread). Empty when the tool cannot publish.
+  JogDeadline::Action jogZeroAction(const ArToolPanel & tool) const;
+  /// The advertised publisher of @p tool, made when it is the first message. Empty: ready.
+  std::string ensureToolPublisher(ArToolPanel & tool);
+  /// The page of @p tool switched its automatic message on or off: the tool keeps the value, the
+  /// log says so, and the other copies of the page show it.
+  void setToolAutoSend(ArToolPanel & tool, bool on);
+  /// The fixed frame of RViz as last read, and what the frame pickers were last given.
+  std::string fixed_frame_seen_;
+  SteadyTime frame_options_at_{};
+  bool frame_options_valid_ = false;
+  std::uint64_t frame_options_version_ = 0;
+  std::string frame_options_fixed_;
+  /// Switch ON of a topic of the chooser, the TF tree and the Topics panel, run by the render
+  /// tick; the answer or the refusal goes to the page that asked.
+  void runTopicSwitch(const QueuedControlCommand & command);
+  /// SetTopicWritable: adds the topic with its publish form, or makes its tool again with the
+  /// view that was asked for (the tab keeps its place).
+  void runTopicWritableSwitch(const QueuedControlCommand & command);
+  void runTfSwitch(const QueuedControlCommand & command);
+  void runTopicsPanelSwitch(const QueuedControlCommand & command, SteadyTime now);
+  /// Words for the answer / the refusal of the page with @p page_key.
+  void answerArControlPage(const std::string & page_key, const std::string & text);
+  void refuseArControlPage(const std::string & page_key, const std::string & text);
+  /// The line `AR PANELS: web panels made this session ...`.
+  void logWebPanelsMade();
+
+  // The pop-out ring. Every call on its panels is queued by the ring for the thread that owns the
+  // session; nothing here waits.
+  /// Makes the ring once the Topics panel has its panel (the policy of the Topics panel decides
+  /// whether spares are made ahead), keeps its placement and clock, and gives it the tabs that are
+  /// popped out and not held. Called by every tick of the Topics panel.
+  void tickPopOutRing(SteadyTime now);
+  /// The press on `Pop out` of the active tab: the lowest free slot takes the topic at once or when
+  /// its panel is made (up to 3 s), or the press is refused with the reason.
+  void handlePopOutPress(
+    qar_web_panels::PanelSession & session, const qar_web_panels::PanelControlEvent & event);
+  /// The back bar of a popped-out page, or the press that was asked again: the tab returns.
+  void handlePopOutBack(
+    const std::string & content_id, qar_web_panels::PanelSession & session,
+    const qar_web_panels::PanelControlEvent & event);
+  /// Gives the tab @p content_id to ring panel @p slot. @p restore: the tab is popped out in the
+  /// state already and the panel is placed at the slot at once (no motion).
+  PopOutResult startPopOut(
+    const std::string & content_id, int slot, SteadyTime now, bool restore, std::string & why);
+  /// The tab @p content_id returns to the strip: the panel goes back to the Topics panel.
+  void returnPopOut(const std::string & content_id, SteadyTime now);
+  /// The panel of a popped-out tab is hidden at once and the tab leaves the ring (a tab that is
+  /// hidden on the desktop or removed).
+  void dropPopOut(const std::string & content_id, SteadyTime now);
+  /// Pending press, restores, and the tabs whose panel could not be made.
+  void servePopOuts(SteadyTime now);
+  /// `popout.show` and `popout.name` of the page of the tab: the back bar.
+  void setPopOutBar(const std::string & content_id, bool shown);
+  /// The pose of ring panel @p slot (0 .. kArRingPlaces - 1) after the ground rule; the raise is
+  /// logged only when @p log_raise (the pose is used for a start, once).
+  QarPose ringSlotPose(int slot, bool log_raise);
+  /// The place the configuration holds for ring slot @p slot (0-based), kept as a pose; none for a
+  /// slot without a saved place (every slot after the fourth has none). @p log_raise as for
+  /// ringSlotPose().
+  std::optional<QarPose> keptPlaceOfSlot(int slot, bool log_raise);
+  /// The pose and size of the Topics panel as the ring is given them: the place it was last read
+  /// at while that is fresh, else the one it was given.
+  qar_ar_core::UrlPanelPlacement ringTopicsPlacement(SteadyTime now) const;
+  /// The press of @p content_id, when one is pending.
+  bool popOutIsPending(const std::string & content_id) const;
+  /// Whether a pending press holds ring slot @p slot.
+  bool popOutSlotIsPending(int slot) const;
+  /// The page of the popped-out TF tree; false (with the reason) when it cannot be served.
+  bool ensureTfPopOutPage(std::string & url, std::string & why);
+  /// Adds the panels the ring made to the counters of the session and logs the line.
+  void foldRingCounters();
+  /// The same for the panel or panels of the Topics panel.
+  void foldBufferCounters();
+  /// The ring is let go (the end of the session or an outage): panels hidden and detached.
+  void releasePopOutRing();
+  /// A page that a ring panel shows got a viewer.
+  void onPopOutPageConnected(const std::string & content_id);
+  /// Answers a press that was kept waiting.
+  void answerPressLater(
+    const std::string & origin_token, std::uint64_t client_id, std::uint64_t seq, bool ok,
+    const std::string & text);
+  /// Logs the browser probe of a page once for each viewer.
+  void onArControlProbe(const std::string & key, const qar_web_panels::PanelProbeReport & report);
+  /// The distance from @p point to the nearest head of the peers that have a render stream, in
+  /// metres; false when no head pose is known.
+  bool nearestHeadDistance(const qar_qt_streaming::seam::Vector3 & point, double & metres);
+  /// The same, and the position of that head in @p nearest.
+  bool nearestHead(
+    const qar_qt_streaming::seam::Vector3 & point, qar_qt_streaming::seam::Vector3 & nearest,
+    double & metres);
+  /// Where the panels of dialogs stand and how a stack of windows moves: the placement, the
+  /// distances, the sign of "back" and the motion, from the environment variables
+  /// QAR_PANEL_SHUFFLE, QAR_PANEL_SHUFFLE_BACK_M, QAR_PANEL_SHUFFLE_DROP_M, QAR_PANEL_SHUFFLE_FLIP
+  /// and QAR_PANEL_SHUFFLE_MOTION. The variables are read, never written.
+  void configureWindowShuffle(qar_qt_streaming::QtPanelStreamingConfig & config);
+  /// The log lines of one window of a stack that was placed, and of one move that ended.
+  void logShuffleEvent(const qar_qt_streaming::QtPanelStreamManager::ShuffleEvent & event);
+  void logMotionEvent(const qar_qt_streaming::QtPanelStreamManager::MotionEvent & event);
   /// True while the hidden Displays copy is wanted and its QarOS panel is not queued yet, for at
   /// most a few seconds: the copy is what the person needs first, and the owner makes the panels
   /// in the order they were queued (each QarOS query takes about two seconds).
@@ -2412,6 +2945,9 @@ private:
   /// report of the page.
   void drainArControlResults(ArControlInstance & instance, SteadyTime now);
   void applyArControlShow(SteadyTime now);
+  /// Makes the panel of @p instance again, at the place its pose read gave (else the place the
+  /// instance was given).
+  void recreateArControlInstance(ArControlInstance & instance, SteadyTime now);
   void applyArControlResize();
   /// Asks the resize budget of one URL panel for a resize from @p held to @p wanted. A refusal
   /// is written to the log (the first one of a burst) under @p what and the panel keeps its size.
@@ -2431,9 +2967,11 @@ private:
   void refuseArControl(
     qar_web_panels::PanelSession & session, const qar_web_panels::PanelControlEvent & event,
     const std::string & error);
+  /// Acks the event and logs @p text; the text is also the answer of the page that sent it unless
+  /// @p as_answer is false (a command that only moves the view says nothing in the answer).
   void acceptArControl(
     qar_web_panels::PanelSession & session, const qar_web_panels::PanelControlEvent & event,
-    const std::string & text);
+    const std::string & text, bool as_answer = true);
   void onArControlViewers(std::size_t count);
   void onArControlViewport(const qar_web_panels::PanelViewportReport & report);
   /// Arms the desktop's Mode combo for a command of the page. False when the combo has no such
@@ -2459,36 +2997,6 @@ private:
   void checkVisibilityOutcomes();
   /// The name the operator knows the streamed panel @p key by.
   QString streamableTitle(const std::string & key);
-
-  /// The QarOS panels of AR tools that were removed while hiding is the way of the switch: hidden
-  /// and kept, by entity kind and name, until the session ends or the same entity is exposed
-  /// again (which takes the panel over). Closing a QarOS panel while a session runs crashed the
-  /// desktop Visualizer, so a removed tool's panel is never closed while the session runs; at
-  /// the end of the session it is hidden and detached like every other AR panel
-  /// (releaseUrlPanel), and closed only if hiding is switched off by then. Declared AFTER the
-  /// members the adapters borrow (the QarOS session of qar_factory_ and the URL panel factory)
-  /// so it dies before them.
-  struct ParkedToolPanel
-  {
-    std::shared_ptr<qar_ar_core::IQarUrlPanelAdapter> adapter;
-    qar_ar_core::UrlPanelPlacement placement;  ///< what the QarOS panel was last given
-    /// The retirement is a desktop click and makes no QarOS call: the tick that follows asks
-    /// QarOS to hide the panel (hideParkedToolPanels()) and logs what became of it.
-    bool pending_hide = false;
-    std::string name;  ///< the retired tool's entity name, for the retire line
-  };
-  std::map<std::string, ParkedToolPanel> parked_tool_panels_;
-  /// The key of a tool's parked panel: the entity kind and name.
-  static std::string parkedToolKey(RosEntityKind kind, const std::string & name);
-  /// Ask QarOS to hide the panels that retirements parked since the last tick. Runs at the top
-  /// of tickArToolPanels(), before the tools that are left open or take a parked panel over.
-  void hideParkedToolPanels();
-  /// Hide one parked panel (clearing its pending_hide) and log the retire line of its tool: the
-  /// panel is parked, or QarOS refused the hide and it stays visible and kept. Never closes.
-  void carryOutParkedHide(ParkedToolPanel & parked);
-  /// Takes the outcomes of the hides that parked panels only queued and reports a refused one:
-  /// the panel stays visible and kept until the session ends.
-  void drainParkedResults(ParkedToolPanel & parked);
 
   /// Declared LAST of the AR tool members so it is destroyed FIRST: a tool borrows
   /// the bridges' entities, the server's session and the render path's QarOS

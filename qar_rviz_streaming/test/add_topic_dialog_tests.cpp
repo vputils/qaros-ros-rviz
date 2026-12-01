@@ -72,7 +72,13 @@ std::vector<RosGraphEntry> graph()
     entry(RosEntityKind::Topic, "/points", "sensor_msgs/msg/PointCloud2"),
     entry(RosEntityKind::Topic, "/camera/image", "sensor_msgs/msg/Image"),
     entry(RosEntityKind::Topic, "/camera/image_raw2", "sensor_msgs/msg/CompressedImage"),
+    entry(RosEntityKind::Topic, "/tf", "tf2_msgs/msg/TFMessage"),
+    entry(RosEntityKind::Topic, "/chatter", "std_msgs/msg/String"),
+    entry(RosEntityKind::Topic, "/trigger_event", "std_msgs/msg/Empty"),
+    entry(RosEntityKind::Topic, "/custom", "my_robot/msg/LedCommand"),
     entry(RosEntityKind::Service, "/trigger", "std_srvs/srv/Trigger"),
+    entry(RosEntityKind::Service, "/kill", "turtlesim/srv/Kill"),
+    entry(RosEntityKind::Service, "/mine", "my_robot/srv/Mine"),
     entry(RosEntityKind::Action, "/fibonacci", "example_interfaces/action/Fibonacci"),
   };
 }
@@ -178,7 +184,11 @@ TEST(AddTopicDialog, ThePublishBoxStartsInTheRulesState)
   EXPECT_TRUE(f.publish->isEnabled());
   EXPECT_FALSE(f.publish->isChecked());
   ASSERT_TRUE(f.select("/temperature"));
+  EXPECT_TRUE(f.publish->isEnabled());
   EXPECT_FALSE(f.publish->isChecked());
+  ASSERT_TRUE(f.select("/trigger_event"));
+  EXPECT_TRUE(f.publish->isEnabled());
+  EXPECT_TRUE(f.publish->isChecked());
   // A service and an action have their own forms: the box is off and cannot be changed.
   ASSERT_TRUE(f.select("/trigger"));
   EXPECT_FALSE(f.publish->isEnabled());
@@ -188,6 +198,63 @@ TEST(AddTopicDialog, ThePublishBoxStartsInTheRulesState)
   // Back on a switch: the default again.
   ASSERT_TRUE(f.select("/switch"));
   EXPECT_TRUE(f.publish->isChecked());
+}
+
+TEST(AddTopicDialog, ThePublishBoxIsDisabledForATypeThatNeedsAKeyboard)
+{
+  Fixture f;
+  ASSERT_NE(f.publish, nullptr);
+  for (const char * name : {"/tf", "/chatter", "/points"}) {
+    ASSERT_TRUE(f.select(name)) << name;
+    EXPECT_FALSE(f.publish->isEnabled()) << name;
+    EXPECT_FALSE(f.publish->isChecked()) << name;
+    EXPECT_FALSE(f.selection().allow_publish) << name;
+    EXPECT_FALSE(f.selection().write_chosen) << name;
+    // The tool itself can still be added, read-only.
+    EXPECT_TRUE(f.add->isEnabled()) << name;
+  }
+  // A box that was ticked on an allowed type cannot carry over to a denied one.
+  ASSERT_TRUE(f.select("/goal"));
+  f.publish->setChecked(true);
+  ASSERT_TRUE(f.select("/tf"));
+  EXPECT_FALSE(f.publish->isChecked());
+  EXPECT_FALSE(f.selection().allow_publish);
+}
+
+TEST(AddTopicDialog, ACustomTopicTypeIsOfferedAndStartsReadOnly)
+{
+  Fixture f;
+  ASSERT_NE(f.publish, nullptr);
+  ASSERT_TRUE(f.select("/custom"));
+  // No table row names the type: the box is there, off, and the gate with the message decides.
+  EXPECT_TRUE(f.publish->isEnabled());
+  EXPECT_FALSE(f.publish->isChecked());
+  EXPECT_FALSE(f.selection().allow_publish);
+  EXPECT_FALSE(f.selection().write_chosen);
+  EXPECT_TRUE(f.add->isEnabled());
+  f.publish->setChecked(true);
+  EXPECT_TRUE(f.selection().allow_publish);
+  EXPECT_TRUE(f.selection().write_chosen) << "a custom type starts off, so ticking it is a change";
+}
+
+TEST(AddTopicDialog, AServiceThatNeedsAKeyboardCannotBeAdded)
+{
+  Fixture f;
+  ASSERT_TRUE(f.select("/kill"));
+  EXPECT_FALSE(f.add->isEnabled());
+  EXPECT_TRUE(f.text().contains("Cannot be used from AR: text needs a keyboard"))
+    << f.text().toStdString();
+  // A double click on the row is the same as Add: it adds nothing.
+  QTreeWidgetItem * item = f.tree->currentItem();
+  ASSERT_NE(item, nullptr);
+  Q_EMIT f.tree->itemActivated(item, 0);
+  EXPECT_NE(f.dialog.result(), static_cast<int>(QDialog::Accepted));
+  // A service the rule cannot judge before its request is read stays addable.
+  ASSERT_TRUE(f.select("/mine"));
+  EXPECT_TRUE(f.add->isEnabled());
+  EXPECT_TRUE(f.text().contains("Will generate an AR tool with its request form."));
+  ASSERT_TRUE(f.select("/trigger"));
+  EXPECT_TRUE(f.add->isEnabled());
 }
 
 TEST(AddTopicDialog, AChangedBoxSurvivesARefresh)
@@ -277,21 +344,32 @@ TEST(AddTopicDialog, TheDetailLinesNameTheReason)
   EXPECT_TRUE(f.text().contains(
       "Will generate an AR tool that can publish (Publish asks for a second press): "
       "sliders and a stop button"));
+  // A type that may write but starts read-only says how it could publish.
   ASSERT_TRUE(f.select("/temperature"));
   EXPECT_TRUE(f.text().contains(
-      "Will generate a read-only AR tool: a number needs a keyboard"));
+      "Will generate a read-only AR tool; it can publish with a slider"))
+    << f.text().toStdString();
   ASSERT_TRUE(f.select("/goal"));
   EXPECT_TRUE(f.text().contains("Will create display: rviz_default_plugins/Pose"));
   EXPECT_TRUE(f.text().contains(
-      "Will generate a read-only AR tool: coordinates need a keyboard; use Picking to place "
-      "a pose"));
+      "Will generate a read-only AR tool; it can publish with sliders and a frame list"));
   // The person ticks the box of a pose: the line says that the default was changed.
   f.publish->setChecked(true);
-  EXPECT_TRUE(f.text().contains("(Publish asks for a second press): coordinates need"));
+  EXPECT_TRUE(f.text().contains("(Publish asks for a second press): sliders and a frame list"));
   EXPECT_TRUE(f.text().contains("(changed from the default)"));
+  // A type that needs a keyboard names why it is read-only.
+  ASSERT_TRUE(f.select("/tf"));
+  EXPECT_TRUE(f.text().contains("Will generate a read-only AR tool: TF data: read-only"))
+    << f.text().toStdString();
+  ASSERT_TRUE(f.select("/chatter"));
+  EXPECT_TRUE(f.text().contains("Will generate a read-only AR tool: text needs a keyboard"));
+  ASSERT_TRUE(f.select("/custom"));
+  EXPECT_TRUE(f.text().contains(
+      "Will generate a read-only AR tool; it can publish with its form"))
+    << f.text().toStdString();
   // Services and actions name their form.
   ASSERT_TRUE(f.select("/trigger"));
-  EXPECT_TRUE(f.text().contains("Will generate an AR tool with its request form."));
+  EXPECT_TRUE(f.text().contains("Will generate an AR tool with a button only."));
   ASSERT_TRUE(f.select("/fibonacci"));
   EXPECT_TRUE(f.text().contains("Will generate an AR tool with its goal form."));
 }

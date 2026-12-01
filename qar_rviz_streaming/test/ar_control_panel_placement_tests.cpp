@@ -7,8 +7,10 @@
 
 #include "qar_rviz_streaming/ar_control_panel_placement.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -783,4 +785,544 @@ TEST(ControlPanelFallback, ASharedInstanceWithoutAPoseIsCreatedAtTheHeightTheCal
   EXPECT_EQ(policy.fallback_top_y(), 1.5f);
   policy.set_fallback_top_y(3.1f);
   EXPECT_EQ(policy.fallback_top_y(), 3.1f);
+}
+
+// --- The circle of the Topics panel and the pop-outs -------------------------------------------
+
+namespace
+{
+
+using qar_rviz_streaming::ar_layout_slots;
+using qar_rviz_streaming::circle_params;
+using qar_rviz_streaming::fallback_layout_pose;
+using qar_rviz_streaming::kFallbackControlPanelTopM;
+
+/// The place of slot @p slot for a viewer at the origin's head height who looks along -Z: the
+/// forward axis is -Z and the right-hand axis +X.
+QarPose slot_pose(std::size_t slot, const QarVector3 & head)
+{
+  QarPose pose{};
+  const bool placed = place_in_front_of(
+    head, QarVector3{0.0f, 0.0f, -1.0f}, circle_params(ar_layout_slots()[slot].azimuth_deg), pose);
+  EXPECT_TRUE(placed);
+  return pose;
+}
+
+}  // namespace
+
+TEST(ArLayoutCircle, TheFiveSlotsAreTheAzimuthsOfTheUxTable)
+{
+  const auto & slots = ar_layout_slots();
+  ASSERT_EQ(slots.size(), 5u);
+  const double azimuths[] = {-30.0, -62.0, 52.0, -94.0, 84.0};
+  const std::string names[] = {"topics", "ring1", "ring2", "ring3", "ring4"};
+  for (std::size_t i = 0; i < 5; ++i) {
+    EXPECT_DOUBLE_EQ(slots[i].azimuth_deg, azimuths[i]) << i;
+    EXPECT_EQ(slots[i].name, names[i]) << i;
+  }
+}
+
+TEST(ArLayoutCircle, TheParametersAreRadiusTimesCosineAndSine)
+{
+  const ControlPanelPlacementParams topics = circle_params(-30.0);
+  EXPECT_NEAR(topics.distance_m, 0.918f, 1e-3f);
+  EXPECT_NEAR(topics.right_m, -0.53f, 1e-3f);
+  EXPECT_FLOAT_EQ(topics.top_below_eyes_m, 0.10f);
+  EXPECT_FALSE(topics.flip_facing);
+
+  // The control panel (1.0 ahead, 0.35 to the right) lies on the same circle, at 19 degrees.
+  const ControlPanelPlacementParams control;
+  const double control_radius = std::sqrt(
+    control.distance_m * control.distance_m + control.right_m * control.right_m);
+  EXPECT_NEAR(control_radius, 1.06, 5e-3);
+  EXPECT_NEAR(std::atan2(control.right_m, control.distance_m) * 180.0 / kPi, 19.3, 0.5);
+
+  const ControlPanelPlacementParams wide = circle_params(90.0, 2.0, 0.25);
+  EXPECT_NEAR(wide.distance_m, 0.0f, 1e-6f);
+  EXPECT_NEAR(wide.right_m, 2.0f, 1e-6f);
+  EXPECT_FLOAT_EQ(wide.top_below_eyes_m, 0.25f);
+}
+
+TEST(ArLayoutCircle, TheSlotsStandWhereTheUxTableSaysWithinOneCentimetre)
+{
+  // Head at (0, 1.6, 0), gaze -Z: F = (0, 0, -1), R = (1, 0, 0).
+  const QarVector3 head{0.0f, 1.6f, 0.0f};
+  struct Expect
+  {
+    double forward;
+    double right;
+  };
+  // UX 6.1: Topics 0.92 F - 0.53 R, ring 1 0.50 F - 0.94 R, ring 2 0.65 F + 0.84 R,
+  // ring 3 -0.07 F - 1.06 R, ring 4 0.11 F + 1.05 R.
+  const Expect table[] = {{0.92, -0.53}, {0.50, -0.94}, {0.65, 0.84}, {-0.07, -1.06}, {0.11, 1.05}};
+  for (std::size_t slot = 0; slot < 5; ++slot) {
+    const QarPose pose = slot_pose(slot, head);
+    EXPECT_NEAR(pose.position.x, table[slot].right, 1e-2) << slot;
+    EXPECT_NEAR(-pose.position.z, table[slot].forward, 1e-2) << slot;
+    EXPECT_NEAR(pose.position.y, 1.5f, 1e-6f) << slot;
+  }
+}
+
+TEST(ArLayoutCircle, EverySlotIsOnTheCircleAndFacesTheHead)
+{
+  const QarVector3 head{2.0f, 1.7f, -1.0f};
+  for (std::size_t slot = 0; slot < 5; ++slot) {
+    const QarPose pose = slot_pose(slot, head);
+    const double dx = static_cast<double>(pose.position.x) - head.x;
+    const double dz = static_cast<double>(pose.position.z) - head.z;
+    EXPECT_NEAR(std::sqrt(dx * dx + dz * dz), 1.06, 1e-3) << slot;
+    const V3 normal = rotate(pose.orientation, V3{0.0, 0.0, -1.0});
+    const V3 to_head = horizontal_direction(pose.position, head);
+    EXPECT_NEAR(normal.x, to_head.x, 1e-5) << slot;
+    EXPECT_NEAR(normal.z, to_head.z, 1e-5) << slot;
+  }
+}
+
+TEST(ArLayoutCircle, NeighboursAreAtLeastThreeDegreesApartAndTheViewAheadStaysFree)
+{
+  // Sorted by azimuth the panels of the circle and the control panel (19 degrees) never overlap:
+  // a 0.55 m panel covers +-14.5 degrees at 1.06 m, so the centres are at least 29 degrees apart
+  // minus the 3 degrees of the overlap the UX table accepts.
+  std::vector<double> azimuths{19.3};
+  for (const auto & slot : ar_layout_slots()) {
+    azimuths.push_back(slot.azimuth_deg);
+  }
+  std::sort(azimuths.begin(), azimuths.end());
+  for (std::size_t i = 1; i < azimuths.size(); ++i) {
+    EXPECT_GE(azimuths[i] - azimuths[i - 1], 29.0 - 4.0) << i;
+  }
+  // Straight ahead (azimuth 0) lies between the Topics panel's right edge and the control panel's
+  // left edge.
+  EXPECT_LT(-30.0 + 14.5, 0.0);
+  EXPECT_GT(19.3 - 14.5, 0.0);
+}
+
+TEST(ArLayoutCircle, TheGroundRuleIsNotPartOfTheCircle)
+{
+  // The circle only gives a pose from the head; a head 0.2 m above the first one gives a pose
+  // 0.2 m higher, which is what the ground rule then lifts or leaves alone.
+  const QarPose low = slot_pose(0, QarVector3{0.0f, 1.6f, 0.0f});
+  const QarPose high = slot_pose(0, QarVector3{0.0f, 1.8f, 0.0f});
+  EXPECT_NEAR(high.position.y - low.position.y, 0.2f, 1e-5f);
+  EXPECT_FLOAT_EQ(high.position.x, low.position.x);
+  EXPECT_FLOAT_EQ(high.position.z, low.position.z);
+}
+
+TEST(ArLayoutCircle, WithoutAHeadThePanelsStandInSteps)
+{
+  const QarPose main_pose = qar_rviz_streaming::fallback_control_panel_pose();
+  // Topics one step left of the control panel, ring 1 and 3 two and three steps left, ring 2 and 4
+  // one and two steps right; the height and the depth are those of the control panel.
+  const double steps[] = {-1.0, -2.0, 1.0, -3.0, 2.0};
+  for (std::size_t slot = 0; slot < 5; ++slot) {
+    const QarPose pose = fallback_layout_pose(slot);
+    EXPECT_NEAR(pose.position.x, main_pose.position.x + 0.63 * steps[slot], 1e-5) << slot;
+    EXPECT_FLOAT_EQ(pose.position.y, kFallbackControlPanelTopM) << slot;
+    EXPECT_FLOAT_EQ(pose.position.z, main_pose.position.z) << slot;
+    EXPECT_EQ(pose.orientation.y, 0.0f) << slot;
+    EXPECT_EQ(pose.orientation.w, 1.0f) << slot;
+  }
+  // A step is wider than a panel of 0.55 m, so neighbours do not overlap.
+  EXPECT_GT(fallback_layout_pose(2).position.x - main_pose.position.x, 0.55);
+  // A slot that does not exist gives the first; the top edge follows the argument.
+  EXPECT_FLOAT_EQ(fallback_layout_pose(9).position.x, fallback_layout_pose(0).position.x);
+  EXPECT_FLOAT_EQ(fallback_layout_pose(1, 2.25f).position.y, 2.25f);
+}
+
+// ----- the places of the pop-outs -----------------------------------------------------------
+
+namespace
+{
+
+/// The Topics panel as the circle puts it for a viewer at @p head looking along @p gaze.
+QarPose topics_for_viewer(const QarVector3 & head, const QarVector3 & gaze)
+{
+  QarPose pose{};
+  EXPECT_TRUE(place_in_front_of(head, gaze, qar_rviz_streaming::circle_params(-30.0), pose));
+  return pose;
+}
+
+const QarGuiPanelSize kTopicsSize{0.60f, 0.60f, 1.0f};
+
+}  // namespace
+
+TEST(PopoutPlace, TheStepIsOneLeftOfTheLeftMostThenTheFirstFreeOne)
+{
+  using qar_rviz_streaming::popout_step;
+  EXPECT_EQ(popout_step({}), 1);
+  EXPECT_EQ(popout_step({1}), 2);
+  EXPECT_EQ(popout_step({2}), 3) << "left of the left-most, not the first free";
+  EXPECT_EQ(popout_step({1, 2}), 3);
+  EXPECT_EQ(popout_step({1, 3}), 4);
+  EXPECT_EQ(popout_step({1, 2, 3}), 4);
+  EXPECT_EQ(popout_step({4}), 5) << "the steps reach as far as the ring has panels";
+  EXPECT_EQ(popout_step({11}), 12);
+  EXPECT_EQ(popout_step({12}), 1) << "beyond the last: the first free step from the Topics";
+  EXPECT_EQ(popout_step({12, 1}), 2);
+  EXPECT_EQ(
+    popout_step({3, 4, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12}), 12) << "nothing free: the last";
+  EXPECT_EQ(popout_step({0, 13}), 1) << "numbers out of range are ignored";
+}
+
+TEST(PopoutPlace, StandsInThePlaneOfTheTopicsPanelOneStepToTheLeftOfAViewerFacingIt)
+{
+  // Viewers looking along four horizontal directions: the pop-out is left of the Topics panel as
+  // a viewer who faces the panel sees it, at the same height and orientation, one panel width and
+  // a gap of 0.05 m away for each step.
+  const double yaws[] = {0.0, 90.0, 200.0, -35.0};
+  for (const double yaw : yaws) {
+    const double a = yaw * kPi / 180.0;
+    const QarVector3 gaze{static_cast<float>(std::sin(a)), 0.0f, static_cast<float>(std::cos(a))};
+    const QarVector3 head{0.3f, 1.7f, -0.4f};
+    const QarPose topics = topics_for_viewer(head, gaze);
+    // The panel faces the head, so a viewer who faces the panel looks along the horizontal
+    // direction from the head to the panel; its right-hand direction is that one turned by 90.
+    const double to_x = static_cast<double>(topics.position.x) - head.x;
+    const double to_z = static_cast<double>(topics.position.z) - head.z;
+    const double to_length = std::sqrt(to_x * to_x + to_z * to_z);
+    const double right_x = -to_z / to_length;
+    const double right_z = to_x / to_length;
+    for (int step = 1; step <= 4; ++step) {
+      std::vector<int> occupied;
+      for (int k = 1; k < step; ++k) {
+        occupied.push_back(k);
+      }
+      int chosen = 0;
+      const QarPose pop = qar_rviz_streaming::popout_place(topics, kTopicsSize, occupied, &chosen);
+      EXPECT_EQ(chosen, step);
+      const double dx = static_cast<double>(pop.position.x) - topics.position.x;
+      const double dy = static_cast<double>(pop.position.y) - topics.position.y;
+      const double dz = static_cast<double>(pop.position.z) - topics.position.z;
+      EXPECT_NEAR(dy, 0.0, 1e-6) << "same height";
+      EXPECT_NEAR(std::sqrt(dx * dx + dz * dz), step * 0.65, 1e-5) << yaw << " / " << step;
+      EXPECT_NEAR(-(dx * right_x + dz * right_z), step * 0.65, 1e-5) << "to the viewer's left";
+      EXPECT_FLOAT_EQ(pop.orientation.x, topics.orientation.x);
+      EXPECT_FLOAT_EQ(pop.orientation.y, topics.orientation.y);
+      EXPECT_FLOAT_EQ(pop.orientation.z, topics.orientation.z);
+      EXPECT_FLOAT_EQ(pop.orientation.w, topics.orientation.w);
+    }
+  }
+}
+
+TEST(PopoutPlace, AnUnturnedPanelIsShiftedAlongPlusXAndAWidthlessOneStillGetsTheGap)
+{
+  QarPose topics{};
+  topics.orientation = QarQuaternion{0.0f, 0.0f, 0.0f, 1.0f};
+  topics.position = QarVector3{1.0f, 1.5f, -2.0f};
+  const QarPose first = qar_rviz_streaming::popout_place(topics, kTopicsSize, {});
+  EXPECT_NEAR(first.position.x, 1.0f + 0.65f, 1e-6f);
+  EXPECT_FLOAT_EQ(first.position.y, 1.5f);
+  EXPECT_FLOAT_EQ(first.position.z, -2.0f);
+  const QarPose second = qar_rviz_streaming::popout_place(topics, kTopicsSize, {1});
+  EXPECT_NEAR(second.position.x, 1.0f + 1.30f, 1e-6f);
+  const QarPose bare =
+    qar_rviz_streaming::popout_place(topics, QarGuiPanelSize{0.0f, 0.0f, 1.0f}, {});
+  EXPECT_NEAR(bare.position.x, 1.05f, 1e-6f);
+}
+
+TEST(PopoutPlace, TheViewerDecidesTheSideForAPanelTurnedZeroOrHalfATurn)
+{
+  // A panel at (1, 1.5, -2), turned 0 or half a turn about the vertical axis, and a viewer 3 m in
+  // front of it on either side of its plane. The pop-out lies on the viewer's left every time
+  // (checked with the viewer's own right-hand direction, from the viewer to the panel). The sign
+  // is +1 when the panel's -Z axis points at the viewer and -1 when its +Z axis does.
+  for (const double turn : {0.0, 180.0}) {
+    for (const double viewer_side : {-1.0, 1.0}) {
+      const double half = turn * kPi / 360.0;
+      QarPose topics{};
+      topics.orientation = QarQuaternion{
+        0.0f, static_cast<float>(std::sin(half)), 0.0f, static_cast<float>(std::cos(half))};
+      topics.position = QarVector3{1.0f, 1.5f, -2.0f};
+      const QarVector3 viewer{1.0f, 1.7f, static_cast<float>(-2.0 + viewer_side * 3.0)};
+      double sign = 0.0;
+      const QarPose pop = qar_rviz_streaming::popout_place(
+        topics, kTopicsSize, {}, nullptr, viewer, &sign);
+      const double gaze_z = -viewer_side;  // from the viewer to the panel
+      const double right_x = -gaze_z;
+      const double dx = static_cast<double>(pop.position.x) - topics.position.x;
+      EXPECT_NEAR(-dx * right_x, 0.65, 1e-5)
+        << "turn " << turn << ", viewer side " << viewer_side << ": on the viewer's left";
+      EXPECT_NEAR(pop.position.z, -2.0f, 1e-6f);
+      EXPECT_NEAR(pop.position.y, 1.5f, 1e-6f);
+      const bool minus_z_at_viewer = (turn == 0.0) == (viewer_side < 0.0);
+      EXPECT_EQ(sign, minus_z_at_viewer ? 1.0 : -1.0) << turn << " / " << viewer_side;
+    }
+  }
+}
+
+TEST(PopoutPlace, WithoutAViewerTheLeftIsPlusXAndAViewerInThePlaneAlsoGivesPlusX)
+{
+  QarPose topics{};
+  topics.orientation = QarQuaternion{0.0f, 0.0f, 0.0f, 1.0f};
+  topics.position = QarVector3{0.0f, 1.5f, -2.0f};
+  EXPECT_EQ(qar_rviz_streaming::popout_left_sign(topics, std::nullopt), 1.0);
+  EXPECT_EQ(qar_rviz_streaming::popout_left_sign(topics, QarVector3{5.0f, 1.5f, -2.0f}), 1.0);
+  EXPECT_EQ(qar_rviz_streaming::popout_left_sign(topics, QarVector3{0.0f, 1.5f, -9.0f}), 1.0);
+  EXPECT_EQ(qar_rviz_streaming::popout_left_sign(topics, QarVector3{0.0f, 1.5f, 9.0f}), -1.0);
+}
+
+// --- A panel beside another one, as a head sees it -----------------------------------------------
+
+namespace
+{
+
+using qar_rviz_streaming::BesideSide;
+using qar_rviz_streaming::choose_presser;
+using qar_rviz_streaming::left_angle_deg;
+using qar_rviz_streaming::place_beside;
+using qar_rviz_streaming::PresserCandidate;
+using qar_rviz_streaming::PresserSource;
+using qar_rviz_streaming::yaw_degrees;
+
+QarPose yawed_pose(double x, double y, double z, double yaw_deg)
+{
+  const double half = 0.5 * yaw_deg * kPi / 180.0;
+  QarPose pose{};
+  pose.position = QarVector3{static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)};
+  pose.orientation = QarQuaternion{
+    0.0f, static_cast<float>(std::sin(half)), 0.0f, static_cast<float>(std::cos(half))};
+  return pose;
+}
+
+double horizontal_distance(const QarVector3 & a, const QarVector3 & b)
+{
+  const double dx = static_cast<double>(a.x) - b.x;
+  const double dz = static_cast<double>(a.z) - b.z;
+  return std::sqrt(dx * dx + dz * dz);
+}
+
+/// The y component of up x (reference - head) . (placed - reference): positive when the placed
+/// panel is on the head's left of the reference. Written out, not the formula of the code.
+double left_of(const QarVector3 & head, const QarPose & reference, const QarPose & placed)
+{
+  const double dx = static_cast<double>(reference.position.x) - head.x;
+  const double dz = static_cast<double>(reference.position.z) - head.z;
+  const double mx = static_cast<double>(placed.position.x) - reference.position.x;
+  const double mz = static_cast<double>(placed.position.z) - reference.position.z;
+  // up = (0, 1, 0); up x d = (dz, 0, -dx)
+  return dz * mx - dx * mz;
+}
+
+/// The cosine of the angle between the front normal of a pose (its -Z axis) and the horizontal
+/// direction from the pose to the head.
+double facing_cosine(const QarPose & pose, const QarVector3 & head)
+{
+  const V3 front = rotate(pose.orientation, V3{0.0, 0.0, -1.0});
+  const double dx = static_cast<double>(head.x) - pose.position.x;
+  const double dz = static_cast<double>(head.z) - pose.position.z;
+  const double length = std::sqrt(dx * dx + dz * dz);
+  return (front.x * dx + front.z * dz) / length;
+}
+
+}  // namespace
+
+TEST(PlaceBeside, TheNewPanelStandsOnTheHeadsLeftOnTheCircleLevelAndFacingTheHead)
+{
+  const double widths[2] = {0.55, 0.40};
+  const double gap = 0.05;
+  const QarVector3 heads[] = {
+    {0.0f, 1.6f, 1.0f}, {0.0f, 1.6f, -3.0f}, {2.0f, 1.7f, -1.0f}, {-2.5f, 1.5f, -1.5f},
+    {1.3f, 1.4f, 0.9f}};
+  for (const double yaw : {0.0, 180.0, 90.0, -37.0}) {
+    for (const QarVector3 & head : heads) {
+      const QarPose reference = yawed_pose(0.1, 1.5, -1.0, yaw);
+      QarPose placed{};
+      ASSERT_TRUE(place_beside(head, reference, widths[0], widths[1], BesideSide::Left, placed))
+        << "head " << head.x << ", " << head.z << " yaw " << yaw;
+      EXPECT_GT(left_of(head, reference, placed), 0.0) << "left of the head's view";
+      EXPECT_NEAR(
+        horizontal_distance(placed.position, head), horizontal_distance(reference.position, head),
+        2e-4) << "on the circle round the head";
+      EXPECT_FLOAT_EQ(placed.position.y, reference.position.y) << "top edges level";
+      EXPECT_NEAR(facing_cosine(placed, head), 1.0, 1e-5) << "faces the head";
+      // Upright: a turn about the vertical axis only.
+      EXPECT_FLOAT_EQ(placed.orientation.x, 0.0f);
+      EXPECT_FLOAT_EQ(placed.orientation.z, 0.0f);
+      EXPECT_NEAR(norm(placed.orientation), 1.0, 1e-6);
+      // The two panels are the half widths and the gap apart (chord against arc: a millimetre).
+      const double apart = horizontal_distance(placed.position, reference.position);
+      EXPECT_NEAR(apart, 0.5 * widths[0] + gap + 0.5 * widths[1], 2e-3);
+    }
+  }
+}
+
+TEST(PlaceBeside, RightIsTheMirrorOfLeftAndTheReferencesOwnAxesDoNotMatter)
+{
+  const QarVector3 head{0.4f, 1.6f, 1.2f};
+  const QarPose a = yawed_pose(0.0, 1.5, -1.0, 0.0);
+  const QarPose b = yawed_pose(0.0, 1.5, -1.0, 180.0);
+  QarPose left_a{};
+  QarPose left_b{};
+  QarPose right{};
+  ASSERT_TRUE(place_beside(head, a, 0.55, 0.55, BesideSide::Left, left_a));
+  ASSERT_TRUE(place_beside(head, b, 0.55, 0.55, BesideSide::Left, left_b));
+  ASSERT_TRUE(place_beside(head, a, 0.55, 0.55, BesideSide::Right, right));
+  EXPECT_NEAR(left_a.position.x, left_b.position.x, 1e-6);
+  EXPECT_NEAR(left_a.position.z, left_b.position.z, 1e-6);
+  EXPECT_LT(left_of(head, a, right), 0.0);
+  EXPECT_GT(left_of(head, a, left_a), 0.0);
+  // The mirror about the line from the head to the reference: the same distance from it, on the
+  // other side, and the same distance from the head.
+  EXPECT_NEAR(
+    horizontal_distance(right.position, head), horizontal_distance(left_a.position, head), 1e-4);
+  EXPECT_NEAR(
+    horizontal_distance(right.position, a.position),
+    horizontal_distance(left_a.position, a.position), 1e-4);
+  // A head on the other side of the panel sees the panel's left on the other side of the room.
+  const QarVector3 opposite{0.4f, 1.6f, -3.2f};
+  QarPose from_behind{};
+  ASSERT_TRUE(place_beside(opposite, a, 0.55, 0.55, BesideSide::Left, from_behind));
+  EXPECT_LT(left_a.position.x - a.position.x, 0.0) << "a head at +Z looks towards -Z: left is -X";
+  EXPECT_GT(from_behind.position.x - a.position.x, 0.0) << "a head at -Z looks towards +Z";
+}
+
+TEST(PlaceBeside, TheTurnGrowsWithTheWidthsAndShrinksWithTheDistance)
+{
+  const QarPose reference = yawed_pose(0.0, 1.5, -1.0, 0.0);
+  QarPose near_pose{};
+  QarPose far_pose{};
+  const QarVector3 near_head{0.0f, 1.6f, 0.0f};
+  const QarVector3 far_head{0.0f, 1.6f, 3.0f};
+  ASSERT_TRUE(place_beside(near_head, reference, 0.55, 0.55, BesideSide::Left, near_pose));
+  ASSERT_TRUE(place_beside(far_head, reference, 0.55, 0.55, BesideSide::Left, far_pose));
+  const double near_turn =
+    std::fabs(left_angle_deg(near_head, reference.position, near_pose.position));
+  const double far_turn =
+    std::fabs(left_angle_deg(far_head, reference.position, far_pose.position));
+  EXPECT_GT(near_turn, far_turn);
+  // (0.275 + 0.05 + 0.275) / r radians.
+  EXPECT_NEAR(near_turn, 0.6 / 1.0 * 180.0 / kPi, 1e-3);
+  EXPECT_NEAR(far_turn, 0.6 / 4.0 * 180.0 / kPi, 1e-3);
+  // A very close head does not make a turn of more than a quarter circle.
+  QarPose close{};
+  const QarVector3 close_head{0.0f, 1.6f, -0.8f};
+  ASSERT_TRUE(place_beside(close_head, reference, 0.55, 0.55, BesideSide::Left, close));
+  EXPECT_NEAR(
+    std::fabs(left_angle_deg(close_head, reference.position, close.position)), 90.0, 1e-3);
+}
+
+TEST(PlaceBeside, WhatCannotBePlacedIsRefusedAndTheOutputStaysAsItWas)
+{
+  const QarPose reference = yawed_pose(0.0, 1.5, -1.0, 0.0);
+  QarPose out = yawed_pose(9.0, 9.0, 9.0, 0.0);
+  const QarPose before = out;
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const QarVector3 head{0.0f, 1.6f, 1.0f};
+  const BesideSide left = BesideSide::Left;
+  EXPECT_FALSE(place_beside(QarVector3{0.0f, 1.6f, -1.0f}, reference, 0.55, 0.55, left, out))
+    << "the head is on the reference's vertical axis";
+  EXPECT_FALSE(place_beside(QarVector3{nan, 1.6f, 0.0f}, reference, 0.55, 0.55, left, out));
+  EXPECT_FALSE(place_beside(head, yawed_pose(nan, 1.5, -1.0, 0.0), 0.55, 0.55, left, out));
+  EXPECT_FALSE(place_beside(head, reference, 0.0, 0.55, left, out));
+  EXPECT_FALSE(place_beside(head, reference, 0.55, -1.0, left, out));
+  EXPECT_FALSE(place_beside(head, reference, 0.55, 0.55, left, out, -0.1));
+  EXPECT_EQ(out.position.x, before.position.x);
+  EXPECT_EQ(out.position.z, before.position.z);
+}
+
+TEST(PlaceBeside, TheLeftAngleRoundTheHeadIsPositiveToTheLeft)
+{
+  const QarVector3 head{0.0f, 1.6f, 0.0f};
+  const QarVector3 ahead{0.0f, 1.5f, -2.0f};
+  EXPECT_NEAR(left_angle_deg(head, ahead, QarVector3{-2.0f, 1.5f, -2.0f}), 45.0, 1e-4);
+  EXPECT_NEAR(left_angle_deg(head, ahead, QarVector3{2.0f, 1.5f, -2.0f}), -45.0, 1e-4);
+  EXPECT_NEAR(left_angle_deg(head, ahead, ahead), 0.0, 1e-9);
+  EXPECT_NEAR(
+    std::fabs(left_angle_deg(head, ahead, QarVector3{0.0f, 1.5f, 2.0f})), 180.0, 1e-4);
+  // Turned the other way round, the same points swap sides.
+  EXPECT_NEAR(left_angle_deg(head, QarVector3{0.0f, 1.5f, 2.0f}, QarVector3{-2.0f, 1.5f, 2.0f}),
+    -45.0, 1e-4);
+  EXPECT_EQ(left_angle_deg(head, head, ahead), 0.0) << "a point on the head's axis has no side";
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  EXPECT_EQ(left_angle_deg(head, ahead, QarVector3{nan, 0.0f, 0.0f}), 0.0);
+}
+
+TEST(PlaceBeside, TheYawOfAPoseIsReadBack)
+{
+  for (const double yaw : {0.0, 30.0, -120.0, 179.0, -179.0, 90.0}) {
+    EXPECT_NEAR(yaw_degrees(yawed_pose(0.0, 0.0, 0.0, yaw)), yaw, 1e-3) << yaw;
+  }
+  QarPose broken{};
+  broken.orientation = QarQuaternion{std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f, 1.0f};
+  EXPECT_EQ(yaw_degrees(broken), 0.0);
+}
+
+TEST(ChoosePresser, TheNewestGestureWithinSixHundredMillisecondsDecides)
+{
+  const QarVector3 panel{0.0f, 1.5f, -1.0f};
+  PresserCandidate a;
+  a.head = QarVector3{0.0f, 1.6f, 1.0f};
+  a.last_gesture_s = 99.7;
+  PresserCandidate b;
+  b.head = QarVector3{3.0f, 1.6f, 3.0f};
+  b.last_gesture_s = 99.9;
+  PresserCandidate c;
+  c.head = QarVector3{-1.0f, 1.6f, 0.0f};
+  c.last_gesture_s = 98.0;   // too old
+  const auto choice = choose_presser({a, b, c}, panel, 100.0);
+  EXPECT_EQ(choice.index, 1);
+  EXPECT_EQ(choice.source, PresserSource::Gesture);
+
+  // Half a second before counts, three quarters of a second before does not.
+  PresserCandidate edge;
+  edge.head = QarVector3{0.0f, 1.6f, 1.0f};
+  edge.last_gesture_s = 99.5;
+  EXPECT_EQ(choose_presser({edge}, panel, 100.0).source, PresserSource::Gesture);
+  edge.last_gesture_s = 99.25;
+  EXPECT_NE(choose_presser({edge}, panel, 100.0).source, PresserSource::Gesture);
+  // A gesture after the event is no gesture before it.
+  edge.last_gesture_s = 100.25;
+  EXPECT_NE(choose_presser({edge}, panel, 100.0).source, PresserSource::Gesture);
+}
+
+TEST(ChoosePresser, WithoutAGestureTheGazeThatPointsAtThePanelWinsThenTheNearestHead)
+{
+  const QarVector3 panel{0.0f, 1.5f, -1.0f};
+  PresserCandidate near_head;
+  near_head.head = QarVector3{0.5f, 1.6f, -0.5f};
+  near_head.gaze = QarVector3{1.0f, 0.0f, 0.0f};      // looks away
+  PresserCandidate looking;
+  looking.head = QarVector3{0.0f, 1.6f, 2.0f};
+  looking.gaze = QarVector3{0.0f, -0.03f, -1.0f};     // at the panel
+  PresserCandidate glancing;
+  glancing.head = QarVector3{0.0f, 1.6f, 3.0f};
+  glancing.gaze = QarVector3{0.5f, 0.0f, -1.0f};      // 26 degrees off, inside the limit
+  auto choice = choose_presser({near_head, glancing, looking}, panel, 50.0);
+  EXPECT_EQ(choice.index, 2) << "the smallest angle";
+  EXPECT_EQ(choice.source, PresserSource::Gaze);
+  choice = choose_presser({near_head, glancing}, panel, 50.0);
+  EXPECT_EQ(choice.index, 1);
+  EXPECT_EQ(choice.source, PresserSource::Gaze);
+
+  glancing.gaze = QarVector3{1.0f, 0.0f, -1.0f};      // 45 degrees off: outside
+  choice = choose_presser({near_head, glancing}, panel, 50.0);
+  EXPECT_EQ(choice.index, 0) << "the nearest head";
+  EXPECT_EQ(choice.source, PresserSource::Nearest);
+
+  // No gaze known at all.
+  near_head.gaze.reset();
+  glancing.gaze.reset();
+  choice = choose_presser({glancing, near_head}, panel, 50.0);
+  EXPECT_EQ(choice.index, 1);
+  EXPECT_EQ(choice.source, PresserSource::Nearest);
+}
+
+TEST(ChoosePresser, NobodyAndNonFiniteHeadsGiveNoChoice)
+{
+  const QarVector3 panel{0.0f, 1.5f, -1.0f};
+  EXPECT_EQ(choose_presser({}, panel, 1.0).index, -1);
+  EXPECT_EQ(choose_presser({}, panel, 1.0).source, PresserSource::None);
+  PresserCandidate broken;
+  broken.head = QarVector3{std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f};
+  broken.last_gesture_s = 1.0;
+  EXPECT_EQ(choose_presser({broken}, panel, 1.0).index, -1);
+  PresserCandidate fine;
+  fine.head = QarVector3{0.0f, 1.6f, 1.0f};
+  EXPECT_EQ(choose_presser({broken, fine}, panel, 1.0).index, 1);
+  EXPECT_EQ(choose_presser({fine}, QarVector3{std::numeric_limits<float>::infinity(), 0.0f, 0.0f},
+    1.0).index, -1);
+  EXPECT_STREQ(to_string(PresserSource::Gesture), "gesture");
+  EXPECT_STREQ(to_string(PresserSource::Gaze), "gaze");
+  EXPECT_STREQ(to_string(PresserSource::Nearest), "nearest");
+  EXPECT_STREQ(to_string(PresserSource::None), "none");
 }

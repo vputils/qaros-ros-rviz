@@ -247,6 +247,12 @@ bool add_scalar(
   }
   const std::string id = c.id(widget_suffix(section, relative));
 
+  // A writable section holds no text field and no typed number: a bool is a switch and a number
+  // a slider. A string has no control; the write rule only lets a type through whose strings
+  // stay empty.
+  if (section.writable && qar_ui_model::is_string(field->kind)) {
+    return false;
+  }
   Widget widget = [&]() {
       if (!section.writable) {
         return widgets::value(id, binding, label);
@@ -254,16 +260,7 @@ bool add_scalar(
       if (qar_ui_model::is_boolean(field->kind)) {
         return widgets::toggle(id, binding, label);
       }
-      if (qar_ui_model::is_string(field->kind)) {
-        Widget text = widgets::text_input(id, binding, label);
-        if (field->string_upper_bound != 0) {
-          text.max_length = field->string_upper_bound;
-        }
-        return text;
-      }
-      Widget number = widgets::number(id, binding, label);
-      number.integer = qar_ui_model::is_integer(field->kind);
-      return number;
+      return keyboard_free_number_widget(id, binding, label, keyboard_free_number_spec(*field));
     }();
 
   if (!unit.empty()) {
@@ -274,16 +271,35 @@ bool add_scalar(
   if (precision) {
     widget.with_precision(*precision);
   }
-  if (field->min && field->max) {
-    widget.with_range(*field->min, *field->max);
-  }
-  if (field->step) {
-    widget.with_step(*field->step);
-  }
-  if (section.writable) {
+  if (!section.writable) {
+    if (field->min && field->max) {
+      widget.with_range(*field->min, *field->max);
+    }
+    if (field->step) {
+      widget.with_step(*field->step);
+    }
+  } else {
     widget.with_editable(true).with_action(ar_actions::kSetField);
   }
   parent.add(std::move(widget));
+  return true;
+}
+
+/// A writable number of a fixed range: a slider with - and + buttons, no field.
+bool add_spec_slider(
+  Widget & parent, const Ctx & c, const SectionRef & section, const std::string & relative,
+  const std::string & label, const NumberSpec & spec, const std::string & unit)
+{
+  const std::string binding = bind(section, relative);
+  if (numeric_at(c, binding) == nullptr) {
+    return false;
+  }
+  Widget slider = keyboard_free_number_widget(
+    c.id(widget_suffix(section, relative)), binding, label, spec);
+  if (!unit.empty()) {
+    slider.with_unit(unit);
+  }
+  parent.add(std::move(slider));
   return true;
 }
 
@@ -327,9 +343,11 @@ bool add_gauge(
   return true;
 }
 
+/// A chart under a caret header that folds it: open at first, or closed when @p closed. The
+/// chart leaves its title to the header.
 bool add_chart(
   Widget & parent, const Ctx & c, const SectionRef & section, const std::string & relative,
-  const std::string & label, const std::string & unit = {})
+  const std::string & label, const std::string & unit = {}, bool closed = false)
 {
   const std::string binding = bind(section, relative);
   if (numeric_at(c, binding) == nullptr) {
@@ -337,16 +355,23 @@ bool add_chart(
   }
   Widget chart =
     widgets::time_series(c.id(widget_suffix(section, relative) + "-chart"), binding, label);
+  chart.with_compact(true);
   if (!unit.empty()) {
     chart.with_unit(unit);
   }
-  parent.add(std::move(chart));
+  Widget fold = widgets::column(c.id(widget_suffix(section, relative) + "-fold"));
+  fold.with_label(label).with_collapse(closed ? "closed" : "open");
+  fold.add(std::move(chart));
+  parent.add(std::move(fold));
   return true;
 }
 
+/// A vector. Writable: one slider per component, over the range of @p spec (the range of a
+/// Float64 when none is given), and no field.
 bool add_vector3(
   Widget & parent, const Ctx & c, const SectionRef & section, const std::string & relative,
-  const std::string & label, const std::string & unit = {}, const std::string & help = {})
+  const std::string & label, const std::string & unit = {}, const std::string & help = {},
+  const NumberSpec * spec = nullptr)
 {
   const std::string binding = bind(section, relative);
   if (message_at(c, binding, {"x", "y", "z"}) == nullptr) {
@@ -360,7 +385,11 @@ bool add_vector3(
     vector.with_description(help);
   }
   if (section.writable) {
+    const NumberSpec range =
+      spec != nullptr ? *spec : keyboard_free_number_spec(FieldKind::Float64);
     vector.with_editable(true).with_action(ar_actions::kSetField);
+    vector.with_typed_entry(false).with_slider_components(true);
+    vector.with_range(range.min, range.max).with_step(range.step).with_precision(range.precision);
   } else {
     vector.with_editable(false);
   }
@@ -378,12 +407,13 @@ bool add_quaternion(
   }
   Widget quaternion = widgets::quaternion(c.id(widget_suffix(section, relative)), binding, label);
   // Both: the raw x/y/z/w AND roll/pitch/yaw in degrees. The page runtime
-  // converts in both directions, so an operator sets an orientation by typing
-  // a yaw, never by typing a quaternion.
+  // converts in both directions, so an operator sets an orientation by moving a
+  // yaw slider, never by typing a quaternion.
   quaternion.quaternion_display = qar_ui_model::QuaternionDisplay::Both;
   quaternion.with_description("Roll / pitch / yaw in degrees");
   if (section.writable) {
     quaternion.with_editable(true).with_action(ar_actions::kSetField);
+    quaternion.with_typed_entry(false).with_slider_components(true).with_step(kSpecAngleDeg.step);
   } else {
     quaternion.with_editable(false);
   }
@@ -409,7 +439,7 @@ bool add_slider(
   Widget slider =
     widgets::slider(c.id(widget_suffix(section, relative)), binding, label, min, max);
   slider.with_step(field->step ? *field->step : step).with_unit(unit).with_precision(2);
-  slider.with_editable(true).with_action(ar_actions::kSetField);
+  slider.with_typed_entry(false).with_editable(true).with_action(ar_actions::kSetField);
   parent.add(std::move(slider));
   return true;
 }
@@ -464,16 +494,40 @@ bool add_note(Widget & parent, const Ctx & c, const std::string & suffix, const 
 /// docs/ARCHITECTURE.md, "AR tools pipeline"). Liveness is instead carried by
 /// the page's own connection pill and by every StatusLight, which the runtime
 /// renders `stale` the moment its value goes null.
-bool add_header(Widget & parent, const Ctx & c, const SectionRef & section)
+///
+/// In a writable section the frame is chosen from the list of the document's `options.frames`
+/// (a picker, no keyboard). The header is looked for at @p prefixes in turn: a goal may carry a
+/// stamped pose instead of a header of its own.
+bool add_header(
+  Widget & parent, const Ctx & c, const SectionRef & section,
+  const std::vector<const char *> & prefixes = {"header", "pose.header", "goal.header"},
+  const char * role = "header")
 {
-  Widget row = widgets::row(c.id(synthetic_suffix(section, "header")));
+  Widget row = widgets::row(c.id(synthetic_suffix(section, role)));
   // `frame_id` is the one part of a header an operator legitimately sets, so it
-  // follows the section's writability. The STAMP does not: a hand-typed epoch
-  // second is not a thing anyone wants in mid-air, and a staged 0 is what most
-  // of the stack already reads as "now". So it is shown only where it means
-  // something — on the message that arrived.
-  bool any = add_scalar(row, c, section, "header.frame_id", "Frame");
-  if (!section.writable) {
+  // follows the section's writability. The STAMP does not: it is set by the
+  // plugin when the message is sent, and a hand-set epoch second is not a thing
+  // anyone wants in mid-air. So it is shown only where it means something -
+  // on the message that arrived.
+  bool any = false;
+  if (section.writable) {
+    for (const char * prefix : prefixes) {
+      const std::string relative = std::string(prefix) + ".frame_id";
+      const FieldDescription * field = scalar_at(c, bind(section, relative));
+      if (field == nullptr || !qar_ui_model::is_string(field->kind)) {
+        continue;
+      }
+      const std::string options = std::string(ar_doc::kOptions) + "." + ar_doc::kFrames;
+      Widget picker = widgets::list_picker(
+        c.id(widget_suffix(section, relative)), bind(section, relative), "Frame", options);
+      picker.with_empty_text("No frames yet").with_unlisted_text("(not in TF)");
+      picker.with_action(ar_actions::kSetField);
+      row.add(std::move(picker));
+      any = true;
+      break;
+    }
+  } else {
+    any = add_scalar(row, c, section, "header.frame_id", "Frame");
     any = add_scalar(row, c, section, "header.stamp.sec", "Stamp", "s", 0) || any;
   }
   if (any) {
@@ -539,7 +593,7 @@ const std::vector<const char *> & position_candidates()
 {
   static const std::vector<const char *> kPaths = {
     "position", "translation", "point", "pose.position", "transform.translation",
-    "pose.pose.position", "current_pose.pose.position", ""};
+    "pose.pose.position", "goal.pose.position", "current_pose.pose.position", ""};
   return kPaths;
 }
 
@@ -547,7 +601,7 @@ const std::vector<const char *> & orientation_candidates()
 {
   static const std::vector<const char *> kPaths = {
     "orientation", "rotation", "quaternion", "pose.orientation", "transform.rotation",
-    "pose.pose.orientation", "current_pose.pose.orientation", ""};
+    "pose.pose.orientation", "goal.pose.orientation", "current_pose.pose.orientation", ""};
   return kPaths;
 }
 
@@ -596,7 +650,17 @@ bool sectioned(const Ctx & c, Widget & root, SectionLayout layout)
       continue;
     }
     Widget widget = widgets::section(c.id(section.key), section.title);
-    const bool filled = layout(c, section, widget);
+    bool filled = layout(c, section, widget);
+    if (section.writable && !filled) {
+      // A request that carries nothing (Empty, Trigger) is a button alone; the page stands.
+      const FieldDescription * field = c.doc->find_field(section.key);
+      if (field != nullptr && field->message && is_placeholder_message(*field->message)) {
+        add_note(
+          widget, c, synthetic_suffix(section, "none"),
+          "No fields: the message itself is the event.");
+        filled = true;
+      }
+    }
     if (section.writable) {
       add_submit(widget, c);
     }
@@ -610,8 +674,25 @@ bool sectioned(const Ctx & c, Widget & root, SectionLayout layout)
 
 // --- 1. Pose, orientation and transforms ------------------------------------
 
+/// `geometry_msgs/msg/Pose2D`: x and y in metres, theta in radians.
+bool pose2d_section(const Ctx & c, const SectionRef & section, Widget & out)
+{
+  constexpr NumberSpec kSpecTheta{-3.14, 3.14, 0.05, false, 2};
+  if (!section.writable) {
+    bool any = add_scalar(out, c, section, "x", "X", "m", 2);
+    any = add_scalar(out, c, section, "y", "Y", "m", 2) || any;
+    return add_scalar(out, c, section, "theta", "Theta", "rad", 2) || any;
+  }
+  bool any = add_spec_slider(out, c, section, "x", "X", kSpecPosition, "m");
+  any = add_spec_slider(out, c, section, "y", "Y", kSpecPosition, "m") || any;
+  return add_spec_slider(out, c, section, "theta", "Theta", kSpecTheta, "rad") || any;
+}
+
 bool pose_section(const Ctx & c, const SectionRef & section, Widget & out)
 {
+  if (message_at(c, bind(section, ""), {"x", "y", "theta"}) != nullptr) {
+    return pose2d_section(c, section, out);
+  }
   bool any = add_header(out, c, section);
   any = add_scalar(out, c, section, "child_frame_id", "Child frame") || any;
 
@@ -620,13 +701,14 @@ bool pose_section(const Ctx & c, const SectionRef & section, Widget & out)
     first_message(c, section, position_candidates(), {"x", "y", "z"}, /*reject_quaternion=*/true);
 
   if (position && (!orientation || *position != *orientation)) {
-    any = add_vector3(out, c, section, *position, "Position", "m") || any;
+    any = add_vector3(out, c, section, *position, "Position", "m", {}, &kSpecPosition) || any;
   }
   if (orientation) {
     any = add_quaternion(out, c, section, *orientation, "Orientation") || any;
   }
+  // The covariance of a command is set by the plugin, not by the person.
   for (const char * covariance : {"covariance", "pose.covariance"}) {
-    if (add_inspector(out, c, section, covariance, "Covariance (6x6)")) {
+    if (!section.writable && add_inspector(out, c, section, covariance, "Covariance (6x6)")) {
       any = true;
       break;
     }
@@ -650,6 +732,7 @@ bool twist_section(const Ctx & c, const SectionRef & section, Widget & out)
     any = add_vector3(out, c, section, join(*prefix, "angular"), "Angular velocity", "rad/s") || any;
     any = add_chart(out, c, section, join(*prefix, "linear.x"), "Forward speed", "m/s") || any;
     any = add_chart(out, c, section, join(*prefix, "angular.z"), "Yaw rate", "rad/s") || any;
+    any = add_chart(out, c, section, join(*prefix, "linear.y"), "Strafe speed", "m/s", true) || any;
     return any;
   }
 
@@ -678,7 +761,81 @@ bool twist_section(const Ctx & c, const SectionRef & section, Widget & out)
   return any;
 }
 
-bool twist_layout(const Ctx & c, Widget & root) { return sectioned(c, root, &twist_section); }
+/// One direction button of the jog pad: a glyph over a short word, two touch targets high. The
+/// payload is its own direction word, which is all the router lets it send.
+Widget jog_button(const Ctx & c, const char * direction, const char * label, const char * icon)
+{
+  std::string id = std::string("jog-") + direction;
+  std::replace(id.begin(), id.end(), '_', '-');
+  return widgets::button(c.id(id), label, ar_actions::kJog)
+         .with_payload(UiValue(std::string(direction)))
+         .with_icon(icon)
+         .with_compact(true);
+}
+
+/// The Drive section of a velocity page: the speed chips and the 3 x 3 pad (curve left, forward,
+/// curve right over turn left, STOP, turn right over strafe left, back, strafe right). A curve is
+/// forward while turning gently; there are no other diagonals.
+Widget drive_section(const Ctx & c)
+{
+  Widget drive = widgets::section(c.id("drive"), "Drive");
+
+  std::vector<qar_ui_model::ChoiceOption> speeds;
+  for (const JogSpeed & speed : c.request->jog.speeds) {
+    speeds.push_back({speed.label, UiValue(speed.name)});
+  }
+  Widget chips = widgets::choice(
+    c.id("jog-speed"), std::string(ar_doc::kOptions) + "." + ar_doc::kJogSpeed, "Speed",
+    std::move(speeds));
+  chips.with_editable(true).with_action(ar_actions::kSetField).with_compact(true);
+  drive.add(std::move(chips));
+
+  Widget pad = widgets::column(c.id("jog-pad"));
+  pad.with_tone("pad");
+  const auto row = [&](const char * name, std::vector<Widget> cells) {
+      Widget line = widgets::row(c.id(std::string("jog-row-") + name));
+      line.with_cols(3);
+      for (Widget & cell : cells) {
+        line.add(std::move(cell));
+      }
+      return line;
+    };
+  Widget stop = widgets::button(c.id("jog-stop"), "STOP", ar_actions::kPublish);
+  stop.with_compact(true);
+  const SectionRef draft{ar_doc::kDraft, true, "Command"};
+  if (const auto zero = zeroed_section(c, draft)) {
+    stop.with_payload(*zero);
+  }
+
+  std::vector<Widget> top;
+  top.push_back(jog_button(c, ar_jog::kCurveLeft, "Curve left", "curve-left"));
+  top.push_back(jog_button(c, ar_jog::kForward, "Forward", "up"));
+  top.push_back(jog_button(c, ar_jog::kCurveRight, "Curve right", "curve-right"));
+  std::vector<Widget> middle;
+  middle.push_back(jog_button(c, ar_jog::kTurnLeft, "Turn left", "turn-left"));
+  middle.push_back(std::move(stop));
+  middle.push_back(jog_button(c, ar_jog::kTurnRight, "Turn right", "turn-right"));
+  std::vector<Widget> bottom;
+  bottom.push_back(jog_button(c, ar_jog::kStrafeLeft, "Strafe left", "left"));
+  bottom.push_back(jog_button(c, ar_jog::kBack, "Back", "down"));
+  bottom.push_back(jog_button(c, ar_jog::kStrafeRight, "Strafe right", "right"));
+  pad.add(row("top", std::move(top)));
+  pad.add(row("middle", std::move(middle)));
+  pad.add(row("bottom", std::move(bottom)));
+  drive.add(std::move(pad));
+  return drive;
+}
+
+bool twist_layout(const Ctx & c, Widget & root)
+{
+  const bool laid_out = sectioned(c, root, &twist_section);
+  // The Drive section stands above Live and Command (the page switch, put in front of it by the
+  // generator, stands above all of them).
+  if (laid_out && !c.request->jog.empty()) {
+    root.children.insert(root.children.begin(), drive_section(c));
+  }
+  return laid_out;
+}
 
 // --- 3. Battery -------------------------------------------------------------
 
@@ -870,10 +1027,32 @@ bool path_section(const Ctx & c, const SectionRef & section, Widget & out)
 
 bool path_layout(const Ctx & c, Widget & root) { return sectioned(c, root, &path_section); }
 
+/// The optional start pose of a path request, shown while "use start" is on.
+bool nav_start_group(const Ctx & c, const SectionRef & section, Widget & out)
+{
+  if (!add_scalar(out, c, section, "use_start", "Use a start pose")) {
+    return false;
+  }
+  Widget start = widgets::column(c.id(synthetic_suffix(section, "start")));
+  start.with_visible_binding(bind(section, "use_start"));
+  bool any = add_header(start, c, section, {"start.header"}, "start-header");
+  any = add_vector3(
+    start, c, section, "start.pose.position", "Start position", "m", {}, &kSpecPosition) || any;
+  any = add_quaternion(start, c, section, "start.pose.orientation", "Start orientation") || any;
+  if (any) {
+    out.add(std::move(start));
+  }
+  return any;
+}
+
 bool nav_goal_section(const Ctx & c, const SectionRef & section, Widget & out)
 {
   bool any = pose_section(c, section, out);
-  any = add_scalar(out, c, section, "behavior_tree", "Behavior tree") || any;
+  if (section.writable) {
+    // No text field: the behavior tree and the planner stay empty, which the servers take as
+    // their default.
+    return nav_start_group(c, section, out) || any;
+  }
   any = add_scalar(out, c, section, "distance_remaining", "Distance remaining", "m", 2) || any;
   any = add_scalar(out, c, section, "navigation_time.sec", "Elapsed", "s", 0) || any;
   any = add_scalar(out, c, section, "estimated_time_remaining.sec", "ETA", "s", 0) || any;
@@ -930,6 +1109,27 @@ bool std_msgs_layout(const Ctx & c, Widget & root)
 {
   return sectioned(c, root, &std_msgs_section);
 }
+
+/// `std_msgs/msg/ColorRGBA`: four fractions, shown as values and set by sliders.
+bool color_section(const Ctx & c, const SectionRef & section, Widget & out)
+{
+  struct Channel
+  {
+    const char * member;
+    const char * label;
+  };
+  bool any = false;
+  for (const Channel & channel : {Channel{"r", "Red"}, Channel{"g", "Green"},
+      Channel{"b", "Blue"}, Channel{"a", "Alpha"}})
+  {
+    any = (section.writable ?
+      add_spec_slider(out, c, section, channel.member, channel.label, kSpecFraction, {}) :
+      add_scalar(out, c, section, channel.member, channel.label, {}, 2)) || any;
+  }
+  return any;
+}
+
+bool color_layout(const Ctx & c, Widget & root) { return sectioned(c, root, &color_section); }
 
 /// How many joints get their own aligned row. `JointState` is four PARALLEL
 /// arrays, not an array of structs, so a table cannot line them up — indexed
@@ -1158,6 +1358,19 @@ bool navsat_layout(const Ctx & c, Widget & root) { return sectioned(c, root, &na
 
 using LayoutFn = bool (*)(const Ctx &, Widget &);
 
+/// The speeds of the jog pad of a velocity page. Every value lies inside the range of the
+/// matching slider of the Command section (forward 0.5 m/s, strafe 0.25 m/s, turn 1.0 rad/s).
+JogTable velocity_jog_table()
+{
+  JogTable table;
+  table.default_speed = "slow";
+  table.speeds = {
+    {"slow", "Slow", 0.10, 0.05, 0.30},
+    {"normal", "Normal", 0.25, 0.15, 0.60},
+    {"fast", "Fast", 0.50, 0.25, 1.00}};
+  return table;
+}
+
 class SemanticPanelTemplate : public IPanelTemplate
 {
 public:
@@ -1175,6 +1388,32 @@ public:
       }
     }
     return 0;
+  }
+
+  std::string auto_send_label(const PanelGenerationRequest & request) const override
+  {
+    // Only a page that can send has a message to send by itself.
+    return request.entity.kind == RosEntityKind::Topic && request.writable
+           ? info_->auto_send_label : std::string();
+  }
+
+  JogTable jog_table(const PanelGenerationRequest & request) const override
+  {
+    // Only a writable Twist or TwistStamped has a pad: the messages whose draft the jog buttons
+    // can fill with a single axis. A covariance message has none.
+    if (request.entity.kind != RosEntityKind::Topic || !request.writable || info_->jog.empty()) {
+      return {};
+    }
+    const std::string canonical = qar_ui_model::normalize_type_name(request.entity.type_name);
+    JogTable table = info_->jog;
+    if (canonical == "geometry_msgs/msg/Twist") {
+      table.prefix.clear();
+    } else if (canonical == "geometry_msgs/msg/TwistStamped") {
+      table.prefix = "twist";
+    } else {
+      return {};
+    }
+    return table;
   }
 
   bool build(
@@ -1208,6 +1447,17 @@ public:
     out_model = UiModel{};
     out_model.root = std::move(root);
     out_model.initial_data = qar_ui_model::make_default_value(schema);
+    if (!request.jog.empty()) {
+      // The page starts on the default speed, so a chip is lit from the first paint.
+      qar_ui_model::FieldPath path;
+      std::string path_error;
+      if (qar_ui_model::FieldPath::parse(
+          std::string(ar_doc::kOptions) + "." + ar_doc::kJogSpeed, path, path_error))
+      {
+        qar_ui_model::set_path(
+          out_model.initial_data, path, UiValue(request.jog.default_speed), path_error);
+      }
+    }
 
     UiValue metadata = UiValue::object();
     metadata.set("entity_kind", UiValue(std::string(to_string(request.entity.kind))));
@@ -1242,7 +1492,9 @@ const std::vector<CatalogEntry> & catalog()
         "geometry_msgs/msg/PoseWithCovariance", "geometry_msgs/msg/PoseWithCovarianceStamped",
         "geometry_msgs/msg/Point", "geometry_msgs/msg/Point32", "geometry_msgs/msg/Quaternion",
         "geometry_msgs/msg/QuaternionStamped", "geometry_msgs/msg/PointStamped",
-        "geometry_msgs/msg/Transform", "geometry_msgs/msg/TransformStamped"},
+        "geometry_msgs/msg/Transform", "geometry_msgs/msg/TransformStamped",
+        "geometry_msgs/msg/Pose2D", "geometry_msgs/msg/Vector3",
+        "geometry_msgs/msg/Vector3Stamped"},
       kSemanticScore,
       "Position as x/y/z, orientation as roll/pitch/yaw AND quaternion, frame and stamp."},
       &pose_layout},
@@ -1251,7 +1503,9 @@ const std::vector<CatalogEntry> & catalog()
         "geometry_msgs/msg/TwistWithCovariance",
         "geometry_msgs/msg/TwistWithCovarianceStamped"},
       kSemanticScore,
-      "Forward/strafe/turn sliders and a one-press STOP; charts when read-only."},
+      "Forward/strafe/turn sliders and a one-press STOP; charts when read-only.",
+      "Stop when this page goes away",
+      velocity_jog_table()},
       &twist_layout},
     {{"battery",
       {"sensor_msgs/msg/BatteryState"},
@@ -1293,6 +1547,11 @@ const std::vector<CatalogEntry> & catalog()
       kSemanticScore,
       "One value, big: a light for a bool, a chart for a number."},
       &std_msgs_layout},
+    {{"color",
+      {"std_msgs/msg/ColorRGBA"},
+      kSemanticScore,
+      "Red, green, blue and alpha as values; four sliders to set them."},
+      &color_layout},
     {{"joint-state",
       {"sensor_msgs/msg/JointState"},
       kSemanticScore,

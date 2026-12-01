@@ -1,14 +1,14 @@
 // Copyright 2026 QuaternAR
 // SPDX-License-Identifier: MIT
 //
-// A control event of the AR control page -> the command it means. The frame comes from a
-// browser in a headset, so every refusal is tested as carefully as every success. Pure C++17:
-// no session, no ROS graph, no Qt.
+// The router of the AR control page: a control frame from a browser in a headset becomes a
+// command, or a refusal with its reason. Nothing in the frame is trusted.
 
 #include "qar_rviz_streaming/ar_control_panel_router.hpp"
 
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -21,444 +21,715 @@ using qar_rviz_streaming::ArCopySize;
 using qar_rviz_streaming::ArPickMode;
 using qar_rviz_streaming::ControlPanelCommandKind;
 using qar_rviz_streaming::ControlPanelRouting;
+using qar_rviz_streaming::ControlTab;
 using qar_rviz_streaming::route_control_panel_event;
-using qar_ui_model::ControlBody;
+using qar_rviz_streaming::ToolView;
+using qar_rviz_streaming::TopicsFilter;
 using qar_ui_model::UiValue;
 namespace ac = qar_rviz_streaming::ar_control;
+using Kind = ControlPanelCommandKind;
 
-ControlBody event(const std::string & widget, const std::string & action, UiValue value = {})
+ControlPanelRouting route(
+  const std::string & control, const std::string & action, UiValue value = UiValue())
 {
-  ControlBody body;
-  body.control = widget;
+  qar_ui_model::ControlBody body;
+  body.control = control;
   body.action = action;
   body.value = std::move(value);
-  return body;
+  return route_control_panel_event(body);
+}
+
+void expect_refused(const ControlPanelRouting & routing, const std::string & fragment)
+{
+  EXPECT_FALSE(routing.ok);
+  EXPECT_NE(routing.error.find(fragment), std::string::npos)
+    << "'" << routing.error << "' does not say '" << fragment << "'";
+  EXPECT_EQ(routing.command.kind, Kind::None);
 }
 
 }  // namespace
 
-TEST(ArControlPanelRouter, PickModeValues)
+TEST(ArControlPanelRouter, TheTabChoiceGivesSetTabWithItsWord)
 {
-  struct Case
+  const struct
   {
     const char * word;
-    ArPickMode mode;
-  };
-  for (const Case & c : {Case{"off", ArPickMode::Off}, Case{"point", ArPickMode::Point},
-      Case{"nav_goal", ArPickMode::NavGoal}})
-  {
-    const ControlPanelRouting routing = route_control_panel_event(
-      event(ac::kIdPickMode, ac::kActionPickMode, UiValue(c.word)));
-    ASSERT_TRUE(routing.ok) << c.word << ": " << routing.error;
-    EXPECT_TRUE(routing.error.empty());
-    EXPECT_EQ(routing.command.kind, ControlPanelCommandKind::SetPickMode);
-    EXPECT_EQ(routing.command.pick_mode, c.mode) << c.word;
-    EXPECT_STREQ(qar_rviz_streaming::to_string(c.mode), c.word);
-    ArPickMode parsed = ArPickMode::Off;
-    ASSERT_TRUE(qar_rviz_streaming::ar_pick_mode_from_string(c.word, parsed));
-    EXPECT_EQ(parsed, c.mode);
+    ControlTab tab;
+  } cases[] = {{"panels", ControlTab::Panels}, {"tools", ControlTab::Tools},
+    {"topics", ControlTab::Topics}};
+  for (const auto & c : cases) {
+    const ControlPanelRouting r = route("cp_tabs", ac::kActionTab, UiValue(c.word));
+    ASSERT_TRUE(r.ok) << c.word << ": " << r.error;
+    EXPECT_EQ(r.command.kind, Kind::SetTab);
+    EXPECT_EQ(r.command.tab, c.tab);
   }
-  // A frame that names no action is read as the widget's own.
-  const ControlPanelRouting bare = route_control_panel_event(
-    event(ac::kIdPickMode, "", UiValue("point")));
-  ASSERT_TRUE(bare.ok) << bare.error;
-  EXPECT_EQ(bare.command.pick_mode, ArPickMode::Point);
-  // The ids and the action ids are the contract with the page.
-  EXPECT_STREQ(ac::kIdPickMode, "cp_pick_mode");
-  EXPECT_STREQ(ac::kActionPickMode, "cp.pick.mode");
+  expect_refused(route("cp_tabs", ac::kActionTab, UiValue("Panels")), "not a tab: 'Panels'");
+  expect_refused(route("cp_tabs", ac::kActionTab, UiValue(1)), "not a tab: '1'");
+  expect_refused(route("cp_tabs", ac::kActionTab), "not a tab: 'null'");
+  EXPECT_TRUE(route("cp_tabs", "", UiValue("tools")).ok)
+    << "no action named reads as the declared one";
 }
 
-TEST(ArControlPanelRouter, PickModeRefusesOtherModes)
+TEST(ArControlPanelRouter, ThePagerButtonsGivePageStepAndAFrameCannotSwapTheirDirections)
 {
-  // "other" is what the page shows when the desktop armed a mode of its own; the page cannot
-  // send it, and neither can it arm the modes that only the desktop offers.
-  for (const char * word : {"other", "initial_pose", "area", "Point", "POINT", "nav goal", " point",
-      "point ", "", "navgoal", "0"})
-  {
-    const ControlPanelRouting routing = route_control_panel_event(
-      event(ac::kIdPickMode, ac::kActionPickMode, UiValue(word)));
-    EXPECT_FALSE(routing.ok) << word;
-    EXPECT_EQ(routing.error, std::string("not a pick mode: '") + word + "'");
-    EXPECT_EQ(routing.command.kind, ControlPanelCommandKind::None);
-    ArPickMode untouched = ArPickMode::NavGoal;
-    EXPECT_FALSE(qar_rviz_streaming::ar_pick_mode_from_string(word, untouched)) << word;
-    EXPECT_EQ(untouched, ArPickMode::NavGoal);
-  }
-  // A value that is no string at all.
-  EXPECT_EQ(
-    route_control_panel_event(event(ac::kIdPickMode, ac::kActionPickMode, UiValue())).error,
-    "not a pick mode: 'null'");
-  EXPECT_EQ(
-    route_control_panel_event(event(ac::kIdPickMode, ac::kActionPickMode, UiValue(true))).error,
-    "not a pick mode: 'true'");
-  EXPECT_EQ(
-    route_control_panel_event(event(ac::kIdPickMode, ac::kActionPickMode, UiValue(1))).error,
-    "not a pick mode: '1'");
-  EXPECT_EQ(
-    route_control_panel_event(event(ac::kIdPickMode, ac::kActionPickMode, UiValue(1.5))).error,
-    "not a pick mode: 'a number'");
-  EXPECT_EQ(
-    route_control_panel_event(event(ac::kIdPickMode, ac::kActionPickMode, UiValue::array())).error,
-    "not a pick mode: 'an array'");
-  EXPECT_EQ(
-    route_control_panel_event(event(ac::kIdPickMode, ac::kActionPickMode, UiValue::object())).error,
-    "not a pick mode: 'an object'");
-  // What is echoed is printable and short.
-  const std::string odd = std::string("a\nb\xff") + std::string(100, 'z');
-  const ControlPanelRouting long_value = route_control_panel_event(
-    event(ac::kIdPickMode, ac::kActionPickMode, UiValue(odd)));
-  EXPECT_FALSE(long_value.ok);
-  EXPECT_EQ(long_value.error.compare(0, 24, "not a pick mode: 'a?b?zz"), 0);
-  EXPECT_EQ(long_value.error.find('\n'), std::string::npos);
-  EXPECT_LT(long_value.error.size(), 80u);
+  const ControlPanelRouting prev = route("cp_page_prev", ac::kActionPage, UiValue("prev"));
+  ASSERT_TRUE(prev.ok) << prev.error;
+  EXPECT_EQ(prev.command.kind, Kind::PageStep);
+  EXPECT_EQ(prev.command.page_step, -1);
+  const ControlPanelRouting next = route("cp_page_next", ac::kActionPage, UiValue("next"));
+  ASSERT_TRUE(next.ok) << next.error;
+  EXPECT_EQ(next.command.page_step, 1);
+  expect_refused(route("cp_page_prev", ac::kActionPage, UiValue("next")), "not a page step");
+  expect_refused(route("cp_page_next", ac::kActionPage, UiValue("prev")), "not a page step");
+  expect_refused(route("cp_page_next", ac::kActionPage, UiValue("up")), "not a page step: 'up'");
+  expect_refused(route("cp_page_next", ac::kActionPage), "not a page step: 'null'");
+  expect_refused(route("cp_page_text", ac::kActionPage, UiValue("next")), "has no action");
 }
 
-TEST(ArControlPanelRouter, ConfirmAndCancel)
+TEST(ArControlPanelRouter, AToolButtonGivesOpenToolWithItsSlot)
 {
-  const ControlPanelRouting confirm = route_control_panel_event(
-    event(ac::kIdPickConfirm, ac::kActionPickConfirm));
+  for (std::size_t slot : {0u, 1u, 7u, 11u}) {
+    const ControlPanelRouting r = route("cp_tool_" + std::to_string(slot), ac::kActionToolOpen);
+    ASSERT_TRUE(r.ok) << slot << ": " << r.error;
+    EXPECT_EQ(r.command.kind, Kind::OpenTool);
+    EXPECT_EQ(r.command.slot, slot);
+  }
+  expect_refused(route("cp_tool_12", ac::kActionToolOpen), "unknown control 'cp_tool_12'");
+  expect_refused(route("cp_tool_007", ac::kActionToolOpen), "unknown control");
+  expect_refused(route("cp_tool_-1", ac::kActionToolOpen), "unknown control");
+  expect_refused(route("cp_tool_name", ac::kActionToolOpen), "has no action");
+  EXPECT_FALSE(qar_rviz_streaming::control_command_is_deferred(Kind::OpenTool));
+}
+
+TEST(ArControlPanelRouter, TheBackButtonOfAToolGivesToolBack)
+{
+  const ControlPanelRouting r = route("cp_tool_back", ac::kActionToolBack);
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_EQ(r.command.kind, Kind::ToolBack);
+  expect_refused(route("cp_tool_back", ac::kActionToolOpen), "declares action 'cp.tool.back'");
+}
+
+TEST(ArControlPanelRouter, BothViewChoicesOfAToolGiveSetToolViewWithTheWord)
+{
+  for (const char * id : {"cp_tool_view3", "cp_tool_view2"}) {
+    for (const auto & pair : std::vector<std::pair<const char *, ToolView>>{
+        {"controls", ToolView::Controls}, {"text", ToolView::Text},
+        {"animation", ToolView::Animation}})
+    {
+      const ControlPanelRouting r = route(id, ac::kActionToolView, UiValue(pair.first));
+      ASSERT_TRUE(r.ok) << id << " " << pair.first << ": " << r.error;
+      EXPECT_EQ(r.command.kind, Kind::SetToolView);
+      EXPECT_EQ(r.command.tool_view, pair.second);
+    }
+    expect_refused(route(id, ac::kActionToolView, UiValue("video")), "not a tool view: 'video'");
+    expect_refused(route(id, ac::kActionToolView, UiValue(true)), "not a tool view: 'true'");
+  }
+}
+
+TEST(ArControlPanelRouter, ArmingTheOpenToolGivesArmToolWithOnOrOff)
+{
+  const ControlPanelRouting on = route("cp_pick_arm", ac::kActionPickArm, UiValue("armed"));
+  ASSERT_TRUE(on.ok) << on.error;
+  EXPECT_EQ(on.command.kind, Kind::ArmTool);
+  EXPECT_TRUE(on.command.on);
+  const ControlPanelRouting off = route("cp_pick_arm", ac::kActionPickArm, UiValue("off"));
+  ASSERT_TRUE(off.ok) << off.error;
+  EXPECT_FALSE(off.command.on);
+  expect_refused(
+    route("cp_pick_arm", ac::kActionPickArm, UiValue("point")), "not a pick arming: 'point'");
+  expect_refused(route("cp_pick_arm", ac::kActionPickArm, UiValue(true)), "not a pick arming");
+  expect_refused(route("cp_pick_arm", ac::kActionPickArm), "not a pick arming: 'null'");
+  // The old choice of a pick mode is gone from the page.
+  expect_refused(
+    route("cp_pick_mode", "cp.pick.mode", UiValue("point")), "unknown control 'cp_pick_mode'");
+}
+
+TEST(ArControlPanelRouter, TheOffButtonOfTheStripGivesSetPickModeOff)
+{
+  const ControlPanelRouting r = route("cp_pick_off", ac::kActionPickOff);
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_EQ(r.command.kind, Kind::SetPickMode);
+  EXPECT_EQ(r.command.pick_mode, ArPickMode::Off);
+  EXPECT_TRUE(route("cp_pick_off", "").ok);
+}
+
+TEST(ArControlPanelRouter, ConfirmAndCancelTakeNoValue)
+{
+  const ControlPanelRouting confirm = route("cp_pick_confirm", ac::kActionPickConfirm);
   ASSERT_TRUE(confirm.ok) << confirm.error;
-  EXPECT_EQ(confirm.command.kind, ControlPanelCommandKind::ConfirmPick);
-
-  const ControlPanelRouting cancel = route_control_panel_event(
-    event(ac::kIdPickCancel, ac::kActionPickCancel));
+  EXPECT_EQ(confirm.command.kind, Kind::ConfirmPick);
+  const ControlPanelRouting cancel = route("cp_pick_cancel", ac::kActionPickCancel);
   ASSERT_TRUE(cancel.ok) << cancel.error;
-  EXPECT_EQ(cancel.command.kind, ControlPanelCommandKind::CancelPick);
-
-  // The button's payload is null; whatever else arrives with it is not used.
-  const ControlPanelRouting with_value = route_control_panel_event(
-    event(ac::kIdPickConfirm, ac::kActionPickConfirm, UiValue("yes")));
-  ASSERT_TRUE(with_value.ok) << with_value.error;
-  EXPECT_EQ(with_value.command.kind, ControlPanelCommandKind::ConfirmPick);
-
-  // Each of the two means exactly its own action.
-  const ControlPanelRouting crossed = route_control_panel_event(
-    event(ac::kIdPickConfirm, ac::kActionPickCancel));
-  EXPECT_FALSE(crossed.ok);
-  EXPECT_EQ(
-    crossed.error,
+  EXPECT_EQ(cancel.command.kind, Kind::CancelPick);
+  // A frame cannot turn Confirm into Cancel by naming the other action.
+  expect_refused(
+    route("cp_pick_confirm", ac::kActionPickCancel),
     "control 'cp_pick_confirm' declares action 'cp.pick.confirm' but the event named "
     "'cp.pick.cancel'");
+  EXPECT_FALSE(qar_rviz_streaming::control_command_is_deferred(Kind::ConfirmPick));
 }
 
-TEST(ArControlPanelRouter, PanelToggleSlot)
+TEST(ArControlPanelRouter, ASwitchOfAPanelGivesSetPanelOnWithItsSlot)
 {
-  for (std::size_t slot = 0; slot < ac::kPanelSlots; ++slot) {
-    for (const bool on : {true, false}) {
-      const ControlPanelRouting routing = route_control_panel_event(
-        event(ac::panel_toggle_id(slot), ac::kActionPanelToggle, UiValue(on)));
-      ASSERT_TRUE(routing.ok) << slot << ": " << routing.error;
-      EXPECT_EQ(routing.command.kind, ControlPanelCommandKind::SetPanelOn);
-      EXPECT_EQ(routing.command.slot, slot);
-      EXPECT_EQ(routing.command.on, on);
-    }
-  }
-  EXPECT_EQ(ac::panel_toggle_id(0), "cp_panel_0");
-  EXPECT_EQ(ac::panel_toggle_id(15), "cp_panel_15");
-  EXPECT_EQ(ac::kPanelSlots, 16u);
-
-  // A slot beyond the last, or an id that is not a plain slot number, is no widget of the page.
-  for (const char * id : {"cp_panel_16", "cp_panel_17", "cp_panel_99", "cp_panel_", "cp_panel_00",
-      "cp_panel_05", "cp_panel_-1", "cp_panel_+1", "cp_panel_1x", "cp_panel_ 1", "cp_panel_1.0",
-      "cp_panel", "cp_panels_1", "CP_PANEL_1", "cp_panel_99999999999999"})
-  {
-    const ControlPanelRouting routing = route_control_panel_event(
-      event(id, ac::kActionPanelToggle, UiValue(true)));
-    EXPECT_FALSE(routing.ok) << id;
-    EXPECT_EQ(routing.error, std::string("unknown control '") + id + "'") << id;
-  }
+  const ControlPanelRouting r = route("cp_panel_3", ac::kActionPanelToggle, UiValue(true));
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_EQ(r.command.kind, Kind::SetPanelOn);
+  EXPECT_EQ(r.command.slot, 3u);
+  EXPECT_TRUE(r.command.on);
+  const ControlPanelRouting off = route("cp_panel_0", ac::kActionPanelToggle, UiValue(false));
+  ASSERT_TRUE(off.ok);
+  EXPECT_FALSE(off.command.on);
 }
 
-TEST(ArControlPanelRouter, SlotFifteenIsAcceptedSixteenIsRefused)
+TEST(ArControlPanelRouter, SlotNineIsAcceptedAndSlotTenIsRefused)
 {
-  const ControlPanelRouting last = route_control_panel_event(
-    event("cp_panel_15", ac::kActionPanelToggle, UiValue(true)));
-  ASSERT_TRUE(last.ok) << last.error;
-  EXPECT_EQ(last.command.kind, ControlPanelCommandKind::SetPanelOn);
-  EXPECT_EQ(last.command.slot, 15u);
-  const ControlPanelRouting beyond = route_control_panel_event(
-    event("cp_panel_16", ac::kActionPanelToggle, UiValue(true)));
-  EXPECT_FALSE(beyond.ok);
-  EXPECT_EQ(beyond.error, "unknown control 'cp_panel_16'");
-  EXPECT_EQ(beyond.command.kind, ControlPanelCommandKind::None);
-
-  const ControlPanelRouting last_tool = route_control_panel_event(
-    event("cp_tool_7", ac::kActionToolToggle, UiValue(false)));
-  ASSERT_TRUE(last_tool.ok) << last_tool.error;
-  EXPECT_EQ(last_tool.command.slot, 7u);
-  EXPECT_FALSE(route_control_panel_event(
-      event("cp_tool_8", ac::kActionToolToggle, UiValue(false))).ok);
+  EXPECT_TRUE(route("cp_panel_9", ac::kActionPanelToggle, UiValue(true)).ok);
+  expect_refused(route("cp_panel_10", ac::kActionPanelToggle, UiValue(true)), "unknown control");
+  expect_refused(route("cp_panel_16", ac::kActionPanelToggle, UiValue(true)), "unknown control");
+  expect_refused(route("cp_panel_", ac::kActionPanelToggle, UiValue(true)), "unknown control");
 }
 
-TEST(ArControlPanelRouter, PanelToggleNeedsBool)
+TEST(ArControlPanelRouter, ASwitchNeedsABoolean)
 {
-  for (const UiValue & value : {UiValue(), UiValue(1), UiValue(0), UiValue(1.0), UiValue("true"),
-      UiValue("on"), UiValue(""), UiValue::array(), UiValue::object()})
-  {
-    const ControlPanelRouting routing = route_control_panel_event(
-      event("cp_panel_2", ac::kActionPanelToggle, value));
-    EXPECT_FALSE(routing.ok);
-    EXPECT_EQ(routing.error, "a panel switch needs on or off");
-    EXPECT_EQ(routing.command.kind, ControlPanelCommandKind::None);
-  }
+  expect_refused(
+    route("cp_panel_1", ac::kActionPanelToggle, UiValue("on")), "a panel switch needs on or off");
+  expect_refused(route("cp_panel_1", ac::kActionPanelToggle), "a panel switch needs on or off");
+  expect_refused(
+    route("cp_pick_topic_1", ac::kActionPickTopic, UiValue(1)), "a topic switch needs on or off");
+  expect_refused(
+    route("cp_topic_1", ac::kActionTopicToggle, UiValue("x")), "a topic switch needs on or off");
+  expect_refused(route("cp_tf_on", ac::kActionTfOn, UiValue(1)), "a TF switch needs on or off");
+  expect_refused(route("cp_topics_shown", ac::kActionTopicsShown, UiValue("on")),
+    "a Topics panel switch needs on or off");
 }
 
-TEST(ArControlPanelRouter, ToolToggleSlot)
-{
-  // A tool row is a switch like a panel row: the slot is in the widget id, and the value says on
-  // or off.
-  for (std::size_t slot = 0; slot < ac::kToolSlots; ++slot) {
-    for (const bool on : {true, false}) {
-      const ControlPanelRouting routing = route_control_panel_event(
-        event(ac::tool_toggle_id(slot), ac::kActionToolToggle, UiValue(on)));
-      ASSERT_TRUE(routing.ok) << slot << ": " << routing.error;
-      EXPECT_TRUE(routing.error.empty());
-      EXPECT_EQ(routing.command.kind, ControlPanelCommandKind::SetToolOn);
-      EXPECT_EQ(routing.command.slot, slot);
-      EXPECT_EQ(routing.command.on, on);
-    }
-  }
-  EXPECT_EQ(ac::tool_toggle_id(0), "cp_tool_0");
-  EXPECT_EQ(ac::tool_toggle_id(7), "cp_tool_7");
-  EXPECT_EQ(ac::kToolSlots, 8u);
-  EXPECT_STREQ(ac::kActionToolToggle, "cp.tool.toggle");
-  // A frame that names no action is read as the widget's own.
-  const ControlPanelRouting bare = route_control_panel_event(event("cp_tool_1", "", UiValue(true)));
-  ASSERT_TRUE(bare.ok) << bare.error;
-  EXPECT_EQ(bare.command.kind, ControlPanelCommandKind::SetToolOn);
-  EXPECT_EQ(bare.command.slot, 1u);
-  EXPECT_TRUE(bare.command.on);
-
-  // A slot beyond the last, or an id that is not a plain slot number, is no widget of the page.
-  for (const char * id : {"cp_tool_8", "cp_tool_9", "cp_tool_10", "cp_tool_", "cp_tool_00",
-      "cp_tool_01", "cp_tool_-1", "cp_tool_+1", "cp_tool_1x", "cp_tool_x", "cp_tool_ 1",
-      "cp_tool_1.0", "cp_tool", "cp_tools_1", "CP_TOOL_1", "cp_tool_99999999999999"})
-  {
-    const ControlPanelRouting routing = route_control_panel_event(
-      event(id, ac::kActionToolToggle, UiValue(true)));
-    EXPECT_FALSE(routing.ok) << id;
-    EXPECT_EQ(routing.error, std::string("unknown control '") + id + "'") << id;
-  }
-}
-
-TEST(ArControlPanelRouter, ToolToggleNeedsBool)
-{
-  // The slot number is no value of the widget: it is in the id, and the value is on or off.
-  for (const UiValue & value : {UiValue(), UiValue(1), UiValue(0), UiValue(2), UiValue(1.0),
-      UiValue("true"), UiValue("on"), UiValue(""), UiValue::array(), UiValue::object()})
-  {
-    const ControlPanelRouting routing = route_control_panel_event(
-      event("cp_tool_2", ac::kActionToolToggle, value));
-    EXPECT_FALSE(routing.ok);
-    EXPECT_EQ(routing.error, "a tool switch needs on or off");
-    EXPECT_EQ(routing.command.kind, ControlPanelCommandKind::None);
-  }
-}
-
-TEST(ArControlPanelRouter, UnknownControlIsRefused)
-{
-  EXPECT_EQ(route_control_panel_event(ControlBody{}).error, "control event names no widget");
-  EXPECT_EQ(
-    route_control_panel_event(event("cp_nonexistent", "cp.pick.mode")).error,
-    "unknown control 'cp_nonexistent'");
-  EXPECT_EQ(
-    route_control_panel_event(event("topic._cmd_vel.draft.linear", "ros.set")).error,
-    "unknown control 'topic._cmd_vel.draft.linear'");
-  EXPECT_FALSE(route_control_panel_event(event("CP_PICK_MODE", ac::kActionPickMode)).ok);
-  EXPECT_FALSE(route_control_panel_event(event("cp_pick_mode ", ac::kActionPickMode)).ok);
-  EXPECT_FALSE(route_control_panel_event(event(ac::kPanelId, "")).ok) << "the root is no control";
-
-  // The id that is echoed is printable and short.
-  const ControlPanelRouting routing = route_control_panel_event(
-    event(std::string("x\ny") + std::string(200, 'q'), ""));
-  EXPECT_FALSE(routing.ok);
-  EXPECT_EQ(routing.error.find('\n'), std::string::npos);
-  EXPECT_LT(routing.error.size(), 80u);
-
-  // A widget that only shows something has no action to run.
-  for (const char * id : {"cp_conn", "cp_peers", "cp_error", "cp_h_panels", "cp_h_tools",
-      "cp_more_panels", "cp_more_tools", "cp_more_topics"})
-  {
-    const ControlPanelRouting shown = route_control_panel_event(event(id, "", UiValue(true)));
-    EXPECT_FALSE(shown.ok) << id;
-    EXPECT_EQ(shown.error, std::string("control '") + id + "' has no action");
-  }
-}
-
-TEST(ArControlPanelRouter, ForeignActionIsRefused)
-{
-  // A page must not be able to turn one widget into another by naming another action: not the
-  // action of another widget of the page, and not an action of the AR tools.
-  EXPECT_EQ(
-    route_control_panel_event(event(ac::kIdPickMode, ac::kActionPanelToggle, UiValue("off"))).error,
-    "control 'cp_pick_mode' declares action 'cp.pick.mode' but the event named "
-    "'cp.panel.toggle'");
-  EXPECT_EQ(
-    route_control_panel_event(event("cp_panel_1", ac::kActionToolToggle, UiValue(true))).error,
-    "control 'cp_panel_1' declares action 'cp.panel.toggle' but the event named "
-    "'cp.tool.toggle'");
-  EXPECT_EQ(
-    route_control_panel_event(event("cp_tool_1", ac::kActionPanelToggle, UiValue(true))).error,
-    "control 'cp_tool_1' declares action 'cp.tool.toggle' but the event named "
-    "'cp.panel.toggle'");
-  EXPECT_EQ(
-    route_control_panel_event(event("cp_tool_0", ac::kActionPickCancel, UiValue(true))).error,
-    "control 'cp_tool_0' declares action 'cp.tool.toggle' but the event named 'cp.pick.cancel'");
-  // 'cp.tool.reopen' is no action of this page: a frame that names it is refused.
-  EXPECT_EQ(
-    route_control_panel_event(event("cp_tool_0", "cp.tool.reopen", UiValue(0))).error,
-    "control 'cp_tool_0' declares action 'cp.tool.toggle' but the event named "
-    "'cp.tool.reopen'");
-  for (const char * foreign : {"ros.publish", "ros.set", "ros.call", "ros.send_goal",
-      "ros.cancel_goal", "ros.open_video", "cp.pick.mode ", "CP.PICK.MODE"})
-  {
-    const ControlPanelRouting routing = route_control_panel_event(
-      event(ac::kIdPickConfirm, foreign));
-    EXPECT_FALSE(routing.ok) << foreign;
-    EXPECT_EQ(
-      routing.error,
-      std::string("control 'cp_pick_confirm' declares action 'cp.pick.confirm' but the event "
-      "named '") + foreign + "'");
-  }
-  // The action is checked before the value.
-  EXPECT_EQ(
-    route_control_panel_event(event(ac::kIdPickMode, "ros.publish", UiValue("nonsense"))).error,
-    "control 'cp_pick_mode' declares action 'cp.pick.mode' but the event named 'ros.publish'");
-}
-
-TEST(ArControlPanelRouter, ATopicSwitchGivesSetPickTopicWithItsSlot)
+TEST(ArControlPanelRouter, ATopicSwitchOfAPickToolGivesSetPickTopicWithItsSlot)
 {
   for (std::size_t slot = 0; slot < ac::kPickTopicSlots; ++slot) {
-    for (const bool on : {true, false}) {
-      const ControlPanelRouting routing = route_control_panel_event(
-        event(ac::pick_topic_toggle_id(slot), ac::kActionPickTopic, UiValue(on)));
-      ASSERT_TRUE(routing.ok) << slot << ": " << routing.error;
-      EXPECT_EQ(routing.command.kind, ControlPanelCommandKind::SetPickTopic);
-      EXPECT_EQ(routing.command.slot, slot);
-      EXPECT_EQ(routing.command.on, on);
-    }
+    const ControlPanelRouting r =
+      route("cp_pick_topic_" + std::to_string(slot), ac::kActionPickTopic, UiValue(true));
+    ASSERT_TRUE(r.ok) << slot << ": " << r.error;
+    EXPECT_EQ(r.command.kind, Kind::SetPickTopic);
+    EXPECT_EQ(r.command.slot, slot);
+    EXPECT_TRUE(r.command.on);
   }
-  // A frame that names no action is read as the widget's own.
-  EXPECT_TRUE(route_control_panel_event(event("cp_pick_topic_1", "", UiValue(true))).ok);
-  // Another action is refused, and so is a value that is no switch.
-  const ControlPanelRouting foreign =
-    route_control_panel_event(event("cp_pick_topic_1", ac::kActionToolToggle, UiValue(true)));
-  EXPECT_FALSE(foreign.ok);
-  EXPECT_EQ(
-    foreign.error,
-    "control 'cp_pick_topic_1' declares action 'cp.pick.topic' but the event named "
-    "'cp.tool.toggle'");
-  for (const UiValue & bad : {UiValue("on"), UiValue(1), UiValue()}) {
-    const ControlPanelRouting routing =
-      route_control_panel_event(event("cp_pick_topic_0", ac::kActionPickTopic, bad));
-    EXPECT_FALSE(routing.ok);
-    EXPECT_EQ(routing.error, "a topic switch needs on or off");
-  }
-  // The line that shows the topic sends nothing.
-  const ControlPanelRouting line =
-    route_control_panel_event(event(ac::kIdPickTopic, ac::kActionPickTopic, UiValue(true)));
-  EXPECT_FALSE(line.ok);
-  EXPECT_EQ(line.error, "control 'cp_pick_topic' has no action");
-  EXPECT_FALSE(qar_rviz_streaming::control_command_is_deferred(
-      ControlPanelCommandKind::SetPickTopic));
-  EXPECT_STREQ(qar_rviz_streaming::to_string(ControlPanelCommandKind::SetPickTopic),
-    "set_pick_topic");
+  expect_refused(route("cp_pick_topic_4", ac::kActionPickTopic, UiValue(true)), "unknown control");
+  // The line "Publishes to" shows something and sends nothing.
+  expect_refused(route("cp_pick_topic", ac::kActionPickTopic, UiValue(true)), "has no action");
 }
 
-TEST(ArControlPanelRouter, ATopicSlotBeyondTheLimitIsRefused)
+TEST(ArControlPanelRouter, TheSizeChoiceOfTheQtPanelsGivesSetArCopySizeWithTheWord)
 {
-  const std::string last = "cp_pick_topic_" + std::to_string(ac::kPickTopicSlots - 1);
-  EXPECT_TRUE(route_control_panel_event(event(last, ac::kActionPickTopic, UiValue(true))).ok);
-  for (const std::string & id : {"cp_pick_topic_" + std::to_string(ac::kPickTopicSlots),
-      std::string("cp_pick_topic_-1"), std::string("cp_pick_topic_01"),
-      std::string("cp_pick_topic_1x"), std::string("cp_pick_topic_")})
-  {
-    const ControlPanelRouting routing =
-      route_control_panel_event(event(id, ac::kActionPickTopic, UiValue(true)));
-    EXPECT_FALSE(routing.ok) << id;
-    EXPECT_EQ(routing.error, "unknown control '" + id + "'") << id;
+  const ControlPanelRouting enlarged =
+    route("cp_ar_copy_size", ac::kActionArCopySize, UiValue("enlarged"));
+  ASSERT_TRUE(enlarged.ok) << enlarged.error;
+  EXPECT_EQ(enlarged.command.kind, Kind::SetArCopySize);
+  EXPECT_EQ(enlarged.command.ar_copy_size, ArCopySize::Enlarged);
+  const ControlPanelRouting native =
+    route("cp_ar_copy_size", ac::kActionArCopySize, UiValue("native"));
+  ASSERT_TRUE(native.ok) << native.error;
+  EXPECT_EQ(native.command.ar_copy_size, ArCopySize::Native);
+  expect_refused(
+    route("cp_ar_copy_size", ac::kActionArCopySize, UiValue("huge")),
+    "not a Qt panel size: 'huge'");
+  expect_refused(
+    route("cp_ar_copy_size", ac::kActionArCopySize, UiValue(2)), "not a Qt panel size: '2'");
+  expect_refused(
+    route("cp_ar_copy_size", ac::kActionArCopySize, UiValue("Enlarged")),
+    "not a Qt panel size");
+}
+
+TEST(ArControlPanelRouter, TheSwitchesOfTheTopicsTabGiveTheirCommands)
+{
+  const ControlPanelRouting tf = route("cp_tf_on", ac::kActionTfOn, UiValue(true));
+  ASSERT_TRUE(tf.ok) << tf.error;
+  EXPECT_EQ(tf.command.kind, Kind::SetTfOn);
+  EXPECT_TRUE(tf.command.on);
+  const ControlPanelRouting shown =
+    route("cp_topics_shown", ac::kActionTopicsShown, UiValue(false));
+  ASSERT_TRUE(shown.ok) << shown.error;
+  EXPECT_EQ(shown.command.kind, Kind::SetTopicsPanelShown);
+  EXPECT_FALSE(shown.command.on);
+  for (std::size_t slot = 0; slot < ac::kListSlots; ++slot) {
+    const ControlPanelRouting r =
+      route("cp_topic_" + std::to_string(slot), ac::kActionTopicToggle, UiValue(true));
+    ASSERT_TRUE(r.ok) << slot << ": " << r.error;
+    EXPECT_EQ(r.command.kind, Kind::SetTopicOn);
+    EXPECT_EQ(r.command.slot, slot);
   }
+  expect_refused(route("cp_topic_5", ac::kActionTopicToggle, UiValue(true)), "unknown control");
 }
 
-TEST(ArControlPanelRouter, DeferredKinds)
+TEST(ArControlPanelRouter, TheFilterChoiceGivesSetTopicsFilterWithItsWord)
 {
-  using qar_rviz_streaming::control_command_is_deferred;
-  // The commands that may call QarOS run on the next render tick; the pick commands run at once.
-  EXPECT_TRUE(control_command_is_deferred(ControlPanelCommandKind::SetPanelOn));
-  EXPECT_TRUE(control_command_is_deferred(ControlPanelCommandKind::SetToolOn));
-  EXPECT_FALSE(control_command_is_deferred(ControlPanelCommandKind::SetPickMode));
-  EXPECT_FALSE(control_command_is_deferred(ControlPanelCommandKind::ConfirmPick));
-  EXPECT_FALSE(control_command_is_deferred(ControlPanelCommandKind::CancelPick));
-  EXPECT_FALSE(control_command_is_deferred(ControlPanelCommandKind::SetArCopySize));
-  EXPECT_FALSE(control_command_is_deferred(ControlPanelCommandKind::None));
-
-  EXPECT_STREQ(qar_rviz_streaming::to_string(ControlPanelCommandKind::None), "none");
-  EXPECT_STREQ(
-    qar_rviz_streaming::to_string(ControlPanelCommandKind::SetPickMode), "set_pick_mode");
-  EXPECT_STREQ(qar_rviz_streaming::to_string(ControlPanelCommandKind::ConfirmPick), "confirm_pick");
-  EXPECT_STREQ(qar_rviz_streaming::to_string(ControlPanelCommandKind::CancelPick), "cancel_pick");
-  EXPECT_STREQ(qar_rviz_streaming::to_string(ControlPanelCommandKind::SetPanelOn), "set_panel_on");
-  EXPECT_STREQ(qar_rviz_streaming::to_string(ControlPanelCommandKind::SetToolOn), "set_tool_on");
-  EXPECT_STREQ(
-    qar_rviz_streaming::to_string(ControlPanelCommandKind::SetArCopySize), "set_ar_copy_size");
-}
-
-TEST(ArControlPanelRouter, TheCopySizeChoiceGivesSetArCopySizeWithTheWord)
-{
-  struct Case
+  const struct
   {
     const char * word;
-    ArCopySize size;
-  };
-  for (const Case & c :
-    {Case{"enlarged", ArCopySize::Enlarged}, Case{"native", ArCopySize::Native}})
-  {
-    const ControlPanelRouting routing = route_control_panel_event(
-      event(ac::kIdArCopySize, ac::kActionArCopySize, UiValue(c.word)));
-    ASSERT_TRUE(routing.ok) << c.word << ": " << routing.error;
-    EXPECT_TRUE(routing.error.empty());
-    EXPECT_EQ(routing.command.kind, ControlPanelCommandKind::SetArCopySize);
-    EXPECT_EQ(routing.command.ar_copy_size, c.size) << c.word;
+    TopicsFilter filter;
+  } cases[] = {{"all", TopicsFilter::All}, {"view", TopicsFilter::WithView},
+    {"chosen", TopicsFilter::Chosen}};
+  for (const auto & c : cases) {
+    const ControlPanelRouting r =
+      route("cp_topics_filter", ac::kActionTopicsFilter, UiValue(c.word));
+    ASSERT_TRUE(r.ok) << c.word << ": " << r.error;
+    EXPECT_EQ(r.command.kind, Kind::SetTopicsFilter);
+    EXPECT_EQ(r.command.filter, c.filter);
   }
-  // A frame that names no action is read as the widget's own.
-  const ControlPanelRouting bare =
-    route_control_panel_event(event(ac::kIdArCopySize, "", UiValue("native")));
-  ASSERT_TRUE(bare.ok) << bare.error;
-  EXPECT_EQ(bare.command.ar_copy_size, ArCopySize::Native);
-  // The ids and the action id are the contract with the page.
-  EXPECT_STREQ(ac::kIdArCopySize, "cp_ar_copy_size");
-  EXPECT_STREQ(ac::kActionArCopySize, "cp.ar_copy.size");
+  expect_refused(route("cp_topics_filter", ac::kActionTopicsFilter, UiValue("with a view")),
+    "not a topic filter: 'with a view'");
 }
 
-TEST(ArControlPanelRouter, ABadCopySizeWordIsRefused)
+TEST(ArControlPanelRouter, AGroupButtonAndASubGroupButtonGiveOpenGroupFromTheirList)
 {
-  // Exactly the two words of the setting: no other case, no padding, no other type.
-  for (const UiValue & bad : {UiValue("huge"), UiValue("Enlarged"), UiValue("NATIVE"),
-      UiValue("native "), UiValue(""), UiValue(1), UiValue(true), UiValue()})
-  {
-    const ControlPanelRouting routing =
-      route_control_panel_event(event(ac::kIdArCopySize, ac::kActionArCopySize, bad));
-    EXPECT_FALSE(routing.ok);
-    EXPECT_EQ(routing.command.kind, ControlPanelCommandKind::None);
-    EXPECT_EQ(routing.error.rfind("not a Qt panel size: '", 0), 0u) << routing.error;
+  for (std::size_t slot = 0; slot < ac::kGroupSlots; ++slot) {
+    const ControlPanelRouting r = route("cp_group_" + std::to_string(slot), ac::kActionGroupOpen);
+    ASSERT_TRUE(r.ok) << slot << ": " << r.error;
+    EXPECT_EQ(r.command.kind, Kind::OpenGroup);
+    EXPECT_EQ(r.command.slot, slot);
+    EXPECT_FALSE(r.command.from_list);
   }
-  EXPECT_EQ(
-    route_control_panel_event(event(ac::kIdArCopySize, ac::kActionArCopySize, UiValue("huge")))
-    .error,
-    "not a Qt panel size: 'huge'");
-  // The value that is echoed is printable and short.
-  const ControlPanelRouting long_word = route_control_panel_event(
-    event(ac::kIdArCopySize, ac::kActionArCopySize, UiValue("x\ny" + std::string(200, 'q'))));
-  EXPECT_FALSE(long_word.ok);
-  EXPECT_EQ(long_word.error.find('\n'), std::string::npos);
-  EXPECT_LT(long_word.error.size(), 80u);
-  // Another action is refused before the value is looked at.
-  EXPECT_EQ(
-    route_control_panel_event(event(ac::kIdArCopySize, ac::kActionPanelToggle, UiValue("native")))
-    .error,
-    "control 'cp_ar_copy_size' declares action 'cp.ar_copy.size' but the event named "
-    "'cp.panel.toggle'");
-  // No other widget carries that action.
-  EXPECT_FALSE(
-    route_control_panel_event(event(ac::kIdPickMode, ac::kActionArCopySize, UiValue("off"))).ok);
+  for (std::size_t slot = 0; slot < ac::kListSlots; ++slot) {
+    const ControlPanelRouting r = route("cp_sub_" + std::to_string(slot), ac::kActionGroupOpenSub);
+    ASSERT_TRUE(r.ok) << slot << ": " << r.error;
+    EXPECT_EQ(r.command.kind, Kind::OpenGroup);
+    EXPECT_EQ(r.command.slot, slot);
+    EXPECT_TRUE(r.command.from_list);
+  }
+  expect_refused(route("cp_group_8", ac::kActionGroupOpen), "unknown control");
+  expect_refused(route("cp_sub_5", ac::kActionGroupOpenSub), "unknown control");
+  // A sub-group button cannot pose as a group button, nor the other way round.
+  expect_refused(route("cp_sub_0", ac::kActionGroupOpen), "declares action 'cp.group.open_sub'");
+  expect_refused(route("cp_group_0", ac::kActionGroupOpenSub), "declares action 'cp.group.open'");
+  const ControlPanelRouting back = route("cp_group_back", ac::kActionGroupBack);
+  ASSERT_TRUE(back.ok) << back.error;
+  EXPECT_EQ(back.command.kind, Kind::GroupBack);
+  expect_refused(route("cp_group_name", ac::kActionGroupBack), "has no action");
+}
+
+TEST(ArControlPanelRouter, WhatOnlyShowsSomethingHasNoAction)
+{
+  for (const char * id : {"cp_conn", "cp_answer", "cp_notice_line", "cp_pick_caption",
+      "cp_tool_name",
+      "cp_help_0", "cp_page_text", "cp_topics_empty", "cp_more_topics",
+      "cp_status", "cp_tab_panels", "cp_tools_grid", "cp_prow_0", "cp_anim_pose", "qar_control"})
+  {
+    expect_refused(route(id, ""), "control '" + std::string(id) + "' has no action");
+  }
+}
+
+TEST(ArControlPanelRouter, AnUnknownControlIsRefusedWithAPrintableEcho)
+{
+  expect_refused(route("", ""), "control event names no widget");
+  expect_refused(route("cp_nonsense", "x"), "unknown control 'cp_nonsense'");
+  expect_refused(route("cp_peers", "x"), "unknown control 'cp_peers'");
+  expect_refused(route("cp_error", "x"), "unknown control 'cp_error'");
+  const ControlPanelRouting odd = route("cp_\xc3\xa9\x01" + std::string(80, 'x'), "x");
+  EXPECT_FALSE(odd.ok);
+  EXPECT_NE(odd.error.find("cp_??"), std::string::npos) << odd.error;
+  EXPECT_NE(odd.error.find("..."), std::string::npos) << "a long id is cut";
+  EXPECT_LT(odd.error.size(), 80u);
+  for (const char c : odd.error) {
+    EXPECT_TRUE(c >= 0x20 && c < 0x7f) << "printable ASCII only";
+  }
+}
+
+TEST(ArControlPanelRouter, AForeignActionIsRefusedAndAnEmptyOneReadsAsTheDeclared)
+{
+  expect_refused(
+    route("cp_panel_1", ac::kActionToolOpen, UiValue(true)),
+    "control 'cp_panel_1' declares action 'cp.panel.toggle' but the event named 'cp.tool.open'");
+  expect_refused(route("cp_tabs", "cp.page", UiValue("tools")), "declares action 'cp.tab'");
+  expect_refused(route("cp_tool_0", "x\xc3\xa9"), "but the event named 'x??'");
+  EXPECT_TRUE(route("cp_panel_1", "", UiValue(true)).ok);
+  EXPECT_TRUE(route("cp_tool_0", "").ok);
+}
+
+TEST(ArControlPanelRouter, TheDeferredKindsAreTheOnesThatCallQarosOrChangeTheTopicsPanel)
+{
+  for (const Kind kind : {Kind::SetPanelOn, Kind::SetToolOn, Kind::SetTfOn,
+      Kind::SetTopicsPanelShown, Kind::SetTopicOn, Kind::SetTopicWritable})
+  {
+    EXPECT_TRUE(qar_rviz_streaming::control_command_is_deferred(kind))
+      << qar_rviz_streaming::to_string(kind);
+  }
+  for (const Kind kind : {Kind::None, Kind::SetPickMode, Kind::ConfirmPick, Kind::CancelPick,
+      Kind::SetPickTopic, Kind::SetArCopySize, Kind::SetTab, Kind::PageStep, Kind::OpenTool,
+      Kind::ToolBack, Kind::SetToolView, Kind::ArmTool, Kind::SetTopicsFilter, Kind::OpenGroup,
+      Kind::GroupBack, Kind::SetAutoConfirm})
+  {
+    EXPECT_FALSE(qar_rviz_streaming::control_command_is_deferred(kind))
+      << qar_rviz_streaming::to_string(kind);
+  }
+}
+
+TEST(ArControlPanelRouter, TheWordsOfTheKindsAndOfThePickModesAreStable)
+{
+  using qar_rviz_streaming::to_string;
+  EXPECT_STREQ(to_string(Kind::None), "none");
+  EXPECT_STREQ(to_string(Kind::SetPickMode), "set_pick_mode");
+  EXPECT_STREQ(to_string(Kind::SetArCopySize), "set_ar_copy_size");
+  EXPECT_STREQ(to_string(Kind::SetTab), "set_tab");
+  EXPECT_STREQ(to_string(Kind::PageStep), "page_step");
+  EXPECT_STREQ(to_string(Kind::OpenTool), "open_tool");
+  EXPECT_STREQ(to_string(Kind::ToolBack), "tool_back");
+  EXPECT_STREQ(to_string(Kind::SetToolView), "set_tool_view");
+  EXPECT_STREQ(to_string(Kind::ArmTool), "arm_tool");
+  EXPECT_STREQ(to_string(Kind::SetTfOn), "set_tf_on");
+  EXPECT_STREQ(to_string(Kind::SetTopicsPanelShown), "set_topics_panel_shown");
+  EXPECT_STREQ(to_string(Kind::SetTopicsFilter), "set_topics_filter");
+  EXPECT_STREQ(to_string(Kind::OpenGroup), "open_group");
+  EXPECT_STREQ(to_string(Kind::GroupBack), "group_back");
+  EXPECT_STREQ(to_string(Kind::SetTopicOn), "set_topic_on");
+  EXPECT_STREQ(to_string(Kind::SetAutoConfirm), "set_auto_confirm");
+  EXPECT_STREQ(to_string(Kind::SetTopicWritable), "set_topic_writable");
+
+  for (const ArPickMode mode :
+    {ArPickMode::Off, ArPickMode::Point, ArPickMode::NavGoal, ArPickMode::InitialPose})
+  {
+    ArPickMode back = ArPickMode::Off;
+    ASSERT_TRUE(qar_rviz_streaming::ar_pick_mode_from_string(to_string(mode), back));
+    EXPECT_EQ(back, mode);
+  }
+  EXPECT_STREQ(to_string(ArPickMode::InitialPose), "initial_pose");
+  ArPickMode mode = ArPickMode::Point;
+  EXPECT_FALSE(qar_rviz_streaming::ar_pick_mode_from_string("rectangle", mode));
+  EXPECT_FALSE(qar_rviz_streaming::ar_pick_mode_from_string("Point", mode));
+  EXPECT_EQ(mode, ArPickMode::Point);
+}
+
+// --- What a press on a topic switch means --------------------------------------------------------
+
+namespace
+{
+
+using qar_rviz_streaming::plan_pick_topic_switch;
+using qar_rviz_streaming::PickTopicSwitchFacts;
+using qar_rviz_streaming::PickTopicSwitchPlan;
+
+/// The page of the Publish Point tool is open; the 2D Goal Pose tool is armed.
+PickTopicSwitchFacts another_tool_armed()
+{
+  PickTopicSwitchFacts facts;
+  facts.tool_mode = ArPickMode::Point;
+  facts.armed_mode = ArPickMode::NavGoal;
+  facts.option_count = 3;
+  facts.chosen_index = 0;
+  return facts;
+}
+
+}  // namespace
+
+TEST(ArControlPanelPickTopicSwitch, TurningOnATopicOfAToolThatIsOffArmsItAndEndsTheArmedMode)
+{
+  const PickTopicSwitchPlan plan = plan_pick_topic_switch(another_tool_armed(), 1, true);
+  ASSERT_TRUE(plan.ok) << plan.error;
+  EXPECT_EQ(plan.mode, ArPickMode::Point);
+  EXPECT_EQ(plan.option, 1u);
+  EXPECT_TRUE(plan.set_topic);
+  EXPECT_TRUE(plan.arm);
+  EXPECT_EQ(plan.disarm, ArPickMode::NavGoal);
+  EXPECT_FALSE(plan.disarm_desktop_mode);
+  EXPECT_FALSE(plan.resync);
+}
+
+TEST(ArControlPanelPickTopicSwitch, TheTopicInForceOfAToolThatIsOffArmsItWithoutSettingTheTopic)
+{
+  const PickTopicSwitchPlan plan = plan_pick_topic_switch(another_tool_armed(), 0, true);
+  ASSERT_TRUE(plan.ok) << plan.error;
+  EXPECT_FALSE(plan.set_topic);
+  EXPECT_TRUE(plan.arm);
+  EXPECT_EQ(plan.disarm, ArPickMode::NavGoal);
+}
+
+TEST(ArControlPanelPickTopicSwitch, NothingArmedArmsWithoutEndingAnything)
+{
+  PickTopicSwitchFacts facts = another_tool_armed();
+  facts.armed_mode = ArPickMode::Off;
+  const PickTopicSwitchPlan plan = plan_pick_topic_switch(facts, 2, true);
+  ASSERT_TRUE(plan.ok) << plan.error;
+  EXPECT_TRUE(plan.arm);
+  EXPECT_TRUE(plan.set_topic);
+  EXPECT_EQ(plan.disarm, ArPickMode::Off);
+  EXPECT_FALSE(plan.disarm_desktop_mode);
+}
+
+TEST(ArControlPanelPickTopicSwitch, TheArmedToolChoosesItsTopicAndIsNotArmedAgain)
+{
+  PickTopicSwitchFacts facts = another_tool_armed();
+  facts.armed_mode = ArPickMode::Point;
+  const PickTopicSwitchPlan plan = plan_pick_topic_switch(facts, 2, true);
+  ASSERT_TRUE(plan.ok) << plan.error;
+  EXPECT_TRUE(plan.set_topic);
+  EXPECT_FALSE(plan.arm);
+  EXPECT_EQ(plan.disarm, ArPickMode::Off);
+  // A pick of its own that waits is no obstacle: the topic change drops it, as it always did.
+  facts.pick_pending = true;
+  EXPECT_TRUE(plan_pick_topic_switch(facts, 1, true).ok);
+}
+
+TEST(ArControlPanelPickTopicSwitch, AModeOfTheDesktopIsEndedByTheArming)
+{
+  PickTopicSwitchFacts facts = another_tool_armed();
+  facts.armed_mode = ArPickMode::Off;
+  facts.armed_other = true;
+  const PickTopicSwitchPlan plan = plan_pick_topic_switch(facts, 1, true);
+  ASSERT_TRUE(plan.ok) << plan.error;
+  EXPECT_TRUE(plan.arm);
+  EXPECT_TRUE(plan.disarm_desktop_mode);
+  EXPECT_EQ(plan.disarm, ArPickMode::Off);
+}
+
+TEST(ArControlPanelPickTopicSwitch, AWaitingPickOfAnotherModeIsNotDroppedSilently)
+{
+  PickTopicSwitchFacts facts = another_tool_armed();
+  facts.pick_pending = true;
+  PickTopicSwitchPlan plan = plan_pick_topic_switch(facts, 1, true);
+  EXPECT_FALSE(plan.ok);
+  EXPECT_EQ(plan.error, ac::kRefusalConfirmFirst);
+  EXPECT_FALSE(plan.arm);
+  EXPECT_EQ(plan.disarm, ArPickMode::Off);
+  // A waiting pick of the desktop's own mode is no different.
+  facts.armed_mode = ArPickMode::Off;
+  facts.armed_other = true;
+  plan = plan_pick_topic_switch(facts, 1, true);
+  EXPECT_FALSE(plan.ok);
+  EXPECT_EQ(plan.error, ac::kRefusalConfirmFirst);
+}
+
+TEST(ArControlPanelPickTopicSwitch, TheArmedSwitchRefusesWhileAnotherToolsPickWaits)
+{
+  using qar_rviz_streaming::pick_arm_refusal;
+  PickTopicSwitchFacts facts = another_tool_armed();
+  EXPECT_TRUE(pick_arm_refusal(facts).empty()) << "nothing waits: arming goes on";
+  facts.pick_pending = true;
+  EXPECT_EQ(pick_arm_refusal(facts), ac::kRefusalConfirmFirst);
+  // A waiting pick of the desktop's own mode is no different.
+  facts.armed_mode = ArPickMode::Off;
+  facts.armed_other = true;
+  EXPECT_EQ(pick_arm_refusal(facts), ac::kRefusalConfirmFirst);
+  // The tool that is armed and holds the pick is pressed again: no refusal.
+  facts.armed_mode = ArPickMode::Point;
+  facts.armed_other = false;
+  EXPECT_TRUE(pick_arm_refusal(facts).empty());
+  // No tool open: nothing to refuse here (the host refuses that case itself).
+  facts.tool_mode = ArPickMode::Off;
+  facts.armed_mode = ArPickMode::NavGoal;
+  EXPECT_TRUE(pick_arm_refusal(facts).empty());
+}
+
+TEST(ArControlPanelPickTopicSwitch, TurningASwitchOffChangesNothing)
+{
+  const PickTopicSwitchPlan plan = plan_pick_topic_switch(another_tool_armed(), 0, false);
+  ASSERT_TRUE(plan.ok) << plan.error;
+  EXPECT_TRUE(plan.resync);
+  EXPECT_FALSE(plan.arm);
+  EXPECT_FALSE(plan.set_topic);
+  EXPECT_EQ(plan.disarm, ArPickMode::Off);
+}
+
+TEST(ArControlPanelPickTopicSwitch, ASlotWithoutATopicOrWithoutAPickToolIsRefused)
+{
+  PickTopicSwitchPlan plan = plan_pick_topic_switch(another_tool_armed(), 3, true);
+  EXPECT_FALSE(plan.ok);
+  EXPECT_EQ(plan.error, ac::kRefusalNoTopicInSlot);
+  PickTopicSwitchFacts many = another_tool_armed();
+  many.option_count = 9;
+  plan = plan_pick_topic_switch(many, ac::kPickTopicSlots, true);
+  EXPECT_FALSE(plan.ok) << "the page has four switches whatever the host holds";
+  EXPECT_EQ(plan.error, ac::kRefusalNoTopicInSlot);
+
+  PickTopicSwitchFacts none;
+  none.option_count = 2;
+  plan = plan_pick_topic_switch(none, 0, true);
+  EXPECT_FALSE(plan.ok);
+  EXPECT_EQ(plan.error, ac::kRefusalNoPickTool);
+  // A mode of the desktop and no pick tool open: nothing to choose a topic of.
+  none.armed_other = true;
+  EXPECT_EQ(plan_pick_topic_switch(none, 0, true).error, ac::kRefusalNoPickTool);
+}
+
+TEST(ArControlPanelPickTopicSwitch, WithNoPickToolOpenThePressMeansTheArmedMode)
+{
+  PickTopicSwitchFacts facts;
+  facts.armed_mode = ArPickMode::InitialPose;
+  facts.option_count = 2;
+  facts.chosen_index = 0;
+  const PickTopicSwitchPlan plan = plan_pick_topic_switch(facts, 1, true);
+  ASSERT_TRUE(plan.ok) << plan.error;
+  EXPECT_EQ(plan.mode, ArPickMode::InitialPose);
+  EXPECT_TRUE(plan.set_topic);
+  EXPECT_FALSE(plan.arm);
+}
+
+TEST(ArControlPanelPickTopicSwitch, TheWidgetsOfTheSwitchesStillRouteToSetPickTopic)
+{
+  // The ids and the action are unchanged: only what the host does with the press differs.
+  for (std::size_t slot = 0; slot < ac::kPickTopicSlots; ++slot) {
+    const ControlPanelRouting routing =
+      route(ac::pick_topic_toggle_id(slot), ac::kActionPickTopic, UiValue(true));
+    ASSERT_TRUE(routing.ok) << routing.error;
+    EXPECT_EQ(routing.command.kind, Kind::SetPickTopic);
+    EXPECT_EQ(routing.command.slot, slot);
+    EXPECT_TRUE(routing.command.on);
+  }
+  // The notice is not pressable.
+  for (const char * id : {ac::kIdPickOther, ac::kIdPickOtherTitle, ac::kIdPickOtherLine,
+      ac::kIdPickOtherHint})
+  {
+    expect_refused(route(id, ""), "has no action");
+  }
+}
+
+// --- The Auto-confirm switch ---------------------------------------------------------------------
+
+TEST(ArControlPanelAutoConfirm, TheSwitchGivesSetAutoConfirmWithItsValue)
+{
+  for (const bool on : {true, false}) {
+    const ControlPanelRouting r =
+      route(ac::kIdPickAutoConfirm, ac::kActionPickAutoConfirm, UiValue(on));
+    ASSERT_TRUE(r.ok) << r.error;
+    EXPECT_EQ(r.command.kind, Kind::SetAutoConfirm);
+    EXPECT_EQ(r.command.on, on);
+  }
+  EXPECT_TRUE(route(ac::kIdPickAutoConfirm, "", UiValue(true)).ok)
+    << "no action named reads as the declared one";
+  expect_refused(route(ac::kIdPickAutoConfirm, ac::kActionPickAutoConfirm), "auto-confirm switch");
+  expect_refused(
+    route(ac::kIdPickAutoConfirm, ac::kActionPickAutoConfirm, UiValue("on")),
+    "an auto-confirm switch needs on or off");
+  expect_refused(
+    route(ac::kIdPickAutoConfirm, ac::kActionPickArm, UiValue(true)),
+    "declares action 'cp.pick.auto_confirm'");
+  // A frame cannot turn another widget into the switch.
+  expect_refused(
+    route("cp_pick_arm", ac::kActionPickAutoConfirm, UiValue(true)),
+    "declares action 'cp.pick.arm'");
+  // It acts at once: no render tick is needed.
+  EXPECT_FALSE(qar_rviz_streaming::control_command_is_deferred(Kind::SetAutoConfirm));
+}
+
+TEST(ArControlPanelAutoConfirm, TheEnvironmentDecidesAndAWaitingPickBlocksTurningItOn)
+{
+  using qar_rviz_streaming::auto_confirm_refusal;
+  using qar_rviz_streaming::AutoConfirmFacts;
+  AutoConfirmFacts facts;
+  EXPECT_EQ(auto_confirm_refusal(facts, true), "");
+  EXPECT_EQ(auto_confirm_refusal(facts, false), "");
+
+  facts.pick_pending = true;
+  EXPECT_EQ(auto_confirm_refusal(facts, true), ac::kRefusalConfirmFirst);
+  EXPECT_EQ(auto_confirm_refusal(facts, false), "") << "turning it off never strands a pick";
+
+  facts.environment_decides = true;
+  EXPECT_EQ(auto_confirm_refusal(facts, true), ac::kRefusalAutoConfirmFromEnvironment);
+  EXPECT_EQ(auto_confirm_refusal(facts, false), ac::kRefusalAutoConfirmFromEnvironment);
+  facts.pick_pending = false;
+  EXPECT_EQ(auto_confirm_refusal(facts, true), ac::kRefusalAutoConfirmFromEnvironment);
+  EXPECT_STREQ(ac::kRefusalAutoConfirmFromEnvironment, "Auto-confirm is set by the environment");
+}
+
+// --- The Writable switch of a topic --------------------------------------------------------------
+
+namespace
+{
+
+using qar_rviz_streaming::plan_topic_writable;
+using qar_rviz_streaming::TopicWritableAction;
+using qar_rviz_streaming::TopicWritableFacts;
+
+TopicWritableFacts topic_facts(bool chosen, bool writable, bool can_write = true)
+{
+  TopicWritableFacts facts;
+  facts.is_topic = true;
+  facts.can_write = can_write;
+  facts.chosen = chosen;
+  facts.writable = writable;
+  return facts;
+}
+
+}  // namespace
+
+TEST(ArControlPanelTopicWritable, TheWidgetsOfTheSwitchesRouteToSetTopicWritableWithTheirSlot)
+{
+  for (std::size_t slot = 0; slot < ac::kListSlots; ++slot) {
+    for (const bool on : {true, false}) {
+      const ControlPanelRouting r =
+        route(ac::topic_writable_id(slot), ac::kActionTopicWritable, UiValue(on));
+      ASSERT_TRUE(r.ok) << slot << ": " << r.error;
+      EXPECT_EQ(r.command.kind, Kind::SetTopicWritable);
+      EXPECT_EQ(r.command.slot, slot);
+      EXPECT_EQ(r.command.on, on);
+    }
+    // The switch of the topic itself is a widget of its own and keeps its command.
+    const ControlPanelRouting topic =
+      route(ac::topic_toggle_id(slot), ac::kActionTopicToggle, UiValue(true));
+    ASSERT_TRUE(topic.ok) << topic.error;
+    EXPECT_EQ(topic.command.kind, Kind::SetTopicOn);
+  }
+  expect_refused(route("cp_topicw_5", ac::kActionTopicWritable, UiValue(true)), "unknown control");
+  expect_refused(route("cp_topicw_05", ac::kActionTopicWritable, UiValue(true)), "unknown control");
+  expect_refused(
+    route(ac::topic_writable_id(0), ac::kActionTopicWritable, UiValue(1)),
+    "a writable switch needs on or off");
+  expect_refused(
+    route(ac::topic_writable_id(0), ac::kActionTopicToggle, UiValue(true)),
+    "declares action 'cp.topic.writable'");
+  expect_refused(
+    route(ac::topic_toggle_id(0), ac::kActionTopicWritable, UiValue(true)),
+    "declares action 'cp.topic.toggle'");
+}
+
+TEST(ArControlPanelTopicWritable, ATopicThatIsNotInThePanelIsAddedWritable)
+{
+  const auto plan = plan_topic_writable(topic_facts(false, false), true);
+  ASSERT_TRUE(plan.ok) << plan.error;
+  EXPECT_EQ(plan.action, TopicWritableAction::AddWritable);
+  EXPECT_FALSE(plan.resync);
+}
+
+TEST(ArControlPanelTopicWritable, ATopicInThePanelChangesItsViewBothWays)
+{
+  const auto up = plan_topic_writable(topic_facts(true, false), true);
+  ASSERT_TRUE(up.ok) << up.error;
+  EXPECT_EQ(up.action, TopicWritableAction::MakeWritable);
+  EXPECT_FALSE(up.resync);
+  const auto down = plan_topic_writable(topic_facts(true, true), false);
+  ASSERT_TRUE(down.ok) << down.error;
+  EXPECT_EQ(down.action, TopicWritableAction::MakeReadOnly);
+  EXPECT_FALSE(down.resync);
+}
+
+TEST(ArControlPanelTopicWritable, APressThatChangesNothingAsksForAResync)
+{
+  // Already writable, turned on again.
+  auto plan = plan_topic_writable(topic_facts(true, true), true);
+  ASSERT_TRUE(plan.ok);
+  EXPECT_EQ(plan.action, TopicWritableAction::None);
+  EXPECT_TRUE(plan.resync);
+  // Read-only in the panel, turned off.
+  plan = plan_topic_writable(topic_facts(true, false), false);
+  ASSERT_TRUE(plan.ok);
+  EXPECT_EQ(plan.action, TopicWritableAction::None);
+  EXPECT_TRUE(plan.resync);
+  // Not in the panel: there is nothing to turn off.
+  plan = plan_topic_writable(topic_facts(false, false), false);
+  ASSERT_TRUE(plan.ok);
+  EXPECT_EQ(plan.action, TopicWritableAction::None);
+  EXPECT_TRUE(plan.resync);
+}
+
+TEST(ArControlPanelTopicWritable, ASlotWithoutATopicOrATopicWithoutAWritableViewIsRefused)
+{
+  const auto none = plan_topic_writable(TopicWritableFacts{}, true);
+  EXPECT_FALSE(none.ok);
+  EXPECT_EQ(none.error, ac::kRefusalNoTopicInSlot);
+  EXPECT_EQ(none.action, TopicWritableAction::None);
+
+  for (const bool on : {true, false}) {
+    const auto plan = plan_topic_writable(topic_facts(true, false, false), on);
+    EXPECT_FALSE(plan.ok);
+    EXPECT_EQ(plan.error, ac::kRefusalNotWritable);
+    EXPECT_EQ(plan.action, TopicWritableAction::None);
+  }
+  EXPECT_STREQ(ac::kRefusalNotWritable, "This topic has no writable view");
 }

@@ -278,6 +278,9 @@ const char kComponentCssControls[] = R"QARCSS(
 .qar-table th,.qar-table td{height:var(--qar-row);padding:0 var(--qar-pad-tight);text-align:left;border-bottom:var(--qar-border-w) solid var(--qar-border);white-space:nowrap}
 .qar-table th{font-size:var(--qar-font-small);color:var(--qar-muted);font-weight:600;text-transform:uppercase;letter-spacing:.04em}
 .qar-table td.qar-num{text-align:right}
+.qar-table th.qar-num{text-align:right}
+.qar-table th .qar-unit{text-transform:none}
+.qar-table td:not(.qar-num){white-space:normal;word-break:break-word;overflow-wrap:anywhere}
 .qar-table tr:last-child td{border-bottom:0}
 .qar-pager{display:flex;align-items:center;justify-content:space-between;gap:var(--qar-touch-gap)}
 .qar-pager-info{color:var(--qar-muted);font-size:var(--qar-font-small)}
@@ -343,6 +346,11 @@ const char kComponentCssControls[] = R"QARCSS(
 [data-qar-pager] body{height:100%;overflow:hidden;position:relative}
 [data-qar-pager] .qar-panel{height:100%;min-height:0;overflow-y:auto;padding-right:calc(var(--qar-touch) + var(--qar-gap) * 3)}
 
+/* A page inside a frame of another page (the runtime sets data-qar-embedded on <html>) leaves the
+   title, the connection chip, the status line and the pop-out back bar to the outer page. Its own
+   rail stays: the page pages inside the frame. */
+[data-qar-embedded] .qar-header,[data-qar-embedded] .qar-footer,[data-qar-embedded] .qar-conn-overlay,[data-qar-embedded] [data-qar-id="tp_back_bar"]{display:none}
+
 /* Fallback spacing for engines that parse `gap` but do not apply it to flex
    containers (WebKit < 611, i.e. Safari < 14.1 - which is what Ultralight 1.3
    reports). The runtime measures real gap support at boot and only then sets
@@ -359,6 +367,108 @@ const char kComponentCssControls[] = R"QARCSS(
 [data-qar-nogap] .qar-scroll>*+*{margin-top:var(--qar-touch-gap)}
 [data-qar-nogap] .qar-row>*{margin-right:var(--qar-gap);margin-bottom:var(--qar-gap)}
 [data-qar-nogap] .qar-choice>*,[data-qar-nogap] .qar-vector>*,[data-qar-nogap] .qar-quat>*,[data-qar-nogap] .qar-euler>*{margin-right:var(--qar-touch-gap);margin-bottom:var(--qar-touch-gap)}
+)QARCSS";
+
+// The rules of the optional primitives (render_primitives_css). Same rules as above: sizes come
+// from the :root custom properties, no :hover. The drawing of an animation is the exception: its
+// stroke width and text size are numbers of the 400 x 224 view box, which scales with the
+// picture, so a theme variable there would be scaled twice.
+const char kPrimitivesCss[] = R"QARCSS(
+.qar-detail{display:block;font-size:var(--qar-font-small);font-weight:400;line-height:1.2;color:var(--qar-muted);word-break:break-word;min-width:0}
+.qar-detail:empty{display:none}
+.qar-btn-lines,.qar-toggle-lines{display:flex;flex-direction:column;flex:1 1 auto;min-width:0;line-height:1.2}
+.qar-btn-lines{align-items:center;text-align:center}
+.qar-toggle-lines{align-items:flex-start;text-align:left}
+.qar-button-compact .qar-action{min-height:var(--qar-touch)}
+.qar-choice-compact .qar-choice{flex-wrap:nowrap}
+.qar-choice-compact .qar-chip{flex:1 1 0;min-width:0}
+.qar-button-compact .qar-btn,.qar-choice-compact .qar-chip{white-space:nowrap;overflow:hidden}
+.qar-button-compact .qar-btn>span,.qar-btn-lines>*{min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.qar-status-compact .qar-status{min-height:var(--qar-chip);padding:0 var(--qar-pad-tight)}
+.qar-status-text:empty{display:none}
+.qar-status .qar-detail{flex:1 1 auto;color:var(--qar-text);max-height:calc(var(--qar-font-small) * 2.4);overflow:hidden}
+.qar-value .qar-detail{margin-top:calc(var(--qar-gap-tight) / 2)}
+.qar-value-compact .qar-detail{display:inline;margin:0}
+.qar-row[data-qar-cols]{flex-wrap:nowrap;gap:var(--qar-touch-gap)}
+.qar-row[data-qar-cols="2"]>*{flex:0 0 calc((100% - var(--qar-touch-gap)) / 2)}
+.qar-row[data-qar-cols="3"]>*{flex:0 0 calc((100% - var(--qar-touch-gap) * 2) / 3)}
+.qar-row[data-qar-weights]{flex-wrap:nowrap;gap:var(--qar-touch-gap);align-items:center}
+.qar-label-small{font-size:var(--qar-font-small);color:var(--qar-muted);line-height:1.3}
+.qar-status-compact .qar-status-text{font-size:var(--qar-font)}
+.qar-column[data-qar-min-rows="1"]{min-height:var(--qar-touch)}
+.qar-column[data-qar-min-rows="2"]{min-height:calc(var(--qar-touch) * 2 + var(--qar-touch-gap))}
+.qar-column[data-qar-min-rows="3"]{min-height:calc(var(--qar-touch) * 3 + var(--qar-touch-gap) * 2)}
+.qar-column[data-qar-min-rows="4"]{min-height:calc(var(--qar-touch) * 4 + var(--qar-touch-gap) * 3)}
+.qar-column[data-qar-min-rows="5"]{min-height:calc(var(--qar-touch) * 5 + var(--qar-touch-gap) * 4)}
+.qar-column[data-qar-min-rows="6"]{min-height:calc(var(--qar-touch) * 6 + var(--qar-touch-gap) * 5)}
+.qar-row[data-qar-weights]>*{flex:1 1 0;min-width:0}
+.qar-row[data-qar-weights]>.qar-w2{flex-grow:2}
+.qar-row[data-qar-weights]>.qar-w3{flex-grow:3}
+.qar-row[data-qar-weights]>.qar-w4{flex-grow:4}
+.qar-row[data-qar-weights]>.qar-w5{flex-grow:5}
+.qar-row[data-qar-weights]>.qar-w6{flex-grow:6}
+.qar-row[data-qar-weights]>.qar-w7{flex-grow:7}
+.qar-row[data-qar-weights]>.qar-w8{flex-grow:8}
+[data-qar-nogap] .qar-row[data-qar-cols]>*,[data-qar-nogap] .qar-row[data-qar-weights]>*{margin-right:var(--qar-touch-gap);margin-bottom:0}
+[data-qar-nogap] .qar-row[data-qar-cols]>*:last-child,[data-qar-nogap] .qar-row[data-qar-weights]>*:last-child{margin-right:0}
+.qar-widget[data-qar-active="1"] .qar-btn,.qar-widget[data-qar-active="1"] .qar-toggle,.qar-widget[data-qar-active="a"] .qar-btn,.qar-widget[data-qar-active="a"] .qar-toggle{background:var(--qar-accent);color:var(--qar-accent-text);border-color:var(--qar-accent);box-shadow:inset 0 calc(var(--qar-focus) * -1) 0 0 var(--qar-accent-text)}
+.qar-widget[data-qar-active="b"] .qar-btn,.qar-widget[data-qar-active="b"] .qar-toggle{background:var(--qar-warn);color:var(--qar-accent-text);border-color:var(--qar-warn);box-shadow:inset 0 calc(var(--qar-focus) * -1) 0 0 var(--qar-accent-text)}
+.qar-widget[data-qar-active="1"] .qar-detail,.qar-widget[data-qar-active="a"] .qar-detail,.qar-widget[data-qar-active="b"] .qar-detail{color:var(--qar-accent-text)}
+[data-qar-indent="1"]{margin-left:calc(var(--qar-gap) * 1.75)}
+[data-qar-indent="2"]{margin-left:calc(var(--qar-gap) * 3.5)}
+[data-qar-indent="3"]{margin-left:calc(var(--qar-gap) * 5.25)}
+[data-qar-indent="4"]{margin-left:calc(var(--qar-gap) * 7)}
+[data-qar-indent="5"]{margin-left:calc(var(--qar-gap) * 8.75)}
+[data-qar-indent="6"]{margin-left:calc(var(--qar-gap) * 10.5)}
+[data-qar-disabled="1"]{opacity:.4}
+[data-qar-disabled="1"] .qar-btn,[data-qar-disabled="1"] .qar-toggle{cursor:default}
+[data-qar-socket="offline"] .qar-panel-body,[data-qar-socket="stale"] .qar-panel-body{opacity:.4}
+.qar-panel-overlay{position:relative}
+.qar-conn-overlay{position:absolute;top:var(--qar-pad);right:var(--qar-pad);z-index:1}
+[data-qar-pager] .qar-conn-overlay{right:calc(var(--qar-touch) + var(--qar-gap) * 3)}
+.qar-panel-overlay .qar-panel-body>:first-child{padding-right:calc(var(--qar-block) + var(--qar-pad-tight) + var(--qar-gap-tight) / 2)}
+[data-qar-embedded] .qar-panel-overlay .qar-panel-body>:first-child{padding-right:0}
+.qar-hosted{height:100vh;min-height:0;overflow:hidden}
+.qar-hosted .qar-panel-body{flex:1 1 auto;min-height:0}
+.qar-hosted .qar-scroll-host{flex:1 1 auto;min-height:0;overflow:hidden}
+.qar-column.qar-scroll-host{padding:calc(var(--qar-focus) + var(--qar-border-w))}
+.qar-frame-host{position:relative;flex:1 1 auto;min-height:var(--qar-block)}
+.qar-column>.qar-frame-host,.qar-section-body>.qar-frame-host,.qar-panel-body>.qar-frame-host{flex-shrink:1}
+.qar-frame{position:absolute;top:0;left:0;width:100%;height:100%;border:0;background:var(--qar-bg)}
+.qar-frame[data-qar-ready="0"]{visibility:hidden}
+.qar-frame-loading{position:absolute;top:0;left:0;right:0;bottom:0;display:flex;align-items:center;justify-content:center;padding:var(--qar-pad);text-align:center;color:var(--qar-muted);word-break:break-word}
+.qar-frame[data-qar-ready="1"]+.qar-frame-loading,.qar-frame-loading:empty{display:none}
+.qar-notice{padding:var(--qar-pad-tight);border-radius:var(--qar-radius);background:var(--qar-raised);gap:var(--qar-gap-micro)}
+.qar-notice-warn{border-left:var(--qar-gap-tight) solid var(--qar-warn)}
+.qar-notice-warn>*{margin:0;line-height:1.25}
+.qar-notice-warn>:nth-child(1){font-size:var(--qar-font-value);font-weight:700;color:var(--qar-warn)}
+.qar-notice-warn>:nth-child(2){font-size:var(--qar-font);color:var(--qar-text)}
+.qar-notice-warn>:nth-child(3){font-size:var(--qar-font-small);color:var(--qar-muted)}
+.qar-notice-warn>:empty{display:none}
+[data-qar-pager] .qar-hosted{overflow-y:hidden}
+.qar-fold{width:100%;justify-content:flex-start;text-align:left;gap:var(--qar-pad-tight)}
+.qar-fold-title{min-width:0;word-break:break-word}
+.qar-caret{flex:none;min-width:1.2em;text-align:center}
+.qar-caret-c{display:none}
+[data-qar-collapsed="1"]>.qar-fold .qar-caret-c,[data-qar-collapsed="1"]>.qar-section-title .qar-caret-c{display:inline}
+[data-qar-collapsed="1"]>.qar-fold .qar-caret-o,[data-qar-collapsed="1"]>.qar-section-title .qar-caret-o{display:none}
+[data-qar-collapsed="1"]>.qar-fold-body,[data-qar-collapsed="1"]>.qar-section-body,[data-qar-collapsed="1"]>.qar-subtitle{display:none}
+.qar-icon{flex:none;font-size:var(--qar-font-value);line-height:1}
+.qar-icon-svg{display:block;width:1.6em;height:1.6em}
+.qar-pad .qar-button-widget .qar-action{min-height:calc(var(--qar-touch) * 2);flex-direction:column;gap:var(--qar-gap-micro);white-space:normal;line-height:1.15;overflow:visible}
+.qar-anim{align-items:center}
+.qar-anim-svg{display:block;width:calc(var(--qar-block) * 10 / 3);height:calc(var(--qar-block) * 28 / 15);max-width:100%;border-radius:var(--qar-radius);background:var(--qar-raised)}
+.qar-anim-svg line,.qar-anim-svg polyline,.qar-anim-svg circle,.qar-anim-svg rect{fill:none;stroke:currentColor;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}
+.qar-anim-svg text{fill:currentColor;stroke:none;font-size:18px}
+.qar-anim-svg .qar-anim-fill{fill:currentColor}
+.qar-anim-ink{color:var(--qar-text)}
+.qar-anim-accent,.qar-anim-a{color:var(--qar-accent)}
+.qar-anim-muted{color:var(--qar-muted)}
+.qar-anim-b{color:var(--qar-warn)}
+.qar-anim-warn{color:var(--qar-err)}
+.qar-anim-caption{margin:0;min-height:calc(var(--qar-font) * 1.4);text-align:center;word-break:break-word}
+[data-qar-noanim] .qar-anim-svg{display:none}
+[data-qar-noanim] .qar-anim-caption{display:block !important;text-align:left}
 )QARCSS";
 
 void
@@ -442,6 +552,12 @@ render_theme_css(const ArTheme & theme)
   out += kComponentCssFlow;
   out += kComponentCssControls;
   return out;
+}
+
+std::string
+render_primitives_css(const ArTheme &)
+{
+  return kPrimitivesCss;
 }
 
 }  // namespace qar_ui_model

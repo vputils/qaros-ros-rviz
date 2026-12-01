@@ -104,6 +104,15 @@ struct FakeGesture
   std::int64_t unix_ns = 1;
 };
 
+/// A gesture event of a GUI panel, as the fake delivers it.
+struct FakePanelGesture
+{
+  QarPeerId source{};
+  QarGuiPanelGestureKind kind = QAR_GUI_PANEL_GESTURE_KIND_TAP;
+  QarGesturePhase phase = QAR_GESTURE_PHASE_INSTANT;
+  std::uint64_t gesture_id = 0;
+};
+
 /// One call into the fake library.
 struct Call
 {
@@ -135,6 +144,7 @@ struct OnboardRequest
 struct PanelInfo
 {
   std::string common_name;
+  std::string display_name;
   QarGuiPanelState state = QAR_GUI_PANEL_STATE_VISIBLE;
   bool is_url = false;
   std::string uri;
@@ -232,6 +242,16 @@ public:
   /// returned. The state the fake holds for the panel is not changed. Does nothing for a panel
   /// that does not exist.
   void deliver_panel_state(const std::string & common_name, QarGuiPanelState state);
+  /// Sets the pose the fake holds for the GUI panel named @p common_name, as the runtime does
+  /// when the operator moves the panel. False for a panel that does not exist.
+  bool set_panel_pose(const std::string & common_name, const QarPose & pose);
+  /// Removes the GUI panel named @p common_name from the panels the fake lists, as a runtime that
+  /// lost the panel does. False for a panel that does not exist.
+  bool forget_panel(const std::string & common_name);
+  /// Delivers @p gesture to the gesture subscriptions of the GUI panel named @p common_name, on a
+  /// thread of the fake library, and returns when the callbacks returned. Does nothing for a panel
+  /// that does not exist or that nobody watches.
+  void deliver_panel_gesture(const std::string & common_name, const FakePanelGesture & gesture);
 
   // --- observation ---------------------------------------------------------------------------
   std::vector<Call> calls() const;
@@ -275,7 +295,7 @@ public:
   int render_frames_shown() const;
   /// Gesture subscriptions of app volumes that are active.
   int gesture_subscriptions() const;
-  /// Gesture subscriptions of GUI panels that are active (the fake delivers none).
+  /// Gesture subscriptions of GUI panels that are active.
   int panel_gesture_subscriptions() const;
   /// Runtimes that were created and not destroyed, and how many creates succeeded.
   int live_runtimes() const;

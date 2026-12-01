@@ -263,9 +263,8 @@ TEST(UiModelBindings, ValidateRejectsBadPaths)
   EXPECT_TRUE(problems_of(
       widgets::section("s", "S").with_visible_binding("s.show")
       .add(widgets::label("l", "L").with_visible_binding("l.show"))).empty());
-  EXPECT_TRUE(has_problem(
-      problems_of(widgets::label("l", "L").with_label_binding("l.text")),
-      ProblemSeverity::Warning, "l", "label binding"));
+  // (A label shows its bound text itself, so it is not warned about.)
+  EXPECT_TRUE(problems_of(widgets::label("l", "L").with_label_binding("l.text")).empty());
   EXPECT_TRUE(has_problem(
       problems_of(widgets::section("s", "S").with_label_binding("s.text")),
       ProblemSeverity::Warning, "s", "label binding"));
@@ -289,7 +288,9 @@ TEST(UiModelBindings, RendererUnchangedWithoutBindings)
 
   // The markup, the stylesheet and the JSON blocks of a model that does not use the fields, as
   // one fingerprint: a change here is a change to the DOM contract of every existing page.
-  EXPECT_EQ(fingerprint(html), 10357678453052081785ULL) << html.size();
+  // The model holds an orientation widget, whose `data-qar-display` attribute stands inside its
+  // opening tag; an attribute after the tag would show as text above the widget.
+  EXPECT_EQ(fingerprint(html), 7436061853160602960ULL) << html.size();
 
   // Setting the fields to nothing changes nothing.
   UiModel emptied = model;

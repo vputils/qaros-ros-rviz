@@ -44,6 +44,9 @@ const WidgetTypeName kWidgetTypeNames[] = {
   {WidgetType::TimeSeries, "chart"},
   {WidgetType::Image, "image"},
   {WidgetType::JsonInspector, "json"},
+  {WidgetType::Animation, "animation"},
+  {WidgetType::Frame, "frame"},
+  {WidgetType::ListPicker, "listpicker"},
 };
 
 }  // namespace
@@ -89,6 +92,7 @@ is_input(WidgetType type)
     case WidgetType::Choice:
     case WidgetType::Vector3:
     case WidgetType::Quaternion:
+    case WidgetType::ListPicker:
       return true;
     default:
       return false;
@@ -98,7 +102,8 @@ is_input(WidgetType type)
 bool
 is_bindable(WidgetType type)
 {
-  return !is_container(type) && type != WidgetType::Label;
+  return !is_container(type) && type != WidgetType::Label && type != WidgetType::Animation &&
+         type != WidgetType::Frame;
 }
 
 const char *
@@ -162,6 +167,86 @@ quaternion_display_from_string(std::string_view text, QuaternionDisplay & out)
   return false;
 }
 
+namespace
+{
+
+struct ShapeKindName
+{
+  AnimationShapeKind kind;
+  const char * name;
+};
+
+const ShapeKindName kShapeKindNames[] = {
+  {AnimationShapeKind::Line, "line"},
+  {AnimationShapeKind::Polyline, "polyline"},
+  {AnimationShapeKind::Circle, "circle"},
+  {AnimationShapeKind::Rect, "rect"},
+  {AnimationShapeKind::Text, "text"},
+};
+
+struct InkName
+{
+  AnimationInk ink;
+  const char * name;
+};
+
+const InkName kInkNames[] = {
+  {AnimationInk::Ink, "ink"},
+  {AnimationInk::Accent, "accent"},
+  {AnimationInk::Muted, "muted"},
+  {AnimationInk::A, "a"},
+  {AnimationInk::B, "b"},
+  {AnimationInk::Warn, "warn"},
+};
+
+}  // namespace
+
+const char *
+to_string(AnimationShapeKind kind)
+{
+  for (const ShapeKindName & entry : kShapeKindNames) {
+    if (entry.kind == kind) {
+      return entry.name;
+    }
+  }
+  return "unknown";
+}
+
+bool
+animation_shape_kind_from_string(std::string_view text, AnimationShapeKind & out)
+{
+  for (const ShapeKindName & entry : kShapeKindNames) {
+    if (text == entry.name) {
+      out = entry.kind;
+      return true;
+    }
+  }
+  return false;
+}
+
+const char *
+to_string(AnimationInk ink)
+{
+  for (const InkName & entry : kInkNames) {
+    if (entry.ink == ink) {
+      return entry.name;
+    }
+  }
+  return "unknown";
+}
+
+bool
+animation_ink_from_string(std::string_view text, AnimationInk & out)
+{
+  for (const InkName & entry : kInkNames) {
+    if (text == entry.name) {
+      out = entry.ink;
+      return true;
+    }
+  }
+  return false;
+}
+
 const char *
 to_string(ProblemSeverity severity)
 {
@@ -190,6 +275,111 @@ Widget &
 Widget::with_visible_binding(std::string path)
 {
   visible_binding = std::move(path);
+  return *this;
+}
+
+Widget &
+Widget::with_visible_equals(UiValue value)
+{
+  visible_equals = std::move(value);
+  return *this;
+}
+
+Widget &
+Widget::with_detail_binding(std::string path)
+{
+  detail_binding = std::move(path);
+  return *this;
+}
+
+Widget &
+Widget::with_active_binding(std::string path)
+{
+  active_binding = std::move(path);
+  return *this;
+}
+
+Widget &
+Widget::with_indent_binding(std::string path)
+{
+  indent_binding = std::move(path);
+  return *this;
+}
+
+Widget &
+Widget::with_enabled_binding(std::string path)
+{
+  enabled_binding = std::move(path);
+  return *this;
+}
+
+Widget &
+Widget::with_cols(int count)
+{
+  cols = count;
+  return *this;
+}
+
+Widget &
+Widget::with_min_rows(int rows)
+{
+  min_rows = rows;
+  return *this;
+}
+
+Widget &
+Widget::with_weight(int share)
+{
+  weight = share;
+  return *this;
+}
+
+Widget &
+Widget::with_scroll_host(bool value)
+{
+  scroll_host = value;
+  return *this;
+}
+
+Widget &
+Widget::with_src_binding(std::string path)
+{
+  src_binding = std::move(path);
+  return *this;
+}
+
+Widget &
+Widget::with_ready_binding(std::string path)
+{
+  ready_binding = std::move(path);
+  return *this;
+}
+
+Widget &
+Widget::with_loading_binding(std::string path)
+{
+  loading_binding = std::move(path);
+  return *this;
+}
+
+Widget &
+Widget::with_tone(std::string name)
+{
+  tone = std::move(name);
+  return *this;
+}
+
+Widget &
+Widget::with_icon(std::string name)
+{
+  icon = std::move(name);
+  return *this;
+}
+
+Widget &
+Widget::with_collapse(std::string state)
+{
+  collapse = std::move(state);
   return *this;
 }
 
@@ -275,6 +465,41 @@ Widget &
 Widget::with_compact(bool value)
 {
   compact = value;
+  return *this;
+}
+
+Widget &
+Widget::with_typed_entry(bool value)
+{
+  typed_entry = value;
+  return *this;
+}
+
+Widget &
+Widget::with_slider_components(bool value)
+{
+  slider_components = value;
+  return *this;
+}
+
+Widget &
+Widget::with_options_binding(std::string path)
+{
+  options_binding = std::move(path);
+  return *this;
+}
+
+Widget &
+Widget::with_empty_text(std::string text)
+{
+  empty_text = std::move(text);
+  return *this;
+}
+
+Widget &
+Widget::with_unlisted_text(std::string text)
+{
+  unlisted_text = std::move(text);
   return *this;
 }
 
@@ -476,6 +701,29 @@ json_inspector(std::string id, std::string binding)
   return make(WidgetType::JsonInspector, std::move(id)).with_binding(std::move(binding));
 }
 
+Widget
+animation(std::string id, std::vector<AnimationFrame> frames)
+{
+  Widget widget = make(WidgetType::Animation, std::move(id));
+  widget.frames = std::move(frames);
+  return widget;
+}
+
+Widget
+frame(std::string id, std::string title, std::string src_binding)
+{
+  return make(WidgetType::Frame, std::move(id))
+         .with_label(std::move(title)).with_src_binding(std::move(src_binding));
+}
+
+Widget
+list_picker(std::string id, std::string binding, std::string label, std::string options_binding)
+{
+  return make(WidgetType::ListPicker, std::move(id))
+         .with_binding(std::move(binding)).with_label(std::move(label))
+         .with_options_binding(std::move(options_binding));
+}
+
 }  // namespace widgets
 
 // ---------------------------------------------------------------------------
@@ -603,6 +851,232 @@ private:
     }
   }
 
+  // The optional bindings and layout switches that the pages of the AR control panel use.
+  void check_primitives(const Widget & w)
+  {
+    const std::string & id = w.id;
+    if (!w.visible_equals.is_null()) {
+      if (w.visible_binding.empty()) {
+        error(id, "showEq needs a visibility binding");
+      }
+      if (!w.visible_equals.is_bool() && !w.visible_equals.is_number() &&
+        !w.visible_equals.is_string())
+      {
+        error(id, "showEq must be a scalar");
+      }
+    }
+    check_optional_path(id, "detail binding", w.detail_binding);
+    check_optional_path(id, "active binding", w.active_binding);
+    check_optional_path(id, "indent binding", w.indent_binding);
+    check_optional_path(id, "enabled binding", w.enabled_binding);
+    const bool has_caption_widget = w.type == WidgetType::Toggle || w.type == WidgetType::Button ||
+      w.type == WidgetType::ValueDisplay || w.type == WidgetType::StatusLight;
+    if (!w.detail_binding.empty() && !has_caption_widget) {
+      warning(id, "detail binding is only honoured by toggles, buttons, value readouts and "
+        "status lights");
+    }
+    if (!w.active_binding.empty() && w.type != WidgetType::Button && w.type != WidgetType::Toggle) {
+      warning(id, "active binding is only honoured by buttons and toggles");
+    }
+    if (!w.indent_binding.empty() && w.type != WidgetType::Row && w.type != WidgetType::Button) {
+      warning(id, "indent binding is only honoured by rows and buttons");
+    }
+    if (!w.enabled_binding.empty() && w.type != WidgetType::Button &&
+      w.type != WidgetType::Toggle && w.type != WidgetType::Choice)
+    {
+      warning(id, "enabled binding is only honoured by buttons, toggles and choices");
+    }
+    if (w.cols != 0 && (w.type != WidgetType::Row || (w.cols != 2 && w.cols != 3))) {
+      error(id, "cols is 2 or 3 and belongs to a row");
+    }
+    if (w.min_rows != 0 && (w.type != WidgetType::Column || w.min_rows < 1 || w.min_rows > 6)) {
+      error(id, "minRows is 1 to 6 and belongs to a column");
+    }
+    if (w.scroll_host) {
+      if (w.type != WidgetType::Column && w.type != WidgetType::Section) {
+        error(id, "a scroll host is a column or a section");
+      } else if (++scroll_hosts_ > 1) {
+        error(id, "a page has at most one scroll host");
+      }
+    }
+    if (w.type == WidgetType::Animation) {
+      check_animation(w);
+    } else if (!w.frames.empty()) {
+      error(id, "only an animation has frames");
+    }
+    check_optional_path(id, "source binding", w.src_binding);
+    check_optional_path(id, "ready binding", w.ready_binding);
+    check_optional_path(id, "loading binding", w.loading_binding);
+    if (w.type == WidgetType::Frame) {
+      if (w.src_binding.empty()) {
+        error(id, "frame requires a source binding (srcBind)");
+      }
+    } else if (!w.src_binding.empty() || !w.ready_binding.empty() || !w.loading_binding.empty()) {
+      error(id, "only a frame has srcBind, readyBind and loadingBind");
+    }
+    if (!w.tone.empty()) {
+      if (w.tone != "warn" && w.tone != "pad") {
+        error(id, "tone must be 'warn' or 'pad'");
+      }
+      if (!is_container(w.type) || w.type == WidgetType::Panel) {
+        error(id, "tone belongs to a row, a column or a section");
+      }
+    }
+    if (!w.icon.empty()) {
+      const bool known = w.icon == "up" || w.icon == "down" || w.icon == "left" ||
+        w.icon == "right" || w.icon == "turn-left" || w.icon == "turn-right" ||
+        w.icon == "curve-left" || w.icon == "curve-right";
+      if (!known) {
+        error(
+          id, "icon must be up, down, left, right, turn-left, turn-right, curve-left or "
+          "curve-right");
+      }
+      if (w.type != WidgetType::Button) {
+        error(id, "icon belongs to a button");
+      }
+    }
+    if (!w.collapse.empty()) {
+      if (w.collapse != "open" && w.collapse != "closed") {
+        error(id, "collapse must be 'open' or 'closed'");
+      }
+      if (w.type != WidgetType::Column && w.type != WidgetType::Section) {
+        error(id, "collapse belongs to a column or a section");
+      } else if (w.scroll_host) {
+        error(id, "a scroll host cannot collapse");
+      }
+    }
+  }
+
+  // The controls that are set without a keyboard.
+  void check_keyboard_free(const Widget & w)
+  {
+    const std::string & id = w.id;
+    check_optional_path(id, "options binding", w.options_binding);
+    if (w.type == WidgetType::ListPicker) {
+      if (w.options_binding.empty()) {
+        error(id, "listpicker requires an options binding (optionsBind)");
+      }
+    } else if (!w.options_binding.empty() || !w.empty_text.empty() || !w.unlisted_text.empty()) {
+      error(id, "only a listpicker has optionsBind, emptyText and unlistedText");
+    }
+    // A slider never has a field, so typedEntry false only states what it already is.
+    if (!w.typed_entry && w.type != WidgetType::NumberInput && w.type != WidgetType::Slider &&
+      w.type != WidgetType::Vector3 && w.type != WidgetType::Quaternion)
+    {
+      warning(id, "typedEntry is only honoured by number inputs, vectors and quaternions");
+    }
+    if (w.slider_components) {
+      if (w.type != WidgetType::Vector3 && w.type != WidgetType::Quaternion) {
+        error(id, "sliderComponents belongs to a vector3 or a quaternion");
+      } else if (w.type == WidgetType::Vector3 &&
+        (!w.min || !w.max || !(*w.min < *w.max) || !w.step))
+      {
+        error(id, "sliderComponents on a vector3 needs min < max and a step");
+      }
+    }
+  }
+
+  void check_animation(const Widget & w)
+  {
+    const std::string & id = w.id;
+    if (w.frames.empty() || w.frames.size() > kAnimationMaxFrames) {
+      error(id, "an animation has 1 to " + std::to_string(kAnimationMaxFrames) + " frames");
+    }
+    if (w.frame_ms < 50 || w.frame_ms > 5000) {
+      error(id, "frameMs must be within 50..5000");
+    }
+    if (w.hold_last_ms < 0 || w.hold_last_ms > 10000) {
+      error(id, "holdMs must be within 0..10000");
+    }
+    const auto printable_ascii = [](const std::string & text) {
+      for (const char c : text) {
+        if (c < 0x20 || c > 0x7e) {
+          return false;
+        }
+      }
+      return true;
+    };
+    for (std::size_t f = 0; f < w.frames.size(); ++f) {
+      const AnimationFrame & frame = w.frames[f];
+      const std::string where = "frame " + std::to_string(f) + ": ";
+      if (frame.shapes.size() > kAnimationMaxShapes) {
+        error(id, where + "more than " + std::to_string(kAnimationMaxShapes) + " shapes");
+      }
+      if (frame.caption.size() > kAnimationMaxCaptionBytes || !printable_ascii(frame.caption)) {
+        error(id, where + "the caption is at most " + std::to_string(kAnimationMaxCaptionBytes) +
+          " printable ASCII bytes");
+      }
+      for (std::size_t s = 0; s < frame.shapes.size(); ++s) {
+        const AnimationShape & shape = frame.shapes[s];
+        const std::string at = where + "shape " + std::to_string(s) + ": ";
+        std::size_t expected = 0;
+        switch (shape.kind) {
+          case AnimationShapeKind::Line:
+            expected = 4;
+            break;
+          case AnimationShapeKind::Circle:
+            expected = 3;
+            break;
+          case AnimationShapeKind::Rect:
+            expected = 4;
+            break;
+          case AnimationShapeKind::Text:
+            expected = 2;
+            break;
+          case AnimationShapeKind::Polyline:
+            if (shape.coords.size() < 4 || shape.coords.size() > 32 || shape.coords.size() % 2) {
+              error(id, at + "a polyline has 2 to 16 points");
+            }
+            expected = shape.coords.size();
+            break;
+        }
+        if (shape.coords.size() != expected) {
+          error(id, at + std::string(to_string(shape.kind)) + " needs " +
+            std::to_string(expected) + " numbers");
+          continue;
+        }
+        for (const double v : shape.coords) {
+          if (!std::isfinite(v)) {
+            error(id, at + "a coordinate is not finite");
+            break;
+          }
+        }
+        // Positions lie inside the view box; the radius and the size only have to be positive
+        // and finite (a shape may reach over the edge of the box, which then clips it).
+        const std::size_t positions =
+          shape.kind == AnimationShapeKind::Circle || shape.kind == AnimationShapeKind::Rect
+          ? 2 : shape.coords.size();
+        for (std::size_t i = 0; i < positions; ++i) {
+          const double limit = i % 2 == 0 ? kAnimationWidth : kAnimationHeight;
+          if (std::isfinite(shape.coords[i]) &&
+            (shape.coords[i] < 0.0 || shape.coords[i] > limit))
+          {
+            error(id, at + "a position lies outside the view box");
+            break;
+          }
+        }
+        if (shape.kind == AnimationShapeKind::Circle && !(shape.coords[2] > 0.0)) {
+          error(id, at + "the radius must be positive");
+        }
+        if (shape.kind == AnimationShapeKind::Rect &&
+          (!(shape.coords[2] > 0.0) || !(shape.coords[3] > 0.0)))
+        {
+          error(id, at + "the size of a rectangle must be positive");
+        }
+        if (shape.kind == AnimationShapeKind::Text) {
+          if (shape.text.empty() || shape.text.size() > kAnimationMaxTextBytes ||
+            !printable_ascii(shape.text))
+          {
+            error(id, at + "a text is 1 to " + std::to_string(kAnimationMaxTextBytes) +
+              " printable ASCII bytes");
+          }
+        } else if (!shape.text.empty()) {
+          error(id, at + "only a text shape has a text");
+        }
+      }
+    }
+  }
+
   void check(const Widget & w, const Widget * parent, std::size_t depth)
   {
     const std::string & id = w.id;
@@ -628,7 +1102,7 @@ private:
     if (w.editable && !is_input(w.type)) {
       error(id, type_name + " cannot be editable");
     }
-    if (w.type == WidgetType::Label && w.label.empty()) {
+    if (w.type == WidgetType::Label && w.label.empty() && w.label_binding.empty()) {
       warning(id, "label has no text");
     }
     if (w.min && w.max && *w.min > *w.max) {
@@ -646,8 +1120,19 @@ private:
     if (w.confirm && w.type != WidgetType::Button) {
       warning(id, "confirm is only honoured by buttons");
     }
-    if (w.compact && w.type != WidgetType::Toggle && w.type != WidgetType::ValueDisplay) {
-      warning(id, "compact is only honoured by toggles and value readouts");
+    if (w.compact && w.type != WidgetType::Toggle && w.type != WidgetType::ValueDisplay &&
+      w.type != WidgetType::Button && w.type != WidgetType::Choice &&
+      w.type != WidgetType::StatusLight && w.type != WidgetType::Label)
+    {
+      warning(id, "compact is only honoured by toggles, buttons, choices, status lights, labels "
+        "and value readouts");
+    }
+    check_primitives(w);
+    check_keyboard_free(w);
+    if (w.weight < 0 || w.weight > 8) {
+      error(id, "weight must be within 0..8");
+    } else if (w.weight > 0 && (parent == nullptr || parent->type != WidgetType::Row)) {
+      warning(id, "weight is only honoured by the children of a row");
     }
 
     // Binding syntax; required for every bindable type except the inspector
@@ -670,7 +1155,7 @@ private:
     // The caption and visibility bindings are paths into the same document, with the same grammar.
     check_optional_path(id, "label binding", w.label_binding);
     check_optional_path(id, "visibility binding", w.visible_binding);
-    if (!w.label_binding.empty() && !is_bindable(w.type)) {
+    if (!w.label_binding.empty() && !is_bindable(w.type) && w.type != WidgetType::Label) {
       warning(id, "label binding is only honoured by widgets with a caption and by buttons");
     }
 
@@ -834,6 +1319,25 @@ private:
           error(id, "image must bind a string URL, not " + field_desc);
         }
         break;
+      case WidgetType::ListPicker: {
+        if (array_value || !is_string(kind)) {
+          error(id, "listpicker must bind a string, not " + field_desc);
+        }
+        FieldPath options_path;
+        std::string options_error;
+        if (!w.options_binding.empty() &&
+          FieldPath::parse(w.options_binding, options_path, options_error))
+        {
+          ResolvedField options;
+          if (!resolve_field_path(*schema_, options_path, options, options_error)) {
+            error(id, "options binding does not resolve: " + options_error);
+          } else if (!options.is_array_value() || !is_string(options.field->kind)) {
+            error(id, "options binding must be an array of strings, not '" +
+              options_path.to_string() + "'");
+          }
+        }
+        break;
+      }
       case WidgetType::ValueDisplay:
       case WidgetType::StatusLight:
       case WidgetType::Choice:
@@ -883,6 +1387,7 @@ private:
   const MessageDescription * schema_;
   std::vector<UiProblem> & problems_;
   std::set<std::string> seen_ids_;
+  std::size_t scroll_hosts_ = 0;
 };
 
 }  // namespace
@@ -934,6 +1439,51 @@ to_value(const Widget & w)
   if (!w.visible_binding.empty()) {
     out.set("showBind", w.visible_binding);
   }
+  if (!w.visible_equals.is_null()) {
+    out.set("showEq", w.visible_equals);
+  }
+  if (!w.detail_binding.empty()) {
+    out.set("detailBind", w.detail_binding);
+  }
+  if (!w.active_binding.empty()) {
+    out.set("activeBind", w.active_binding);
+  }
+  if (!w.indent_binding.empty()) {
+    out.set("indentBind", w.indent_binding);
+  }
+  if (!w.enabled_binding.empty()) {
+    out.set("enabledBind", w.enabled_binding);
+  }
+  if (w.cols != 0) {
+    out.set("cols", static_cast<std::int64_t>(w.cols));
+  }
+  if (w.weight != 0) {
+    out.set("weight", static_cast<std::int64_t>(w.weight));
+  }
+  if (w.min_rows != 0) {
+    out.set("minRows", static_cast<std::int64_t>(w.min_rows));
+  }
+  if (w.scroll_host) {
+    out.set("scrollHost", true);
+  }
+  if (!w.src_binding.empty()) {
+    out.set("srcBind", w.src_binding);
+  }
+  if (!w.ready_binding.empty()) {
+    out.set("readyBind", w.ready_binding);
+  }
+  if (!w.loading_binding.empty()) {
+    out.set("loadingBind", w.loading_binding);
+  }
+  if (!w.tone.empty()) {
+    out.set("tone", w.tone);
+  }
+  if (!w.icon.empty()) {
+    out.set("icon", w.icon);
+  }
+  if (!w.collapse.empty()) {
+    out.set("collapse", w.collapse);
+  }
   if (!w.unit.empty()) {
     out.set("unit", w.unit);
   }
@@ -966,6 +1516,21 @@ to_value(const Widget & w)
   }
   if (w.compact) {
     out.set("compact", true);
+  }
+  if (!w.typed_entry) {
+    out.set("typedEntry", false);
+  }
+  if (w.slider_components) {
+    out.set("sliderComponents", true);
+  }
+  if (!w.options_binding.empty()) {
+    out.set("optionsBind", w.options_binding);
+  }
+  if (!w.empty_text.empty()) {
+    out.set("emptyText", w.empty_text);
+  }
+  if (!w.unlisted_text.empty()) {
+    out.set("unlistedText", w.unlisted_text);
   }
   if (w.max_length) {
     out.set("max_length", static_cast<std::int64_t>(*w.max_length));
@@ -1035,6 +1600,36 @@ to_value(const Widget & w)
   }
   if (w.quaternion_display != QuaternionDisplay::Both) {
     out.set("quaternion_display", to_string(w.quaternion_display));
+  }
+  if (w.type == WidgetType::Animation) {
+    UiValue frames = UiValue::array();
+    for (const AnimationFrame & frame : w.frames) {
+      UiValue entry = UiValue::object();
+      UiValue shapes = UiValue::array();
+      for (const AnimationShape & shape : frame.shapes) {
+        UiValue item = UiValue::object();
+        item.set("k", to_string(shape.kind));
+        item.set("i", to_string(shape.ink));
+        if (shape.filled) {
+          item.set("f", true);
+        }
+        UiValue coords = UiValue::array();
+        for (const double v : shape.coords) {
+          coords.push_back(v);
+        }
+        item.set("v", std::move(coords));
+        if (!shape.text.empty()) {
+          item.set("t", shape.text);
+        }
+        shapes.push_back(std::move(item));
+      }
+      entry.set("s", std::move(shapes));
+      entry.set("c", frame.caption);
+      frames.push_back(std::move(entry));
+    }
+    out.set("frames", std::move(frames));
+    out.set("frameMs", static_cast<std::int64_t>(w.frame_ms));
+    out.set("holdMs", static_cast<std::int64_t>(w.hold_last_ms));
   }
   if (!w.children.empty()) {
     UiValue children = UiValue::array();
@@ -1144,6 +1739,17 @@ from_value_impl(const UiValue & value, Widget & out, std::size_t depth, std::str
     !read_string(value, "bind", w.binding, where, error) ||
     !read_string(value, "labelBind", w.label_binding, where, error) ||
     !read_string(value, "showBind", w.visible_binding, where, error) ||
+    !read_string(value, "detailBind", w.detail_binding, where, error) ||
+    !read_string(value, "activeBind", w.active_binding, where, error) ||
+    !read_string(value, "indentBind", w.indent_binding, where, error) ||
+    !read_string(value, "enabledBind", w.enabled_binding, where, error) ||
+    !read_bool(value, "scrollHost", w.scroll_host, where, error) ||
+    !read_string(value, "srcBind", w.src_binding, where, error) ||
+    !read_string(value, "readyBind", w.ready_binding, where, error) ||
+    !read_string(value, "loadingBind", w.loading_binding, where, error) ||
+    !read_string(value, "tone", w.tone, where, error) ||
+    !read_string(value, "icon", w.icon, where, error) ||
+    !read_string(value, "collapse", w.collapse, where, error) ||
     !read_string(value, "unit", w.unit, where, error) ||
     !read_string(value, "action", w.action, where, error) ||
     !read_optional_double(value, "min", w.min, where, error) ||
@@ -1152,9 +1758,20 @@ from_value_impl(const UiValue & value, Widget & out, std::size_t depth, std::str
     !read_bool(value, "editable", w.editable, where, error) ||
     !read_bool(value, "confirm", w.confirm, where, error) ||
     !read_bool(value, "integer", w.integer, where, error) ||
-    !read_bool(value, "compact", w.compact, where, error))
+    !read_bool(value, "compact", w.compact, where, error) ||
+    !read_bool(value, "sliderComponents", w.slider_components, where, error) ||
+    !read_string(value, "optionsBind", w.options_binding, where, error) ||
+    !read_string(value, "emptyText", w.empty_text, where, error) ||
+    !read_string(value, "unlistedText", w.unlisted_text, where, error))
   {
     return false;
+  }
+  if (const UiValue * v = value.find("typedEntry"); v != nullptr && !v->is_null()) {
+    if (!v->is_bool()) {
+      error = where + ": 'typedEntry' must be a bool";
+      return false;
+    }
+    w.typed_entry = v->as_bool();
   }
   if (const UiValue * v = value.find("precision"); v != nullptr && !v->is_null()) {
     if (!v->is_number()) {
@@ -1165,6 +1782,87 @@ from_value_impl(const UiValue & value, Widget & out, std::size_t depth, std::str
   }
   if (const UiValue * v = value.find("payload"); v != nullptr) {
     w.payload = *v;
+  }
+  if (const UiValue * v = value.find("showEq"); v != nullptr) {
+    w.visible_equals = *v;
+  }
+  if (const UiValue * v = value.find("cols"); v != nullptr && !v->is_null()) {
+    if (!v->is_number()) {
+      error = where + ": 'cols' must be a number";
+      return false;
+    }
+    w.cols = static_cast<int>(v->as_int());
+  }
+  if (const UiValue * v = value.find("minRows"); v != nullptr && !v->is_null()) {
+    if (!v->is_number()) {
+      error = where + ": 'minRows' must be a number";
+      return false;
+    }
+    w.min_rows = static_cast<int>(v->as_int());
+  }
+  if (const UiValue * v = value.find("weight"); v != nullptr && !v->is_null()) {
+    if (!v->is_number()) {
+      error = where + ": 'weight' must be a number";
+      return false;
+    }
+    w.weight = static_cast<int>(v->as_int());
+  }
+  if (const UiValue * v = value.find("frameMs"); v != nullptr && v->is_number()) {
+    w.frame_ms = static_cast<int>(v->as_int());
+  }
+  if (const UiValue * v = value.find("holdMs"); v != nullptr && v->is_number()) {
+    w.hold_last_ms = static_cast<int>(v->as_int());
+  }
+  if (const UiValue * v = value.find("frames"); v != nullptr && !v->is_null()) {
+    if (!v->is_array()) {
+      error = where + ": 'frames' must be an array";
+      return false;
+    }
+    for (const UiValue & frame_value : v->elements()) {
+      AnimationFrame frame;
+      if (!frame_value.is_object() || !read_string(frame_value, "c", frame.caption, where, error)) {
+        error = where + ": each frame must be an object with a string caption 'c'";
+        return false;
+      }
+      if (const UiValue * shapes = frame_value.find("s"); shapes != nullptr && !shapes->is_null()) {
+        if (!shapes->is_array()) {
+          error = where + ": a frame's 's' must be an array";
+          return false;
+        }
+        for (const UiValue & shape_value : shapes->elements()) {
+          AnimationShape shape;
+          std::string kind;
+          std::string ink;
+          if (!shape_value.is_object() || !read_string(shape_value, "k", kind, where, error) ||
+            !read_string(shape_value, "i", ink, where, error) ||
+            !read_string(shape_value, "t", shape.text, where, error) ||
+            !read_bool(shape_value, "f", shape.filled, where, error) ||
+            !animation_shape_kind_from_string(kind, shape.kind))
+          {
+            error = where + ": each shape must be an object with a known kind 'k'";
+            return false;
+          }
+          if (!ink.empty() && !animation_ink_from_string(ink, shape.ink)) {
+            error = where + ": unknown shape ink '" + ink + "'";
+            return false;
+          }
+          const UiValue * coords = shape_value.find("v");
+          if (coords == nullptr || !coords->is_array()) {
+            error = where + ": each shape needs an array of numbers 'v'";
+            return false;
+          }
+          for (const UiValue & number : coords->elements()) {
+            if (!number.is_number()) {
+              error = where + ": each shape needs an array of numbers 'v'";
+              return false;
+            }
+            shape.coords.push_back(number.as_double());
+          }
+          frame.shapes.push_back(std::move(shape));
+        }
+      }
+      w.frames.push_back(std::move(frame));
+    }
   }
   if (const UiValue * v = value.find("max_length"); v != nullptr && !v->is_null()) {
     if (!v->is_number() || v->as_int() < 0) {

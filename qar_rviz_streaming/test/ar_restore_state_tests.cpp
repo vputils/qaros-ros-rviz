@@ -40,6 +40,7 @@ ArRestorePlan sample_plan()
   twist.type = "geometry_msgs/msg/Twist";
   twist.writable = true;
   twist.shown = false;
+  twist.auto_send = false;
   plan.tools.push_back(twist);
   ArToolState service;
   service.kind = RosEntityKind::Service;
@@ -69,6 +70,7 @@ void expect_same_plan(const ArRestorePlan & a, const ArRestorePlan & b)
     EXPECT_EQ(a.tools[i].type, b.tools[i].type);
     EXPECT_EQ(a.tools[i].writable, b.tools[i].writable) << a.tools[i].name;
     EXPECT_EQ(a.tools[i].shown, b.tools[i].shown) << a.tools[i].name;
+    EXPECT_EQ(a.tools[i].auto_send, b.tools[i].auto_send) << a.tools[i].name;
   }
   ASSERT_EQ(a.watched.size(), b.watched.size());
   for (std::size_t i = 0; i < a.watched.size(); ++i) {
@@ -93,14 +95,16 @@ TEST(ArRestoreState, RoundTripsPanelsToolsAndWatchedTopics)
 {
   const ArRestorePlan plan = sample_plan();
   const ArStateText text = qar_rviz_streaming::make_ar_state(plan);
-  EXPECT_EQ(text.version, "1");
+  EXPECT_EQ(text.version, "2");
   ASSERT_EQ(text.panels.size(), 4u);
   ASSERT_EQ(text.tools.size(), 2u);
   ASSERT_EQ(text.watched.size(), 2u);
   EXPECT_EQ(text.tools[0].at("Kind"), "topic");
   EXPECT_EQ(text.tools[0].at("Writable"), "true");
   EXPECT_EQ(text.tools[0].at("Shown"), "false");
+  EXPECT_EQ(text.tools[0].at("Auto Send"), "false");
   EXPECT_EQ(text.tools[1].at("Kind"), "service");
+  EXPECT_EQ(text.tools[1].count("Auto Send"), 0u) << "a tool without the switch writes none";
 
   std::vector<std::string> warnings;
   const ArRestorePlan read = qar_rviz_streaming::parse_ar_state(text, warnings);
@@ -108,6 +112,67 @@ TEST(ArRestoreState, RoundTripsPanelsToolsAndWatchedTopics)
   expect_same_plan(plan, read);
   EXPECT_FALSE(read.empty());
   EXPECT_TRUE(ArRestorePlan().empty());
+}
+
+TEST(ArRestoreState, TheAutoSendSwitchOfAToolRoundTripsAndAnOldRecordHasNone)
+{
+  ArRestorePlan plan;
+  ArToolState on;
+  on.name = "/cmd_vel";
+  on.type = "geometry_msgs/msg/Twist";
+  on.writable = true;
+  on.auto_send = true;
+  ArToolState off = on;
+  off.name = "/cmd_vel_b";
+  off.auto_send = false;
+  ArToolState none = on;
+  none.name = "/cmd_vel_c";
+  none.auto_send = std::nullopt;
+  plan.tools = {on, off, none};
+  const ArStateText text = qar_rviz_streaming::make_ar_state(plan);
+  ASSERT_EQ(text.tools.size(), 3u);
+  EXPECT_EQ(text.tools[0].at("Auto Send"), "true");
+  EXPECT_EQ(text.tools[1].at("Auto Send"), "false");
+  EXPECT_EQ(text.tools[2].count("Auto Send"), 0u);
+
+  // Through the configuration tree and back: the switch survives a save and a load.
+  ConfigNode tree;
+  const ArStateConfigIo io{[&tree]() { return tree; }, [&tree](const ConfigNode & node) {
+      tree = node;
+    }};
+  qar_rviz_streaming::store_ar_state_text(io, text);
+  std::vector<std::string> warnings;
+  const std::optional<ArStateText> loaded = qar_rviz_streaming::load_ar_state_text(io, warnings);
+  ASSERT_TRUE(loaded.has_value());
+  const ArRestorePlan read = qar_rviz_streaming::parse_ar_state(*loaded, warnings);
+  EXPECT_TRUE(warnings.empty()) << (warnings.empty() ? "" : warnings.front());
+  ASSERT_EQ(read.tools.size(), 3u);
+  EXPECT_EQ(read.tools[0].auto_send, std::optional<bool>(true));
+  EXPECT_EQ(read.tools[1].auto_send, std::optional<bool>(false));
+  EXPECT_FALSE(read.tools[2].auto_send.has_value());
+
+  // A record of an older config has no such field: the tool reads without a warning, and its page
+  // starts with the global setting.
+  ArStateText old_text;
+  old_text.version = "2";
+  old_text.tools.push_back(
+    {{"Kind", "topic"}, {"Name", "/cmd_vel"}, {"Type", "geometry_msgs/msg/Twist"},
+      {"Writable", "true"}, {"Shown", "true"}});
+  warnings.clear();
+  const ArRestorePlan old_plan = qar_rviz_streaming::parse_ar_state(old_text, warnings);
+  EXPECT_TRUE(warnings.empty());
+  ASSERT_EQ(old_plan.tools.size(), 1u);
+  EXPECT_FALSE(old_plan.tools[0].auto_send.has_value());
+
+  // A value that is no bool is named once and ignored; the tool itself is kept.
+  ArStateText bad_text = old_text;
+  bad_text.tools[0]["Auto Send"] = "maybe";
+  warnings.clear();
+  const ArRestorePlan bad = qar_rviz_streaming::parse_ar_state(bad_text, warnings);
+  ASSERT_EQ(bad.tools.size(), 1u);
+  EXPECT_FALSE(bad.tools[0].auto_send.has_value());
+  EXPECT_TRUE(mentions(warnings, "Auto Send"));
+  EXPECT_TRUE(bad.tools[0].writable);
 }
 
 TEST(ArRestoreState, SizeChoicesRoundTrip)
@@ -193,13 +258,13 @@ TEST(ArRestoreState, ABadRecordIsSkippedWithAWarning)
 TEST(ArRestoreState, ANewerVersionIsReadWithAWarning)
 {
   ArStateText text;
-  text.version = "2";
+  text.version = "3";
   text.panels = {{{"Key", "dock:Views"}, {"On", "true"}, {"Opacity", "0.5"}}};
   std::vector<std::string> warnings;
   const ArRestorePlan plan = qar_rviz_streaming::parse_ar_state(text, warnings);
   ASSERT_EQ(plan.panels.size(), 1u);
   ASSERT_EQ(warnings.size(), 1u);  // the version; the new field is not judged
-  EXPECT_NE(warnings[0].find("newer plugin (version 2)"), std::string::npos);
+  EXPECT_NE(warnings[0].find("newer plugin (version 3)"), std::string::npos);
 
   // A version that is not a number is read as version 1.
   text.version = "two";
@@ -209,7 +274,7 @@ TEST(ArRestoreState, ANewerVersionIsReadWithAWarning)
   EXPECT_TRUE(mentions(warnings, "Version 'two' is not a version number"));
   EXPECT_TRUE(mentions(warnings, "field 'Opacity' is not known"));
 
-  // No Version is the current one, silently.
+  // No Version is read as an older record, silently.
   text.version.clear();
   text.panels = {{{"Key", "dock:Views"}}};
   warnings.clear();
@@ -437,6 +502,9 @@ TEST(ArStateConfig, SaveThenLoadGivesTheSamePlan)
   EXPECT_EQ(panels->list[0].map_keys, (std::vector<std::string>{"Key", "On", "Size"}));
   EXPECT_EQ(
     state->find("Tools")->list[0].map_keys,
+    (std::vector<std::string>{"Kind", "Name", "Type", "Writable", "Shown", "Auto Send"}));
+  EXPECT_EQ(
+    state->find("Tools")->list[1].map_keys,
     (std::vector<std::string>{"Kind", "Name", "Type", "Writable", "Shown"}));
 
   std::vector<std::string> warnings;
@@ -507,4 +575,708 @@ TEST(ArStateConfig, NonValueChildrenAreSkipped)
   wrong.set("AR State", ConfigNode::make_value("on"));
   EXPECT_FALSE(qar_rviz_streaming::read_ar_state_text(wrong, warnings).has_value());
   EXPECT_TRUE(mentions(warnings, "AR State is not a map"));
+}
+
+// --- Version 2: the tab strip, the pop-outs and the layout of the Topics panel ---------------
+
+namespace
+{
+
+using qar_rviz_streaming::ArLayoutState;
+using qar_rviz_streaming::ArPlace;
+using qar_rviz_streaming::ArTabRef;
+using qar_rviz_streaming::ArTopicsLayoutInput;
+
+ArToolState tool_of(
+  RosEntityKind kind, const std::string & name, bool shown = true,
+  const std::string & type = "pkg/msg/Type")
+{
+  ArToolState tool;
+  tool.kind = kind;
+  tool.name = name;
+  tool.type = type;
+  tool.shown = shown;
+  return tool;
+}
+
+ConfigRecord tool_record(
+  const std::string & name, const std::map<std::string, std::string> & extra = {})
+{
+  ConfigRecord record = {{"Kind", "topic"}, {"Name", name}, {"Type", "pkg/msg/Type"}};
+  for (const auto & field : extra) {
+    record[field.first] = field.second;
+  }
+  return record;
+}
+
+ArStateText v2_text()
+{
+  ArStateText text;
+  text.version = "2";
+  return text;
+}
+
+ArTabRef topic_tab(const std::string & name)
+{
+  ArTabRef ref;
+  ref.name = name;
+  return ref;
+}
+
+ArTabRef tf_tab()
+{
+  ArTabRef ref;
+  ref.tf = true;
+  return ref;
+}
+
+std::vector<std::string> strip_words(const qar_rviz_streaming::ArTopicsLayoutResult & result)
+{
+  std::vector<std::string> words;
+  for (const auto & tab : result.strip) {
+    words.push_back(qar_rviz_streaming::ar_tab_word(tab.ref));
+  }
+  return words;
+}
+
+}  // namespace
+
+TEST(ArRestoreStateV2, TabAndPopOutRoundTripOnTheToolRecords)
+{
+  ArRestorePlan plan;
+  ArToolState a = tool_of(RosEntityKind::Topic, "/a");
+  a.tab = 1;
+  ArToolState b = tool_of(RosEntityKind::Topic, "/b");
+  b.pop_out = 3;
+  ArToolState c = tool_of(RosEntityKind::Service, "/c", false);
+  plan.tools = {a, b, c};
+  const ArStateText text = qar_rviz_streaming::make_ar_state(plan);
+  EXPECT_EQ(text.tools[0].at("Tab"), "1");
+  EXPECT_EQ(text.tools[0].count("Pop Out"), 0u);
+  EXPECT_EQ(text.tools[1].at("Pop Out"), "3");
+  EXPECT_EQ(text.tools[1].count("Tab"), 0u);
+  EXPECT_EQ(text.tools[2].count("Tab"), 0u);  // absent = after the tabs that have a position
+  EXPECT_FALSE(plan.layout.has_value());
+  EXPECT_TRUE(text.layout.empty());
+
+  std::vector<std::string> warnings;
+  const ArRestorePlan read = qar_rviz_streaming::parse_ar_state(text, warnings);
+  EXPECT_TRUE(warnings.empty());
+  ASSERT_EQ(read.tools.size(), 3u);
+  EXPECT_EQ(read.tools[0].tab, std::optional<int>(1));
+  EXPECT_EQ(read.tools[0].pop_out, 0);
+  EXPECT_FALSE(read.tools[1].tab.has_value());
+  EXPECT_EQ(read.tools[1].pop_out, 3);
+  EXPECT_FALSE(read.tools[2].tab.has_value());
+  EXPECT_FALSE(read.tools[2].shown);
+  EXPECT_FALSE(read.layout.has_value());
+}
+
+TEST(ArRestoreStateV2, ALayoutWithEveryFieldRoundTrips)
+{
+  ArRestorePlan plan = sample_plan();
+  ArLayoutState layout;
+  layout.topics_shown = true;
+  layout.active_tab = "topic:/cmd_vel";
+  layout.main_tab = "topics";
+  layout.topics_filter = "chosen";
+  layout.help_view = "text";  // the saved choice wins over the default, the animation
+  layout.tf_on = true;
+  layout.tf_tab = 2;
+  layout.tf_mode = "two";
+  layout.tf_list = "az";
+  layout.tf_rotation = "quat";
+  layout.tf_a = "base_link";
+  layout.tf_b = "map";
+  layout.topics_place = ArPlace{-35.5, 0.12, 1.1};
+  layout.ring_place[1] = ArPlace{60.0, 0.1, 1.06};
+  layout.ring_place[3] = ArPlace{-100.0, -0.5, 2.25};
+  plan.layout = layout;
+  const ArStateText text = qar_rviz_streaming::make_ar_state(plan);
+  ASSERT_EQ(text.layout.size(), 1u);
+  const ConfigRecord & record = text.layout[0];
+  EXPECT_EQ(record.at("Topics Shown"), "true");
+  EXPECT_EQ(record.at("Active Tab"), "topic:/cmd_vel");
+  EXPECT_EQ(record.at("TF Tab"), "2");
+  EXPECT_EQ(record.count("TF Pop Out"), 0u);
+  EXPECT_EQ(record.at("Topics Place"), "-35.5 0.12 1.10");
+  EXPECT_EQ(record.at("Ring 2 Place"), "60.0 0.10 1.06");
+  EXPECT_EQ(record.at("Ring 4 Place"), "-100.0 -0.50 2.25");
+  EXPECT_EQ(record.count("Ring 1 Place"), 0u);
+  EXPECT_EQ(record.count("Ring 3 Place"), 0u);
+
+  // Through the configuration tree: the lists stand in the order of the example.
+  ConfigNode tree;
+  const ArStateConfigIo io{[&tree]() { return tree; }, [&tree](const ConfigNode & node) {
+      tree = node;
+    }};
+  qar_rviz_streaming::store_ar_state_text(io, text);
+  EXPECT_EQ(
+    tree.find("AR State")->map_keys,
+    (std::vector<std::string>{"Version", "Panels", "Tools", "Layout", "Watched Topics"}));
+  std::vector<std::string> warnings;
+  const std::optional<ArStateText> loaded = qar_rviz_streaming::load_ar_state_text(io, warnings);
+  ASSERT_TRUE(loaded.has_value());
+  const ArRestorePlan read = qar_rviz_streaming::parse_ar_state(*loaded, warnings);
+  EXPECT_TRUE(warnings.empty()) << (warnings.empty() ? "" : warnings.front());
+  expect_same_plan(plan, read);
+  ASSERT_TRUE(read.layout.has_value());
+  EXPECT_EQ(read.layout->active_tab, "topic:/cmd_vel");
+  EXPECT_EQ(read.layout->main_tab, "topics");
+  EXPECT_EQ(read.layout->topics_filter, "chosen");
+  EXPECT_EQ(read.layout->help_view, "text");
+  EXPECT_TRUE(read.layout->tf_on);
+  EXPECT_EQ(read.layout->tf_tab, std::optional<int>(2));
+  EXPECT_EQ(read.layout->tf_mode, "two");
+  EXPECT_EQ(read.layout->tf_list, "az");
+  EXPECT_EQ(read.layout->tf_rotation, "quat");
+  EXPECT_EQ(read.layout->tf_a, "base_link");
+  EXPECT_EQ(read.layout->tf_b, "map");
+  EXPECT_EQ(read.layout->topics_place, std::optional<ArPlace>(ArPlace{-35.5, 0.12, 1.1}));
+  EXPECT_FALSE(read.layout->ring_place[0].has_value());
+  EXPECT_EQ(read.layout->ring_place[1], std::optional<ArPlace>(ArPlace{60.0, 0.1, 1.06}));
+  EXPECT_EQ(read.layout->ring_place[3], std::optional<ArPlace>(ArPlace{-100.0, -0.5, 2.25}));
+  EXPECT_FALSE(read.empty());
+}
+
+TEST(ArRestoreStateV2, AVersion1RecordBecomesTabsInRecordOrder)
+{
+  ArStateText text;
+  text.version = "1";
+  text.tools = {
+    tool_record("/a", {{"Shown", "false"}}), tool_record("/b"),
+    {{"Kind", "topic"}, {"Name", "/bad"}},  // skipped: no Type
+    tool_record("/c")};
+  std::vector<std::string> warnings;
+  const ArRestorePlan plan = qar_rviz_streaming::parse_ar_state(text, warnings);
+  EXPECT_EQ(warnings.size(), 1u);  // only the skipped record
+  ASSERT_EQ(plan.tools.size(), 3u);
+  EXPECT_EQ(plan.tools[0].tab, std::optional<int>(0));
+  EXPECT_EQ(plan.tools[1].tab, std::optional<int>(1));
+  EXPECT_EQ(plan.tools[2].tab, std::optional<int>(2));
+  EXPECT_FALSE(plan.tools[0].shown);  // a hidden tab
+  for (const ArToolState & tool : plan.tools) {
+    EXPECT_EQ(tool.pop_out, 0);
+  }
+  // The Topics panel is shown because one tool was shown; the TF tree is off; the rest is default.
+  ASSERT_TRUE(plan.layout.has_value());
+  EXPECT_TRUE(plan.layout->topics_shown);
+  EXPECT_FALSE(plan.layout->tf_on);
+  EXPECT_EQ(plan.layout->main_tab, "panels");
+  EXPECT_EQ(plan.layout->topics_filter, "all");
+  EXPECT_EQ(plan.layout->help_view, "animation");
+  EXPECT_TRUE(plan.layout->active_tab.empty());
+
+  // The strip of that plan is the record order.
+  const auto result = qar_rviz_streaming::apply_topics_layout(plan, nullptr);
+  EXPECT_EQ(strip_words(result), (std::vector<std::string>{"topic:/a", "topic:/b", "topic:/c"}));
+  EXPECT_TRUE(result.warnings.empty());
+
+  // All tools hidden: the panel stays hidden. No tools: no layout at all.
+  ArStateText hidden;
+  hidden.version = "1";
+  hidden.tools = {tool_record("/a", {{"Shown", "false"}})};
+  warnings.clear();
+  const ArRestorePlan hidden_plan = qar_rviz_streaming::parse_ar_state(hidden, warnings);
+  ASSERT_TRUE(hidden_plan.layout.has_value());
+  EXPECT_FALSE(hidden_plan.layout->topics_shown);
+  ArStateText none;
+  none.version = "1";
+  none.panels = {{{"Key", "dock:Views"}, {"On", "true"}}};
+  EXPECT_FALSE(qar_rviz_streaming::parse_ar_state(none, warnings).layout.has_value());
+  EXPECT_TRUE(warnings.empty());
+}
+
+TEST(ArRestoreStateV2, ABadPopOutIsIgnoredAndTheToolStaysInTheStrip)
+{
+  ArStateText text = v2_text();
+  text.tools = {
+    tool_record("/zero", {{"Pop Out", "0"}}), tool_record("/thirteen", {{"Pop Out", "13"}}),
+    tool_record("/word", {{"Pop Out", "x"}}), tool_record("/ok", {{"Pop Out", "4"}})};
+  std::vector<std::string> warnings;
+  const ArRestorePlan plan = qar_rviz_streaming::parse_ar_state(text, warnings);
+  ASSERT_EQ(plan.tools.size(), 4u);  // the records are kept
+  EXPECT_EQ(plan.tools[0].pop_out, 0);
+  EXPECT_EQ(plan.tools[1].pop_out, 0);
+  EXPECT_EQ(plan.tools[2].pop_out, 0);
+  EXPECT_EQ(plan.tools[3].pop_out, 4);
+  ASSERT_EQ(warnings.size(), 3u);
+  EXPECT_TRUE(mentions(warnings, "Tools record 1: Pop Out '0' is not a slot from 1 to 12"));
+  EXPECT_TRUE(mentions(warnings, "Tools record 2: Pop Out '13'"));
+  EXPECT_TRUE(mentions(warnings, "Tools record 3: Pop Out 'x'"));
+}
+
+TEST(ArRestoreStateV2, EveryRingSlotUpToTheTabLimitIsAPopOutSlot)
+{
+  EXPECT_EQ(qar_rviz_streaming::kArRingSlots, 12);
+  ArStateText text = v2_text();
+  text.tools = {
+    tool_record("/five", {{"Pop Out", "5"}}), tool_record("/eleven", {{"Pop Out", "11"}}),
+    tool_record("/twelve", {{"Pop Out", "12"}}), tool_record("/strip", {})};
+  text.layout = {{{"TF On", "true"}, {"TF Pop Out", "9"}}};
+  std::vector<std::string> warnings;
+  const ArRestorePlan plan = qar_rviz_streaming::parse_ar_state(text, warnings);
+  EXPECT_TRUE(warnings.empty());
+  ASSERT_EQ(plan.tools.size(), 4u);
+  EXPECT_EQ(plan.tools[0].pop_out, 5);
+  EXPECT_EQ(plan.tools[1].pop_out, 11);
+  EXPECT_EQ(plan.tools[2].pop_out, 12);
+  EXPECT_EQ(plan.tools[3].pop_out, 0);
+  ASSERT_TRUE(plan.layout.has_value());
+  EXPECT_EQ(plan.layout->tf_pop_out, 9);
+
+  // The plan resolves into the slots as they are numbered: slot 12 is index 11 of the ring.
+  const auto result = qar_rviz_streaming::apply_topics_layout(plan, nullptr);
+  ASSERT_TRUE(result.ring[4].has_value());
+  EXPECT_EQ(result.ring[4]->ref.name, "/five");
+  ASSERT_TRUE(result.ring[8].has_value());
+  EXPECT_TRUE(result.ring[8]->ref.tf);
+  ASSERT_TRUE(result.ring[10].has_value());
+  EXPECT_EQ(result.ring[10]->ref.name, "/eleven");
+  ASSERT_TRUE(result.ring[11].has_value());
+  EXPECT_EQ(result.ring[11]->ref.name, "/twelve");
+  EXPECT_EQ(strip_words(result), (std::vector<std::string>{"topic:/strip"}));
+
+  // Written again, the slots come back as they were; only the first four slots have a saved place.
+  ArRestorePlan again;
+  again.tools = plan.tools;
+  again.layout = plan.layout;
+  const ArStateText written = qar_rviz_streaming::make_ar_state(again);
+  ASSERT_EQ(written.tools.size(), 4u);
+  EXPECT_EQ(written.tools[0].at("Pop Out"), "5");
+  EXPECT_EQ(written.tools[2].at("Pop Out"), "12");
+  EXPECT_EQ(written.tools[3].count("Pop Out"), 0u);
+  ASSERT_EQ(written.layout.size(), 1u);
+  EXPECT_EQ(written.layout[0].at("TF Pop Out"), "9");
+  EXPECT_EQ(qar_rviz_streaming::kArRingPlaces, 4);
+}
+
+TEST(ArRestoreStateV2, TwoToolsInOneSlotLeaveTheSecondInTheStrip)
+{
+  ArStateText text = v2_text();
+  text.tools = {
+    tool_record("/first", {{"Pop Out", "2"}}), tool_record("/second", {{"Pop Out", "2"}})};
+  std::vector<std::string> warnings;
+  const ArRestorePlan plan = qar_rviz_streaming::parse_ar_state(text, warnings);
+  ASSERT_EQ(plan.tools.size(), 2u);
+  EXPECT_EQ(plan.tools[0].pop_out, 2);
+  EXPECT_EQ(plan.tools[1].pop_out, 0);
+  ASSERT_EQ(warnings.size(), 1u);
+  EXPECT_TRUE(mentions(warnings, "Tools record 2: slot 2 holds another tool"));
+
+  // A plan made by hand with the same fault is resolved the same way.
+  ArRestorePlan hand;
+  ArToolState a = tool_of(RosEntityKind::Topic, "/a");
+  a.pop_out = 1;
+  ArToolState b = tool_of(RosEntityKind::Topic, "/b");
+  b.pop_out = 1;
+  hand.tools = {a, b};
+  const auto result = qar_rviz_streaming::apply_topics_layout(hand, nullptr);
+  ASSERT_TRUE(result.ring[0].has_value());
+  EXPECT_EQ(result.ring[0]->ref.name, "/a");
+  EXPECT_EQ(strip_words(result), (std::vector<std::string>{"topic:/b"}));
+  EXPECT_EQ(result.warnings.size(), 1u);
+}
+
+TEST(ArRestoreStateV2, ABadTabIsIgnoredAndAnOutOfRangeTabGoesToTheEnd)
+{
+  ArStateText text = v2_text();
+  text.tools = {
+    tool_record("/neg", {{"Tab", "-1"}}), tool_record("/word", {{"Tab", "x"}}),
+    tool_record("/huge", {{"Tab", "99999"}}), tool_record("/far", {{"Tab", "200"}}),
+    tool_record("/zero", {{"Tab", "0"}})};
+  std::vector<std::string> warnings;
+  const ArRestorePlan plan = qar_rviz_streaming::parse_ar_state(text, warnings);
+  ASSERT_EQ(plan.tools.size(), 5u);
+  EXPECT_FALSE(plan.tools[0].tab.has_value());
+  EXPECT_FALSE(plan.tools[1].tab.has_value());
+  EXPECT_FALSE(plan.tools[2].tab.has_value());
+  EXPECT_EQ(plan.tools[3].tab, std::optional<int>(200));
+  EXPECT_EQ(plan.tools[4].tab, std::optional<int>(0));
+  EXPECT_EQ(warnings.size(), 3u);
+  EXPECT_TRUE(mentions(warnings, "Tools record 1: Tab '-1' is not a position from 0 to 256"));
+
+  // The tabs with a position come first (a position beyond the end is the end), the others
+  // follow in record order.
+  const auto result = qar_rviz_streaming::apply_topics_layout(plan, nullptr);
+  EXPECT_EQ(
+    strip_words(result),
+    (std::vector<std::string>{"topic:/zero", "topic:/far", "topic:/neg", "topic:/word",
+      "topic:/huge"}));
+}
+
+TEST(ArRestoreStateV2, TheTabsGoInAtTheirPositions)
+{
+  ArRestorePlan plan;
+  ArToolState a = tool_of(RosEntityKind::Topic, "/a");
+  a.tab = 2;
+  ArToolState b = tool_of(RosEntityKind::Topic, "/b");
+  b.tab = 0;
+  ArToolState c = tool_of(RosEntityKind::Topic, "/c");
+  c.tab = 1;
+  ArToolState d = tool_of(RosEntityKind::Action, "/d");
+  ArToolState hidden = tool_of(RosEntityKind::Topic, "/h", false);
+  hidden.tab = 4;
+  plan.tools = {a, b, c, d, hidden};
+  ArLayoutState layout;
+  layout.tf_on = true;
+  plan.layout = layout;
+  const auto result = qar_rviz_streaming::apply_topics_layout(plan, nullptr);
+  // The TF tree has no position: it follows the tools without one, after them.
+  EXPECT_EQ(
+    strip_words(result),
+    (std::vector<std::string>{"topic:/b", "topic:/c", "topic:/a", "topic:/h", "action:/d", "tf"}));
+  EXPECT_TRUE(result.strip[3].hidden);  // hidden tabs are in the strip
+  EXPECT_EQ(result.strip[3].tool, 4u);
+  EXPECT_TRUE(result.strip[5].ref.tf);
+  ASSERT_TRUE(result.active.has_value());
+  EXPECT_EQ(*result.active, 0u);  // no active tab saved: the first visible one
+
+  // With a position the TF tree stands between the tools; in a slot it is not in the strip.
+  plan.layout->tf_tab = 3;
+  EXPECT_EQ(
+    strip_words(qar_rviz_streaming::apply_topics_layout(plan, nullptr)),
+    (std::vector<std::string>{"topic:/b", "topic:/c", "topic:/a", "tf", "topic:/h", "action:/d"}));
+  plan.layout->tf_pop_out = 4;
+  const auto popped = qar_rviz_streaming::apply_topics_layout(plan, nullptr);
+  EXPECT_EQ(popped.strip.size(), 5u);
+  ASSERT_TRUE(popped.ring[3].has_value());
+  EXPECT_TRUE(popped.ring[3]->ref.tf);
+}
+
+TEST(ArRestoreStateV2, TheActiveTabOfAMissingToolIsTheFirstTab)
+{
+  ArRestorePlan plan;
+  plan.tools = {
+    tool_of(RosEntityKind::Topic, "/hidden", false), tool_of(RosEntityKind::Topic, "/a"),
+    tool_of(RosEntityKind::Topic, "/b")};
+  ArLayoutState layout;
+  layout.active_tab = "topic:/b";
+  plan.layout = layout;
+  auto result = qar_rviz_streaming::apply_topics_layout(plan, nullptr);
+  ASSERT_TRUE(result.active.has_value());
+  EXPECT_EQ(*result.active, 2u);
+  EXPECT_TRUE(result.warnings.empty());
+
+  // A tool that is not in the record, a hidden tab and the TF tree that is off are not tabs to
+  // show: the first visible tab is.
+  for (const char * word : {"topic:/gone", "topic:/hidden", "tf", "service:/b"}) {
+    plan.layout->active_tab = word;
+    result = qar_rviz_streaming::apply_topics_layout(plan, nullptr);
+    ASSERT_TRUE(result.active.has_value()) << word;
+    EXPECT_EQ(*result.active, 1u) << word;
+    ASSERT_EQ(result.warnings.size(), 1u) << word;
+    EXPECT_NE(result.warnings[0].find("is not a visible tab of the strip"), std::string::npos);
+  }
+
+  // No tool at all: no active tab.
+  EXPECT_FALSE(
+    qar_rviz_streaming::apply_topics_layout(ArRestorePlan(), nullptr).active.has_value());
+}
+
+TEST(ArRestoreStateV2, TfFieldsWithoutTfOnAreIgnoredWithOneWarning)
+{
+  ArStateText text = v2_text();
+  text.layout = {{{"TF On", "false"}, {"TF A", "base_link"}, {"TF B", "map"}, {"TF Tab", "1"},
+      {"TF Mode", "two"}}};
+  std::vector<std::string> warnings;
+  ArRestorePlan plan = qar_rviz_streaming::parse_ar_state(text, warnings);
+  ASSERT_TRUE(plan.layout.has_value());
+  EXPECT_FALSE(plan.layout->tf_on);
+  EXPECT_TRUE(plan.layout->tf_a.empty());
+  EXPECT_TRUE(plan.layout->tf_b.empty());
+  EXPECT_FALSE(plan.layout->tf_tab.has_value());
+  EXPECT_EQ(plan.layout->tf_mode, "two");  // a view word, kept
+  ASSERT_EQ(warnings.size(), 1u);
+  EXPECT_TRUE(mentions(warnings, "the TF fields"));
+  EXPECT_TRUE(mentions(warnings, "ignored while TF On is false"));
+
+  // With TF On they are kept; a TF Pop Out in a slot of a tool leaves the TF tree in the strip.
+  text.layout = {{{"TF On", "true"}, {"TF A", "base_link"}, {"TF Pop Out", "1"}}};
+  text.tools = {tool_record("/a", {{"Pop Out", "1"}})};
+  warnings.clear();
+  plan = qar_rviz_streaming::parse_ar_state(text, warnings);
+  EXPECT_EQ(plan.layout->tf_a, "base_link");
+  EXPECT_EQ(plan.layout->tf_pop_out, 0);
+  ASSERT_EQ(warnings.size(), 1u);
+  EXPECT_TRUE(mentions(warnings, "TF Pop Out 1 is the slot of a tool"));
+}
+
+TEST(ArRestoreStateV2, ASecondLayoutRecordIsIgnoredWithOneWarning)
+{
+  ArStateText text = v2_text();
+  text.layout = {{{"Topics Shown", "true"}}, {{"Topics Shown", "false"}, {"Main Tab", "tools"}}};
+  std::vector<std::string> warnings;
+  const ArRestorePlan plan = qar_rviz_streaming::parse_ar_state(text, warnings);
+  ASSERT_TRUE(plan.layout.has_value());
+  EXPECT_TRUE(plan.layout->topics_shown);
+  EXPECT_EQ(plan.layout->main_tab, "panels");
+  ASSERT_EQ(warnings.size(), 1u);
+  EXPECT_TRUE(mentions(warnings, "Layout has 2 records; the first is used"));
+}
+
+TEST(ArRestoreStateV2, ALayoutValueThatIsNotAcceptableFallsBackToTheDefault)
+{
+  ArStateText text = v2_text();
+  text.layout = {{{"Topics Shown", "maybe"}, {"Active Tab", "nonsense"}, {"Main Tab", "other"},
+      {"Topics Filter", "most"}, {"Help View", "video"}, {"TF On", "yes please"},
+      {"TF Mode", "three"}, {"TF List", "flat"}, {"TF Rotation", "euler"},
+      {"Topics Place", "1 2"}, {"Ring 1 Place", "400 0.1 1"}, {"Ring 2 Place", "a b c"},
+      {"Ring 3 Place", "10 0.1 9"}}};
+  std::vector<std::string> warnings;
+  const ArRestorePlan plan = qar_rviz_streaming::parse_ar_state(text, warnings);
+  ASSERT_TRUE(plan.layout.has_value());
+  const ArLayoutState & layout = *plan.layout;
+  EXPECT_FALSE(layout.topics_shown);
+  EXPECT_TRUE(layout.active_tab.empty());
+  EXPECT_EQ(layout.main_tab, "panels");
+  EXPECT_EQ(layout.topics_filter, "all");
+  EXPECT_EQ(layout.help_view, "animation");
+  EXPECT_FALSE(layout.tf_on);
+  EXPECT_EQ(layout.tf_mode, "one");
+  EXPECT_EQ(layout.tf_list, "tree");
+  EXPECT_EQ(layout.tf_rotation, "rpy");
+  EXPECT_FALSE(layout.topics_place.has_value());
+  for (const auto & place : layout.ring_place) {
+    EXPECT_FALSE(place.has_value());
+  }
+  EXPECT_EQ(warnings.size(), 13u);  // one sentence for each value
+  EXPECT_TRUE(mentions(warnings, "Layout: Main Tab 'other' is not panels, tools or topics"));
+  EXPECT_TRUE(mentions(warnings, "Layout: Topics Place '1 2'"));
+  EXPECT_TRUE(mentions(warnings, "Layout: Ring 1 Place '400 0.1 1'"));
+
+  // The words are read without regard to case and white space.
+  text.layout = {{{"Main Tab", " Topics "}, {"TF Rotation", "QUAT"}}};
+  warnings.clear();
+  const ArRestorePlan loose = qar_rviz_streaming::parse_ar_state(text, warnings);
+  EXPECT_TRUE(warnings.empty());
+  EXPECT_EQ(loose.layout->main_tab, "topics");
+  EXPECT_EQ(loose.layout->tf_rotation, "quat");
+}
+
+TEST(ArRestoreStateV2, AVersion2RecordWithNoLayoutHasNoLayoutAndKeepsItsTools)
+{
+  ArStateText text = v2_text();
+  text.tools = {tool_record("/a"), tool_record("/b", {{"Tab", "0"}})};
+  std::vector<std::string> warnings;
+  const ArRestorePlan plan = qar_rviz_streaming::parse_ar_state(text, warnings);
+  EXPECT_TRUE(warnings.empty());
+  EXPECT_FALSE(plan.layout.has_value());  // nothing is migrated: the record is current
+  EXPECT_FALSE(plan.tools[0].tab.has_value());
+  EXPECT_EQ(plan.tools[1].tab, std::optional<int>(0));
+  const auto result = qar_rviz_streaming::apply_topics_layout(plan, nullptr);
+  EXPECT_EQ(strip_words(result), (std::vector<std::string>{"topic:/b", "topic:/a"}));
+  EXPECT_FALSE(result.layout.topics_shown);  // the defaults
+}
+
+TEST(ArRestoreStateV2, ANewerRecordIsReadForTheFieldsThatAreKnown)
+{
+  ArStateText text;
+  text.version = "3";
+  text.tools = {tool_record("/a", {{"Pop Out", "2"}, {"Glow", "1"}})};
+  text.layout = {{{"Topics Shown", "true"}, {"Future Field", "x"}}};
+  std::vector<std::string> warnings;
+  const ArRestorePlan plan = qar_rviz_streaming::parse_ar_state(text, warnings);
+  ASSERT_EQ(warnings.size(), 1u);  // the version; the fields of the future are not judged
+  EXPECT_TRUE(mentions(warnings, "newer plugin (version 3)"));
+  EXPECT_EQ(plan.tools[0].pop_out, 2);
+  EXPECT_TRUE(plan.layout->topics_shown);
+}
+
+TEST(ArRestoreStateV2, NothingOfThePickTheDialogsOrThePagesIsInTheLayout)
+{
+  // The plan has no field for the pick mode, a dialog or a page of a list; the text makes none.
+  ArRestorePlan plan = sample_plan();
+  plan.layout = ArLayoutState();
+  const ArStateText text = qar_rviz_streaming::make_ar_state(plan);
+  ASSERT_EQ(text.layout.size(), 1u);
+  for (const auto & field : text.layout[0]) {
+    for (const char * never :
+      {"Pick", "Dialog", "Page", "Scroll", "Anchor", "Shuffle", "Expanded"})
+    {
+      EXPECT_EQ(field.first.find(never), std::string::npos) << field.first;
+    }
+  }
+  // A record that carries such a field is read without it, and says so.
+  ArStateText hand_made = text;
+  hand_made.layout[0]["Pick Mode"] = "point";
+  hand_made.layout[0]["Open Dialog"] = "x";
+  std::vector<std::string> warnings;
+  const ArRestorePlan read = qar_rviz_streaming::parse_ar_state(hand_made, warnings);
+  ASSERT_EQ(warnings.size(), 2u);
+  EXPECT_TRUE(mentions(warnings, "Layout record 1: field 'Pick Mode' is not known"));
+  EXPECT_TRUE(mentions(warnings, "field 'Open Dialog' is not known"));
+  EXPECT_TRUE(read.layout.has_value());
+}
+
+TEST(ArRestoreStateV2, MakeTopicsLayoutNumbersTheStripAndTheRing)
+{
+  ArTopicsLayoutInput input;
+  input.tools = {
+    tool_of(RosEntityKind::Topic, "/a"), tool_of(RosEntityKind::Topic, "/b", false),
+    tool_of(RosEntityKind::Service, "/c"), tool_of(RosEntityKind::Topic, "/d")};
+  input.strip = {topic_tab("/d"), tf_tab(), topic_tab("/a"), topic_tab("/b")};
+  ArTabRef service;
+  service.kind = RosEntityKind::Service;
+  service.name = "/c";
+  input.ring[1] = service;
+  input.active = topic_tab("/a");
+  input.layout.tf_on = true;
+  input.layout.topics_shown = true;
+  input.layout.main_tab = "topics";
+  input.layout.tf_a = "base_link";
+  ArRestorePlan plan = sample_plan();
+  qar_rviz_streaming::make_topics_layout(input, plan);
+
+  ASSERT_EQ(plan.tools.size(), 4u);
+  EXPECT_EQ(plan.tools[0].tab, std::optional<int>(2));   // /a
+  EXPECT_EQ(plan.tools[1].tab, std::optional<int>(3));   // /b, hidden
+  EXPECT_FALSE(plan.tools[1].shown);
+  EXPECT_FALSE(plan.tools[2].tab.has_value());           // /c is in slot 2
+  EXPECT_EQ(plan.tools[2].pop_out, 2);
+  EXPECT_EQ(plan.tools[3].tab, std::optional<int>(0));   // /d
+  ASSERT_TRUE(plan.layout.has_value());
+  EXPECT_EQ(plan.layout->tf_tab, std::optional<int>(1));
+  EXPECT_EQ(plan.layout->tf_pop_out, 0);
+  EXPECT_EQ(plan.layout->active_tab, "topic:/a");
+  EXPECT_EQ(plan.layout->main_tab, "topics");
+  EXPECT_EQ(plan.layout->tf_a, "base_link");
+  EXPECT_EQ(plan.panels.size(), 4u);   // the panels and the watched topics are not touched
+  EXPECT_EQ(plan.watched.size(), 2u);
+
+  // What it wrote is what the resolution gives back.
+  const auto result = qar_rviz_streaming::apply_topics_layout(plan, nullptr);
+  EXPECT_EQ(
+    strip_words(result), (std::vector<std::string>{"topic:/d", "tf", "topic:/a", "topic:/b"}));
+  ASSERT_TRUE(result.ring[1].has_value());
+  EXPECT_EQ(result.ring[1]->ref.name, "/c");
+  ASSERT_TRUE(result.active.has_value());
+  EXPECT_EQ(*result.active, 2u);
+
+  // It survives the text.
+  std::vector<std::string> warnings;
+  const ArRestorePlan read = qar_rviz_streaming::parse_ar_state(
+    qar_rviz_streaming::make_ar_state(plan), warnings);
+  EXPECT_TRUE(warnings.empty());
+  EXPECT_EQ(
+    strip_words(qar_rviz_streaming::apply_topics_layout(read, nullptr)), strip_words(result));
+}
+
+TEST(ArRestoreStateV2, MakeTopicsLayoutFixesWhatTheHostGaveItBadly)
+{
+  ArTopicsLayoutInput input;
+  input.tools = {tool_of(RosEntityKind::Topic, "/a"), tool_of(RosEntityKind::Topic, "/b")};
+  // /a is in a slot and in the strip; /b is in two slots; /ghost (not chosen) is in the ring, and
+  // so is a tab of the strip that is not chosen.
+  input.strip = {topic_tab("/a"), topic_tab("/nobody")};
+  input.ring[0] = topic_tab("/a");
+  input.ring[1] = topic_tab("/b");
+  input.ring[2] = topic_tab("/b");
+  input.ring[3] = topic_tab("/ghost");
+  input.active = topic_tab("/nobody");
+  input.layout.tf_a = "map";   // the TF tree is off: the frames are not written
+  input.layout.tf_tab = 7;
+  input.layout.tf_pop_out = 2;
+  input.layout.main_tab = "nonsense";
+  input.layout.tf_mode = "three";
+  ArRestorePlan plan;
+  qar_rviz_streaming::make_topics_layout(input, plan);
+  EXPECT_EQ(plan.tools[0].pop_out, 1);
+  EXPECT_FALSE(plan.tools[0].tab.has_value());
+  EXPECT_EQ(plan.tools[1].pop_out, 2);   // the first slot of /b
+  EXPECT_FALSE(plan.tools[1].tab.has_value());
+  ASSERT_TRUE(plan.layout.has_value());
+  EXPECT_TRUE(plan.layout->active_tab.empty());
+  EXPECT_TRUE(plan.layout->tf_a.empty());
+  EXPECT_FALSE(plan.layout->tf_tab.has_value());
+  EXPECT_EQ(plan.layout->tf_pop_out, 0);
+  EXPECT_EQ(plan.layout->main_tab, "panels");
+  EXPECT_EQ(plan.layout->tf_mode, "one");
+
+  // A tool that is in no list goes to the end of the strip; the TF tree, chosen and in no list,
+  // after the tools.
+  ArTopicsLayoutInput late;
+  late.tools = {tool_of(RosEntityKind::Topic, "/x"), tool_of(RosEntityKind::Topic, "/y")};
+  late.strip = {topic_tab("/y")};
+  late.layout.tf_on = true;
+  ArRestorePlan late_plan;
+  qar_rviz_streaming::make_topics_layout(late, late_plan);
+  EXPECT_EQ(late_plan.tools[1].tab, std::optional<int>(0));
+  EXPECT_EQ(late_plan.tools[0].tab, std::optional<int>(1));
+  EXPECT_EQ(late_plan.layout->tf_tab, std::optional<int>(2));
+}
+
+TEST(ArRestoreStateV2, MakeTopicsLayoutWritesOnlyThePlacesThatDifferFromTheCircle)
+{
+  // The circle slots: the Topics panel at -30, the ring at -62, 52, -94, 84; radius 1.06, the top
+  // 0.10 below the eyes.
+  EXPECT_EQ(qar_rviz_streaming::default_ar_place(0), (ArPlace{-30.0, 0.10, 1.06}));
+  EXPECT_EQ(qar_rviz_streaming::default_ar_place(1), (ArPlace{-62.0, 0.10, 1.06}));
+  EXPECT_EQ(qar_rviz_streaming::default_ar_place(2), (ArPlace{52.0, 0.10, 1.06}));
+  EXPECT_EQ(qar_rviz_streaming::default_ar_place(3), (ArPlace{-94.0, 0.10, 1.06}));
+  EXPECT_EQ(qar_rviz_streaming::default_ar_place(4), (ArPlace{84.0, 0.10, 1.06}));
+  EXPECT_EQ(qar_rviz_streaming::default_ar_place(9), qar_rviz_streaming::default_ar_place(0));
+
+  ArTopicsLayoutInput input;
+  input.layout.topics_place = ArPlace{-30.0, 0.10, 1.06};        // the slot itself
+  input.layout.ring_place[0] = ArPlace{-62.04, 0.1, 1.0600001};  // the slot, to the text grid
+  input.layout.ring_place[1] = ArPlace{50.0, 0.10, 1.06};        // moved
+  input.layout.ring_place[2] = ArPlace{-94.0, 0.10, 99.0};       // out of range: dropped
+  input.layout.ring_place[3] = ArPlace{84.0, 0.10, 1.06};        // the slot
+  ArRestorePlan plan;
+  qar_rviz_streaming::make_topics_layout(input, plan);
+  ASSERT_TRUE(plan.layout.has_value());
+  EXPECT_FALSE(plan.layout->topics_place.has_value());
+  EXPECT_FALSE(plan.layout->ring_place[0].has_value());
+  EXPECT_EQ(plan.layout->ring_place[1], std::optional<ArPlace>(ArPlace{50.0, 0.10, 1.06}));
+  EXPECT_FALSE(plan.layout->ring_place[2].has_value());
+  EXPECT_FALSE(plan.layout->ring_place[3].has_value());
+  const ArStateText text = qar_rviz_streaming::make_ar_state(plan);
+  EXPECT_EQ(text.layout[0].count("Topics Place"), 0u);
+  EXPECT_EQ(text.layout[0].at("Ring 2 Place"), "50.0 0.10 1.06");
+}
+
+TEST(ArRestoreStateV2, ASavedTopicThatIsNotInTheGraphIsKeptAndReportedAsMissing)
+{
+  ArRestorePlan plan;
+  ArToolState here = tool_of(RosEntityKind::Topic, "/here");
+  ArToolState gone = tool_of(RosEntityKind::Topic, "/gone");
+  ArToolState popped = tool_of(RosEntityKind::Service, "/popped");
+  popped.pop_out = 2;
+  plan.tools = {here, gone, popped};
+  const auto in_graph = [](RosEntityKind kind, const std::string & name) {
+      return kind == RosEntityKind::Topic && name == "/here";
+    };
+  const auto result = qar_rviz_streaming::apply_topics_layout(plan, in_graph);
+  // Both stay where they were saved and wait; the strip and the ring are as without the graph.
+  EXPECT_EQ(strip_words(result), (std::vector<std::string>{"topic:/here", "topic:/gone"}));
+  EXPECT_TRUE(result.strip[0].in_graph);
+  EXPECT_FALSE(result.strip[1].in_graph);
+  ASSERT_TRUE(result.ring[1].has_value());
+  EXPECT_FALSE(result.ring[1]->in_graph);
+  EXPECT_EQ(result.missing, (std::vector<std::string>{"topic:/gone", "service:/popped"}));
+  EXPECT_EQ(plan.tools.size(), 3u);  // the plan itself keeps the tools (they stay in the config)
+
+  // No graph function: everything is there.
+  const auto all = qar_rviz_streaming::apply_topics_layout(plan, nullptr);
+  EXPECT_TRUE(all.missing.empty());
+  EXPECT_EQ(strip_words(all), strip_words(result));
+}
+
+TEST(ArRestoreStateV2, TheTabWordsRoundTrip)
+{
+  ArTabRef out;
+  ASSERT_TRUE(qar_rviz_streaming::ar_tab_from_word("tf", out));
+  EXPECT_TRUE(out.tf);
+  EXPECT_EQ(qar_rviz_streaming::ar_tab_word(out), "tf");
+  ASSERT_TRUE(qar_rviz_streaming::ar_tab_from_word("action:/fibonacci", out));
+  EXPECT_FALSE(out.tf);
+  EXPECT_EQ(out.kind, RosEntityKind::Action);
+  EXPECT_EQ(out.name, "/fibonacci");
+  EXPECT_EQ(qar_rviz_streaming::ar_tab_word(out), "action:/fibonacci");
+  for (const char * bad : {"", "topic", "topic:", ":/a", "node:/a", "topic:/a b", "TF"}) {
+    ArTabRef untouched = topic_tab("/keep");
+    EXPECT_FALSE(qar_rviz_streaming::ar_tab_from_word(bad, untouched)) << bad;
+    EXPECT_EQ(untouched.name, "/keep") << bad;
+  }
 }

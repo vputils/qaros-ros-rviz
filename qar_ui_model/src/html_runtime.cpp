@@ -38,6 +38,17 @@ const char kRuntimeChunk1[] = R"QARJS(/* qar-ui-runtime/1 - embedded by qar_ui_m
   var PROTOCOL_VERSION = 1;
   var RUNTIME = 'qar-ui-runtime/1';
   var EM_DASH = '\u2014';
+  var SCRIPT_STARTED_AT = Date.now();
+
+  /* Inside a frame of another page (the Topics panel embeds tool pages) the page leaves its own
+     chrome to the outer page: the stylesheet hides header, status line and chip, and no viewport
+     is reported, because the outer page sizes nothing from it. */
+  var embedded = false;
+  try { embedded = window.self !== window.top; } catch (e) { embedded = true; }
+  if (embedded && document.documentElement) { document.documentElement.setAttribute('data-qar-embedded', '1'); }
+  /* The outer page tests frame loading with a copy of this page that carries this fragment; such a
+     copy only has to load, so it neither connects nor draws. */
+  if (embedded && window.location && window.location.hash === '#qar-frame-probe') { return; }
 
   function readJson(id, fallback) {
     var el = document.getElementById(id);
@@ -213,14 +224,21 @@ const char kRuntimeChunk2[] = R"QARJS(
     var segs = (typeof text === 'string' && text !== '') ? parsePath(text) : null;
     return (segs && segs.length) ? segs : null;
   }
+  var usesShowEq = false;
   function register(w) {
     if (!isObject(w) || typeof w.id !== 'string') { return; }
     var el = document.querySelector('[data-qar-id="' + w.id + '"]');
     var entry = {
       w: w, el: el, segs: parsePath(w.bind || '') || [],
       labelSegs: optionalPath(w.labelBind), showSegs: optionalPath(w.showBind),
+      detailSegs: optionalPath(w.detailBind), activeSegs: optionalPath(w.activeBind),
+      indentSegs: optionalPath(w.indentBind), enabledSegs: optionalPath(w.enabledBind),
+      srcSegs: optionalPath(w.srcBind), readySegs: optionalPath(w.readyBind),
+      loadingSegs: optionalPath(w.loadingBind), frameSrc: 'about:blank', frameRefused: null,
+      optionsSegs: optionalPath(w.optionsBind), lpOpen: false, lpPage: 0, dragComp: null,
       page: 0, samples: [], dirty: false, dragging: false, armed: null
     };
+    if (entry.showSegs && w.showEq !== undefined) { usesShowEq = true; }
     byId[w.id] = entry;
     entries.push(entry);
     if (el) { wire(entry); }
@@ -238,6 +256,8 @@ const char kRuntimeChunk2[] = R"QARJS(
   var pending = {};
   function setState(s) {
     state = s;
+    /* The root carries the state too, so that a page can dim itself while it is not live. */
+    setAttr(document.documentElement, 'data-qar-socket', s);
     setAttr(document.getElementById('qar-connection'), 'data-qar-state', s);
     setText(document.getElementById('qar-connection-text'), s === 'online' ? 'Live' : (s === 'stale' ? 'Stale' : 'Offline'));
   }
@@ -278,19 +298,51 @@ const char kRuntimeChunk2[] = R"QARJS(
       if (typeof title === 'string') {
         if (w.type === 'button') {
           if (!entry.armed) { setText(q(el, 'text'), title); }
+        } else if (w.type === 'label') {
+          setText(el, title);
         } else if (hasCaption(w.type)) {
           setText(q(el, 'caption'), title);
         }
       }
     }
     if (entry.showSegs && el.style) {
-      var display = getPath(doc, entry.showSegs) === true ? '' : 'none';
+      /* showEq: shown while the path holds exactly that scalar; without it, while it holds true. */
+      var display;
+      if (w.showEq !== undefined) {
+        display = sameValue(getPath(doc, entry.showSegs), w.showEq) ? '' : 'none';
+      } else {
+        display = getPath(doc, entry.showSegs) === true ? '' : 'none';
+      }
       if (el.style.display !== display) {
         el.style.display = display;
         scheduleViewportReport('content');
       }
     }
+    if (entry.detailSegs) {
+      var detail = getPath(doc, entry.detailSegs);
+      setText(q(el, 'detail'), typeof detail === 'string' ? detail : '');
+    }
+    /* active: "1" for true, a short lower-case word as it is (the two colours of a comparison),
+       "0" for anything else; the stylesheet fills the control for the first two. */
+    if (entry.activeSegs) {
+      var active = getPath(doc, entry.activeSegs);
+      var mark = '0';
+      if (active === true) { mark = '1'; }
+      else if (typeof active === 'string' && /^[a-z]{1,8}$/.test(active)) { mark = active; }
+      setAttr(el, 'data-qar-active', mark);
+    }
+    if (entry.indentSegs) {
+      var level = getPath(doc, entry.indentSegs);
+      level = (typeof level === 'number' && isFinite(level)) ? Math.max(0, Math.min(6, Math.floor(level))) : 0;
+      setAttr(el, 'data-qar-indent', String(level));
+    }
+    if (entry.enabledSegs) {
+      if (getPath(doc, entry.enabledSegs) === false) { setAttr(el, 'data-qar-disabled', '1'); }
+      else if (el.getAttribute('data-qar-disabled') !== null) { el.removeAttribute('data-qar-disabled'); }
+    }
   }
+  /* A control with an enabled binding that reads false does nothing when it is pressed. */
+  function inert(entry) { return !!entry.el && entry.el.getAttribute('data-qar-disabled') === '1'; }
   function refresh(entry) {
     var w = entry.w, el = entry.el;
     if (!el) { return; }
@@ -303,7 +355,14 @@ const char kRuntimeChunk2[] = R"QARJS(
         break;
       case 'number':
         input = q(el, 'input');
-        if (input && document.activeElement !== input) { input.value = typeof v === 'number' ? formatNumber(v, w) : ''; }
+        if (input) {
+          if (document.activeElement !== input) { input.value = typeof v === 'number' ? formatNumber(v, w) : ''; }
+        } else {
+          setText(q(el, 'value'), formatValue(v, w));
+        }
+        break;
+      case 'listpicker':
+        refreshListPicker(entry, v);
         break;
       case 'text':
         input = q(el, 'input');
@@ -353,6 +412,9 @@ const char kRuntimeChunk2[] = R"QARJS(
       case 'json':
         setText(q(el, 'json'), v === undefined ? EM_DASH : JSON.stringify(v, null, 2));
         break;
+      case 'frame':
+        refreshFrame(entry);
+        break;
       default:
         break;
     }
@@ -360,14 +422,20 @@ const char kRuntimeChunk2[] = R"QARJS(
   function componentNames(w) {
     return Array.isArray(w.components) && w.components.length === 3 ? w.components : ['x', 'y', 'z'];
   }
+  /* A component is a typed field (kept while it has the focus), a slider (kept while it is being
+     dragged) with a readout beside it, or a plain readout. */
   function refreshComponents(entry, obj, names, fmt) {
     for (var i = 0; i < names.length; i++) {
       var v = obj[names[i]];
       var input = q(entry.el, 'input', names[i]);
+      var shown = q(entry.el, 'value', names[i]);
+      var dragged = entry.dragComp === names[i];
       if (input) {
-        if (document.activeElement !== input) { input.value = typeof v === 'number' ? formatNumber(v, fmt) : ''; }
-      } else {
-        setText(q(entry.el, 'value', names[i]), typeof v === 'number' ? formatNumber(v, fmt) : formatValue(v, fmt));
+        var held = input.type === 'range' ? dragged : document.activeElement === input;
+        if (!held) { input.value = typeof v === 'number' ? formatNumber(v, fmt) : ''; }
+      }
+      if (shown && !dragged) {
+        setText(shown, typeof v === 'number' ? formatNumber(v, fmt) : formatValue(v, fmt));
       }
     }
   }
@@ -406,7 +474,8 @@ const char kRuntimeChunk2[] = R"QARJS(
     var level, text;
     if (rule) {
       level = rule.level || 'neutral';
-      text = rule.text || formatValue(v, w);
+      /* A light with a detail line says the rest there: its own text may be empty. */
+      text = rule.text || (w.detailBind ? '' : formatValue(v, w));
     } else if (v === true) { level = 'ok'; text = 'OK'; }
     else if (v === false) { level = 'neutral'; text = 'Off'; }
     else if (v === null || v === undefined) { level = 'stale'; text = EM_DASH; }
@@ -438,6 +507,34 @@ const char kRuntimeChunk2[] = R"QARJS(
     if (scheme === 'data' && /^data:image\//i.test(s)) { return s; }
     return null;
   }
+
+  /* The embedded page of a frame widget. Only an address of this server is loaded (a panel page,
+     /p/ and its 32-digit token); anything else leaves the frame on about:blank and is counted.
+     The frame is invisible until readyBind holds true (or, without one, until it has an address),
+     and the waiting text stands over its area. The address is written only when it changes: a
+     second write of the same one would reload the page. */
+  var FRAME_SRC = /^\/p\/[0-9a-f]{32}\/(\?[A-Za-z0-9_=&.-]{0,64})?$/;
+  var frameRefused = 0;
+  function refreshFrame(entry) {
+    var el = entry.el;
+    var frame = q(el, 'frame');
+    if (!frame) { return; }
+    var src = entry.srcSegs ? getPath(doc, entry.srcSegs) : '';
+    var want = 'about:blank';
+    if (typeof src === 'string' && src !== '') {
+      if (FRAME_SRC.test(src)) { want = src; }
+      else if (entry.frameRefused !== src) { entry.frameRefused = src; frameRefused++; }
+    }
+    if (entry.frameSrc !== want) {
+      entry.frameSrc = want;
+      frame.setAttribute('src', want);
+    }
+    var ready = want !== 'about:blank';
+    if (ready && entry.readySegs) { ready = getPath(doc, entry.readySegs) === true; }
+    setAttr(frame, 'data-qar-ready', ready ? '1' : '0');
+    var wait = entry.loadingSegs ? getPath(doc, entry.loadingSegs) : '';
+    setText(q(el, 'loading'), (!ready && typeof wait === 'string') ? wait : '');
+  }
 )QARJS";
 
 const char kRuntimeChunk3[] = R"QARJS(
@@ -452,6 +549,20 @@ const char kRuntimeChunk3[] = R"QARJS(
     if (!body) { return; }
     while (body.firstChild) { body.removeChild(body.firstChild); }
     var columns = Array.isArray(w.columns) ? w.columns : [];
+    /* A column whose first filled cell is a number is a number column: its header lines up with
+       the right-aligned digits below it. Decided over all rows, so that every page agrees. */
+    var heads = el.querySelectorAll('th');
+    for (var hc = 0; hc < columns.length && hc < heads.length; hc++) {
+      var headSegs = parsePath(columns[hc].path || '') || [];
+      var numeric = false;
+      for (var hr = 0; hr < rows.length; hr++) {
+        var first = headSegs.length ? getPath(rows[hr], headSegs) : rows[hr];
+        if (first === null || first === undefined || first === '') { continue; }
+        numeric = typeof first === 'number';
+        break;
+      }
+      heads[hc].className = numeric ? 'qar-num' : '';
+    }
     var start = entry.page * pageSize;
     var end = Math.min(rows.length, start + pageSize);
     for (var r = start; r < end; r++) {
@@ -526,8 +637,11 @@ const char kRuntimeChunk3[] = R"QARJS(
   }
   /* Optimistic: the page shows the new value at once; the server's data frame confirms or corrects it. */
   function commit(entry, value) {
+    /* A page whose socket is not open shows no value that it cannot send. */
+    if (!(ws && ws.readyState === 1)) { refresh(entry); return null; }
     if (entry.segs.length) { setPath(doc, entry.segs, value); }
-    refresh(entry);
+    /* A choice or a switch that other widgets show and hide on must move them at once. */
+    if (usesShowEq) { refreshAll(); } else { refresh(entry); }
     return emitFor(entry, value);
   }
   function showAck(entry, msg) {
@@ -575,7 +689,8 @@ const char kRuntimeChunk3[] = R"QARJS(
   }
   function wireStepper(entry, spec, component, getter, setter) {
     wireStepButtons(entry, spec, component, getter, setter);
-    wireStepInput(entry, spec, component, setter);
+    /* typedEntry false draws no field: the buttons are the only way in. */
+    if (entry.w.typedEntry !== false) { wireStepInput(entry, spec, component, setter); }
   }
   function wire(entry) {
     var w = entry.w, el = entry.el;
@@ -585,7 +700,7 @@ const char kRuntimeChunk3[] = R"QARJS(
         wireButton(entry);
         break;
       case 'toggle':
-        if (editable) { on(q(el, 'toggle'), 'click', function () { commit(entry, getPath(doc, entry.segs) !== true); }); }
+        if (editable) { on(q(el, 'toggle'), 'click', function () { if (!inert(entry)) { commit(entry, getPath(doc, entry.segs) !== true); } }); }
         break;
       case 'number':
         if (editable) {
@@ -616,6 +731,7 @@ const char kRuntimeChunk3[] = R"QARJS(
           for (var i = 0; i < opts.length; i++) {
             (function (index) {
               on(opts[index], 'click', function () {
+                if (inert(entry)) { return; }
                 if (Array.isArray(w.choices) && w.choices[index]) { commit(entry, w.choices[index].value); }
               });
             })(i);
@@ -627,6 +743,13 @@ const char kRuntimeChunk3[] = R"QARJS(
         break;
       case 'quaternion':
         if (editable) { wireEuler(entry); }
+        break;
+      case 'listpicker':
+        if (editable) { wireListPicker(entry); }
+        break;
+      case 'section':
+      case 'column':
+        if (w.collapse) { wireFold(entry); }
         break;
       case 'table':
         on(q(el, 'prev'), 'click', function () { entry.page -= 1; refresh(entry); });
@@ -640,15 +763,16 @@ const char kRuntimeChunk3[] = R"QARJS(
     var w = entry.w;
     for (var i = 0; i < names.length; i++) {
       (function (name) {
-        wireStepper(entry, w, name,
-          function () { var v = getPath(doc, entry.segs); return isObject(v) ? v[name] : undefined; },
-          function (value) {
-            var cur = getPath(doc, entry.segs);
-            var next = {};
-            for (var k = 0; k < names.length; k++) { next[names[k]] = isObject(cur) && typeof cur[names[k]] === 'number' ? cur[names[k]] : 0; }
-            next[name] = value;
-            commit(entry, next);
-          });
+        var getter = function () { var v = getPath(doc, entry.segs); return isObject(v) ? v[name] : undefined; };
+        var setter = function (value) {
+          var cur = getPath(doc, entry.segs);
+          var next = {};
+          for (var k = 0; k < names.length; k++) { next[names[k]] = isObject(cur) && typeof cur[names[k]] === 'number' ? cur[names[k]] : 0; }
+          next[name] = value;
+          commit(entry, next);
+        };
+        if (w.sliderComponents) { wireSliderComponent(entry, w, name, w, getter, setter); }
+        else { wireStepper(entry, w, name, getter, setter); }
       })(names[i]);
     }
   }
@@ -657,14 +781,15 @@ const char kRuntimeChunk3[] = R"QARJS(
     var spec = { min: -180, max: 180, step: typeof entry.w.step === 'number' ? entry.w.step : 5 };
     for (var i = 0; i < names.length; i++) {
       (function (name) {
-        wireStepper(entry, spec, name,
-          function () { var v = getPath(doc, entry.segs); return isObject(v) ? quatToEuler(v)[name] : undefined; },
-          function (value) {
-            var cur = getPath(doc, entry.segs);
-            var e = isObject(cur) ? quatToEuler(cur) : { roll: 0, pitch: 0, yaw: 0 };
-            e[name] = value;
-            commit(entry, eulerToQuat(e));
-          });
+        var getter = function () { var v = getPath(doc, entry.segs); return isObject(v) ? quatToEuler(v)[name] : undefined; };
+        var setter = function (value) {
+          var cur = getPath(doc, entry.segs);
+          var e = isObject(cur) ? quatToEuler(cur) : { roll: 0, pitch: 0, yaw: 0 };
+          e[name] = value;
+          commit(entry, eulerToQuat(e));
+        };
+        if (entry.w.sliderComponents) { wireSliderComponent(entry, spec, name, { precision: 1 }, getter, setter); }
+        else { wireStepper(entry, spec, name, getter, setter); }
       })(names[i]);
     }
   }
@@ -685,6 +810,7 @@ const char kRuntimeChunk3[] = R"QARJS(
       setText(label, restingText());
     }
     on(button, 'click', function () {
+      if (inert(entry)) { return; }
       if (w.confirm && !entry.armed) {
         /* Two deliberate presses for anything irreversible: a jittering ray must not fire it by accident. */
         setAttr(button, 'data-qar-armed', '1');
@@ -694,6 +820,142 @@ const char kRuntimeChunk3[] = R"QARJS(
       }
       disarm();
       emitFor(entry, w.payload === undefined ? null : w.payload);
+    });
+  }
+)QARJS";
+
+// The list picker: refresh and wiring. A chunk of its own keeps each literal under MSVC's 16 KB
+// limit.
+const char kRuntimeChunkPicker[] = R"QARJS(
+  /* A string chosen from the array at optionsBind: [<] [current] [>] and, opened, pages of rows.
+     Buttons only; wireListPicker drives it. */
+  function listOptions(entry) {
+    var raw = entry.optionsSegs ? getPath(doc, entry.optionsSegs) : undefined;
+    var out = [];
+    if (Array.isArray(raw)) {
+      for (var i = 0; i < raw.length; i++) { if (typeof raw[i] === 'string') { out.push(raw[i]); } }
+    }
+    return out;
+  }
+  function refreshListPicker(entry, v) {
+    var w = entry.w, el = entry.el;
+    var options = listOptions(entry);
+    var current = typeof v === 'string' ? v : '';
+    var index = options.indexOf(current);
+    var text = EM_DASH;
+    if (current !== '') { text = index < 0 ? current + ' ' + (w.unlistedText || '(not in list)') : current; }
+    else if (options.length === 0) { text = w.emptyText || 'Nothing to choose from'; }
+    var usable = !!w.editable && options.length > 0;
+    var prev = q(el, 'lp-prev'), next = q(el, 'lp-next'), cur = q(el, 'lp-current');
+    setText(cur, text);
+    if (prev) { prev.disabled = !usable || index === 0; }
+    if (next) { next.disabled = !usable || index === options.length - 1; }
+    if (cur) { cur.disabled = !usable; }
+    var rows = qa(el, 'lp-row');
+    var size = Math.max(1, rows.length);
+    var pages = Math.max(1, Math.ceil(options.length / size));
+    if (entry.lpPage >= pages) { entry.lpPage = pages - 1; }
+    if (entry.lpPage < 0) { entry.lpPage = 0; }
+    var start = entry.lpPage * size;
+    var end = Math.min(options.length, start + size);
+    for (var r = 0; r < rows.length; r++) {
+      var at = start + r;
+      if (at < end) {
+        setText(rows[r], options[at]);
+        setAttr(rows[r], 'aria-checked', at === index ? 'true' : 'false');
+        rows[r].style.display = '';
+      } else {
+        rows[r].style.display = 'none';
+      }
+    }
+    setText(q(el, 'lp-info'), options.length === 0 ? '' : (start + 1) + '\u2013' + end + ' of ' + options.length);
+    var up = q(el, 'lp-up'), down = q(el, 'lp-down');
+    if (up) { up.disabled = entry.lpPage === 0; }
+    if (down) { down.disabled = entry.lpPage >= pages - 1; }
+    if (!usable) { entry.lpOpen = false; }
+    var list = q(el, 'lp-list');
+    var display = entry.lpOpen ? '' : 'none';
+    setAttr(cur, 'aria-expanded', entry.lpOpen ? 'true' : 'false');
+    if (list && list.style.display !== display) {
+      list.style.display = display;
+      scheduleViewportReport('content');
+    }
+  }
+  /* Pressing the value opens the list under the row at the page that holds it; a row commits and
+     closes it; < and > step to the neighbour without opening it (no wrap). */
+  function wireListPicker(entry) {
+    var el = entry.el;
+    function openAt() {
+      var options = listOptions(entry);
+      var current = getPath(doc, entry.segs);
+      var index = options.indexOf(typeof current === 'string' ? current : '');
+      var size = Math.max(1, qa(el, 'lp-row').length);
+      entry.lpPage = index < 0 ? 0 : Math.floor(index / size);
+    }
+    function step(sign) {
+      if (inert(entry)) { return; }
+      var options = listOptions(entry);
+      if (!options.length) { return; }
+      var current = getPath(doc, entry.segs);
+      var index = options.indexOf(typeof current === 'string' ? current : '');
+      var target = index < 0 ? (sign > 0 ? 0 : options.length - 1) : index + sign;
+      if (target < 0 || target >= options.length) { return; }
+      commit(entry, options[target]);
+    }
+    on(q(el, 'lp-prev'), 'click', function () { step(-1); });
+    on(q(el, 'lp-next'), 'click', function () { step(1); });
+    on(q(el, 'lp-current'), 'click', function () {
+      if (inert(entry)) { return; }
+      entry.lpOpen = !entry.lpOpen;
+      if (entry.lpOpen) { openAt(); }
+      refresh(entry);
+    });
+    var rows = qa(el, 'lp-row');
+    for (var i = 0; i < rows.length; i++) {
+      (function (slot) {
+        on(rows[slot], 'click', function () {
+          if (inert(entry)) { return; }
+          var options = listOptions(entry);
+          var at = entry.lpPage * rows.length + slot;
+          entry.lpOpen = false;
+          if (at < options.length) { commit(entry, options[at]); } else { refresh(entry); }
+        });
+      })(i);
+    }
+    on(q(el, 'lp-up'), 'click', function () { entry.lpPage -= 1; refresh(entry); });
+    on(q(el, 'lp-down'), 'click', function () { entry.lpPage += 1; refresh(entry); });
+    on(q(el, 'lp-close'), 'click', function () { entry.lpOpen = false; refresh(entry); });
+  }
+  /* One component as a slider with - and + buttons: the readout follows the drag, the value is
+     sent when the slider is released. */
+  function wireSliderComponent(entry, spec, component, fmt, getter, setter) {
+    var range = q(entry.el, 'input', component);
+    on(range, 'input', function () {
+      entry.dragComp = component;
+      setText(q(entry.el, 'value', component), formatNumber(Number(range.value), fmt));
+    });
+    on(range, 'change', function () {
+      entry.dragComp = null;
+      setter(clampTo(Number(range.value), spec));
+    });
+    wireStepButtons(entry, spec, component, getter, setter);
+  }
+)QARJS";
+
+// A container with a caret header. A chunk of its own keeps each literal under MSVC's 16 KB limit.
+const char kRuntimeChunkFold[] = R"QARJS(
+  /* A tap on the caret header folds or unfolds the container. The state is the page's own, kept
+     in the attributes of the container: nothing goes out, the data document is not read, and so
+     a data patch or a hello leaves the container as it is. */
+  function wireFold(entry) {
+    var el = entry.el;
+    var head = q(el, 'fold');
+    on(head, 'click', function () {
+      var folded = el.getAttribute('data-qar-collapsed') === '1';
+      if (folded) { el.removeAttribute('data-qar-collapsed'); }
+      else { el.setAttribute('data-qar-collapsed', '1'); }
+      setAttr(head, 'aria-expanded', folded ? 'true' : 'false');
+      scheduleViewportReport('content');
     });
   }
 )QARJS";
@@ -780,6 +1042,7 @@ const char kRuntimeChunk4[] = R"QARJS(
       lastFrameAt = Date.now();
       setState('online');
       send({ v: PROTOCOL_VERSION, type: 'hello', seq: ++outSeq, ts: Date.now() / 1000, panel: model.root.id, runtime: RUNTIME });
+      sendProbe();
       /* The server sizes the panel from this. A reconnect re-reports: the
          server on the other end may not be the one that last heard. */
       lastViewportSent = null;
@@ -833,6 +1096,12 @@ const char kRuntimeChunk5[] = R"QARJS(
   var MIN_PAGE_STEP_FRACTION = 0.5;
   var pagerRail = null;
   var pagerOn = false;
+  /* The one container of a page that pages inside its own box (model flag scrollHost); the rest
+     of such a page stays where it is. Null for every other page. */
+  var hostEl = null;
+  /* True when that container holds frames (the Topics page): the page of each frame pages itself
+     inside its frame, so the rail is raised only for a part of the host that is taller than it. */
+  var hostHoldsFrames = false;
   var lastViewportSent = null;
   var viewportTimer = null;
 
@@ -842,11 +1111,13 @@ const char kRuntimeChunk5[] = R"QARJS(
      is absolute inside a body that does not scroll, because this engine has no
      evidenced position:fixed). Otherwise the document scrolls, as ever. */
   function scroller() {
+    if (hostEl) { return hostEl; }
     if (pagerOn) { var p = panelEl(); if (p) { return p; } }
     return document.scrollingElement || docEl() || document.body;
   }
   function scrollTopOf(el) { return el ? num(el.scrollTop) : 0; }
   function viewportHeight() {
+    if (hostEl && hostEl.clientHeight > 0) { return hostEl.clientHeight; }
     if (pagerOn) { var p = panelEl(); if (p && p.clientHeight > 0) { return p.clientHeight; } }
     if (num(window.innerHeight) > 0) { return num(window.innerHeight); }
     var d = docEl();
@@ -980,7 +1251,11 @@ const char kRuntimeChunk5[] = R"QARJS(
     var el = scroller();
     var view = viewportHeight();
     var content = el ? num(el.scrollHeight) : 0;
-    if (!pagerOn) {
+    if (hostHoldsFrames) {
+      /* Only what the host holds itself can need the rail, a section taller than the host: a
+         frame fills its host and pages itself. */
+      setPagerMode(view > 0 && content > view + OVERFLOW_TOLERANCE_PX);
+    } else if (!pagerOn) {
       var d = docEl();
       var pageContent = d ? Math.max(num(d.scrollHeight), content) : content;
       if (view > 0 && pageContent > view + OVERFLOW_TOLERANCE_PX) { setPagerMode(true); }
@@ -1045,6 +1320,7 @@ const char kRuntimeChunk5[] = R"QARJS(
     return false;
   }
   function reportViewport(reason) {
+    if (embedded) { return false; }
     var frame = measureViewport(reason);
     if (!(frame.css_w > 0) || !(frame.css_h > 0)) { return false; }
     if (!viewportChanged(frame)) { return false; }
@@ -1081,6 +1357,7 @@ const char kRuntimeChunk5[] = R"QARJS(
     on('scroll-bottom', function () { scrollToOffset(1e9); });
     var panel = panelEl();
     if (panel) { panel.addEventListener('scroll', function () { updatePager(); }); }
+    if (hostEl) { hostEl.addEventListener('scroll', function () { updatePager(); }); }
     window.addEventListener('scroll', function () { updatePager(); });
     /* The fit first: it changes the layout, so measuring before it would page
        the old page. The report that follows re-measures both. */
@@ -1134,6 +1411,161 @@ const char kRuntimeChunk6[] = R"QARJS(
       return h >= 12;
     } catch (e) { return true; }
   }
+  /* What else the page needs from the browser, asked once and sent to the server after the
+     hello (the probe frame). Each test makes an element off screen, reads one fact back and
+     removes it again. */
+  /* The SVG namespace is an identifier, not an address; it is written in two pieces so that no
+     page text looks like a link that something would fetch. */
+  var SVG_NS = 'http:' + '//www.w3.org/2000/svg';
+  function probeSvg() {
+    try {
+      if (typeof document.createElementNS !== 'function' || typeof window.SVGGElement === 'undefined') { return false; }
+      var svg = document.createElementNS(SVG_NS, 'svg');
+      var g = document.createElementNS(SVG_NS, 'g');
+      svg.appendChild(g);
+      return typeof g.getAttribute === 'function';
+    } catch (e) { return false; }
+  }
+  function probeSvgAnim() {
+    try {
+      var svg = document.createElementNS(SVG_NS, 'svg');
+      svg.style.position = 'absolute';
+      svg.style.left = '-9999px';
+      var g = document.createElementNS(SVG_NS, 'g');
+      svg.appendChild(g);
+      document.body.appendChild(svg);
+      g.style.display = 'none';
+      var hidden = g.style.display === 'none';
+      g.style.display = '';
+      var shown = g.style.display === '';
+      document.body.removeChild(svg);
+      return hidden && shown;
+    } catch (e) { return false; }
+  }
+  function probeInnerScroll() {
+    try {
+      var box = document.createElement('div');
+      box.style.position = 'absolute';
+      box.style.left = '-9999px';
+      box.style.width = '10px';
+      box.style.height = '10px';
+      box.style.overflow = 'auto';
+      var inner = document.createElement('div');
+      inner.style.height = '50px';
+      box.appendChild(inner);
+      document.body.appendChild(box);
+      box.scrollTop = 20;
+      var kept = box.scrollTop;
+      document.body.removeChild(box);
+      return kept === 20;
+    } catch (e) { return false; }
+  }
+  function probeSticky() {
+    try {
+      var el = document.createElement('div');
+      el.style.position = 'sticky';
+      if (el.style.position === 'sticky') { return true; }
+      el.style.position = '-webkit-sticky';
+      return el.style.position === '-webkit-sticky';
+    } catch (e) { return false; }
+  }
+  var probeCache = null;
+  var bootMs = 0;
+  function browserProbe() {
+    if (probeCache) { return probeCache; }
+    probeCache = {
+      svg: probeSvg(), svg_anim: probeSvgAnim(), inner_scroll: probeInnerScroll(),
+      sticky: probeSticky(), iframe: typeof window.HTMLIFrameElement !== 'undefined',
+      flex_gap: probeFlexGap(), boot_ms: bootMs, engine: engineName().substring(0, 200)
+    };
+    return probeCache;
+  }
+  /* Whether this browser loads a frame at all. A page that holds a frame widget tests it once at
+     boot: a hidden one-pixel frame loads a copy of this very page (the fragment makes the copy stop
+     at once, see the top of the script) and must fire load within FRAME_TEST_MS. The probe of
+     such a page is sent when the test has an answer. A page without a frame widget does not test:
+     its policy does not allow frames. The limit is long because a slow browser (a headset that
+     has just woken up) needs seconds to load a page, and a wrong 'no' costs the frames. */
+  var FRAME_TEST_MS = 5000;
+  var frameTest = 'none';
+  var probeWaiting = false;
+  function startFrameTest() {
+    var box = null;
+    var finish = function (ok) {
+      if (frameTest !== 'pending') { return; }
+      frameTest = ok ? 'ok' : 'no';
+      if (box && box.parentNode) { box.parentNode.removeChild(box); }
+      if (probeWaiting) { probeWaiting = false; if (ws && ws.readyState === 1) { sendProbe(); } }
+    };
+    frameTest = 'pending';
+    try {
+      if (typeof window.HTMLIFrameElement === 'undefined' || !window.location || !window.location.pathname) { frameTest = 'no'; return; }
+      box = document.createElement('iframe');
+      box.setAttribute('aria-hidden', 'true');
+      box.setAttribute('tabindex', '-1');
+      box.setAttribute('scrolling', 'no');
+      box.style.position = 'absolute';
+      box.style.left = '-9999px';
+      box.style.width = '1px';
+      box.style.height = '1px';
+      box.style.border = '0';
+      box.style.visibility = 'hidden';
+      box.onload = function () {
+        /* The empty document a frame starts with is not the page. */
+        var blank = false;
+        try { blank = box.contentWindow.location.href === 'about:blank'; } catch (e) { blank = false; }
+        if (!blank) { finish(true); }
+      };
+      box.setAttribute('src', window.location.pathname + window.location.search + '#qar-frame-probe');
+      document.body.appendChild(box);
+      setTimeout(function () { finish(false); }, FRAME_TEST_MS);
+    } catch (e) { finish(false); }
+  }
+  function sendProbe() {
+    if (frameTest === 'pending') { probeWaiting = true; return; }
+    var p = browserProbe();
+    var body = { v: PROTOCOL_VERSION, type: 'probe', seq: ++outSeq, ts: Date.now() / 1000,
+      svg: p.svg, svg_anim: p.svg_anim, inner_scroll: p.inner_scroll, sticky: p.sticky,
+      iframe: p.iframe, flex_gap: p.flex_gap, boot_ms: p.boot_ms, engine: p.engine };
+    if (frameTest === 'ok' || frameTest === 'no') { body.frame_load = frameTest === 'ok'; }
+    send(body);
+  }
+
+  /* ---- animations: one timer steps every animation that is on show ----
+     The pictures are all in the markup (one group of shapes and one caption a frame, every frame
+     but the first hidden). An animation advances only while it is displayed, restarts at its first
+     frame when it appears again, and keeps the last frame for frameMs + holdMs. */
+  function setupAnimations() {
+    var list = [];
+    for (var i = 0; i < entries.length; i++) {
+      var e = entries[i];
+      if (e.w.type !== 'animation' || !e.el) { continue; }
+      e.animGroups = e.el.querySelectorAll('g[data-qar-frame]');
+      e.animCaps = e.el.querySelectorAll('p[data-qar-frame]');
+      e.animMs = num(e.w.frameMs) > 0 ? e.w.frameMs : 250;
+      e.animHold = num(e.w.holdMs) > 0 ? e.w.holdMs : 0;
+      e.animFrame = 0;
+      e.animSince = 0;
+      list.push(e);
+    }
+    return list;
+  }
+  function showAnimFrame(e, n) {
+    for (var i = 0; i < e.animGroups.length; i++) { e.animGroups[i].style.display = i === n ? '' : 'none'; }
+    for (var j = 0; j < e.animCaps.length; j++) { e.animCaps[j].style.display = j === n ? '' : 'none'; }
+    e.animFrame = n;
+  }
+  function stepAnimation(e, now) {
+    if (e.el.offsetParent === null) { e.animSince = 0; return; }
+    var count = e.animGroups.length;
+    if (count < 2) { return; }
+    if (e.animSince === 0) { e.animSince = now; showAnimFrame(e, 0); return; }
+    var stands = e.animFrame === count - 1 ? e.animMs + e.animHold : e.animMs;
+    if (now - e.animSince >= stands) {
+      e.animSince = now;
+      showAnimFrame(e, (e.animFrame + 1) % count);
+    }
+  }
   function missingCapabilities(needsSvg) {
     var missing = [];
     function need(ok, name) { if (!ok) { missing.push(name); } }
@@ -1165,17 +1597,39 @@ const char kRuntimeChunk6[] = R"QARJS(
        one rather than a frame of the squeezed layout. */
     applyFit('boot');
     register(model.root);
+    hostEl = document.querySelector('.qar-hosted .qar-scroll-host');
+    hostHoldsFrames = !!(hostEl && hostEl.querySelector('[data-qar-type="frame"]'));
     refreshAll();
+    bootMs = Date.now() - SCRIPT_STARTED_AT;
+    var animations = setupAnimations();
+    if (animations.length) {
+      /* An engine that cannot draw or hide SVG groups shows the captions as a list instead. */
+      var ability = browserProbe();
+      if (!(ability.svg && ability.svg_anim)) {
+        if (document.documentElement) { document.documentElement.setAttribute('data-qar-noanim', '1'); }
+      } else {
+        setInterval(function () {
+          var now = Date.now();
+          for (var a = 0; a < animations.length; a++) { stepAnimation(animations[a], now); }
+        }, 50);
+      }
+    }
     var hasChart = false;
-    for (var hi = 0; hi < entries.length; hi++) { if (entries[hi].w.type === 'chart') { hasChart = true; } }
+    var hasFrame = false;
+    for (var hi = 0; hi < entries.length; hi++) {
+      if (entries[hi].w.type === 'chart') { hasChart = true; }
+      if (entries[hi].w.type === 'frame') { hasFrame = true; }
+    }
+    if (hasFrame) { startFrameTest(); }
     if (hasChart) {
       setInterval(function () { for (var i = 0; i < entries.length; i++) { if (entries[i].w.type === 'chart') { drawChart(entries[i]); } } }, 500);
     }
     if (!probeFlexGap() && document.documentElement) {
       document.documentElement.setAttribute('data-qar-nogap', '1');
     }
-    wirePager();
-    scheduleViewportReport('connect');
+    /* The diagnostic box is hidden before the pager first measures the page: while it stands
+       the page reads taller than its viewport, the rail would turn on for a page that fits and
+       the exit margin would keep it on. */
     var absent = missingCapabilities(hasChart);
     if (absent.length) {
       report('This browser is missing ' + absent.length + ' feature' + (absent.length === 1 ? '' : 's') + ' the panel needs',
@@ -1183,6 +1637,8 @@ const char kRuntimeChunk6[] = R"QARJS(
     } else if (diagBox) {
       diagBox.hidden = true;
     }
+    wirePager();
+    scheduleViewportReport('connect');
   } catch (bootError) {
     report('The panel runtime stopped while starting up',
       String((bootError && bootError.message) ? bootError.message : bootError) + ' Engine: ' + engineName() + '.');
@@ -1216,7 +1672,10 @@ const char kRuntimeChunk6[] = R"QARJS(
     /* The viewport fit, so a harness can drive it and read back what was
        chosen. applyFit mirrors qar_ui_model::fit_page_to_viewport. */
     applyFit: applyFit,
-    fitState: function () { return appliedFit; }
+    fitState: function () { return appliedFit; },
+    /* Frame widgets: the result of the load test ('none', 'pending', 'ok', 'no'), the number of
+       addresses refused, and whether this page itself stands inside a frame. */
+    frameState: function () { return { test: frameTest, refused: frameRefused, embedded: embedded }; }
   };
 
   try {
@@ -1235,10 +1694,13 @@ runtime_javascript()
 {
   std::string out;
   out.reserve(sizeof(kRuntimeChunk1) + sizeof(kRuntimeChunk2) + sizeof(kRuntimeChunk3) +
-    sizeof(kRuntimeChunk4) + sizeof(kRuntimeChunk5) + sizeof(kRuntimeChunk6));
+    sizeof(kRuntimeChunkPicker) + sizeof(kRuntimeChunkFold) + sizeof(kRuntimeChunk4) +
+    sizeof(kRuntimeChunk5) + sizeof(kRuntimeChunk6));
   out += kRuntimeChunk1;
   out += kRuntimeChunk2;
   out += kRuntimeChunk3;
+  out += kRuntimeChunkPicker;
+  out += kRuntimeChunkFold;
   out += kRuntimeChunk4;
   out += kRuntimeChunk5;
   out += kRuntimeChunk6;

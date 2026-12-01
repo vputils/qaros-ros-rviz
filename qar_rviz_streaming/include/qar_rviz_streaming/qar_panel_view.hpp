@@ -119,6 +119,10 @@ struct QarPanelView
   QComboBox * ar_copy_size_combo = nullptr;
   QCheckBox * hidden_displays_checkbox = nullptr;
   QCheckBox * ar_control_checkbox = nullptr;
+  QComboBox * ar_motion_combo = nullptr;
+  QCheckBox * ar_shuffle_checkbox = nullptr;
+  QCheckBox * ar_auto_send_checkbox = nullptr;
+  QComboBox * ar_web_update_combo = nullptr;
   QCheckBox * show_advanced_checkbox = nullptr;
   QGroupBox * advanced_group = nullptr;
   QCheckBox * prime_checkbox = nullptr;

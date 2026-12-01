@@ -5,7 +5,10 @@
 
 #include "qar_rviz_streaming/ar_semantic_templates.hpp"
 #include "qar_rviz_streaming/ar_tool_writability.hpp"
+#include "qar_rviz_streaming/ar_topic_chooser.hpp"
+#include "qar_rviz_streaming/ar_topics_page.hpp"
 #include "qar_rviz_streaming/exit_guard.hpp"
+#include "qar_rviz_streaming/owner_reaper.hpp"
 #include "qar_rviz_streaming/panel_display_names.hpp"
 #include "qar_rviz_streaming/panel_ground_rule.hpp"
 #include "qar_rviz_streaming/panel_settings.hpp"
@@ -129,6 +132,24 @@
 // Pulls in only <QDockWidget>, <QLabel> and the config/visibility headers
 // panel.hpp already brought.
 #include "rviz_common/panel_dock_widget.hpp"
+// The tool bar of RViz, for the Tools tab of the AR control page. NOT tool_manager.hpp: it reaches
+// pluginlib's class loader through pluginlib_factory.hpp and so <tinyxml2.h>, which the ROS 2
+// Humble Windows distro does not install. tool.hpp includes only Qt headers.
+#include "rviz_common/tool.hpp"
+#include "rviz_common/visibility_control.hpp"
+
+namespace rviz_common
+{
+/// The two exported, non-virtual members of the tool list that the census reads, declared here
+/// because tool_manager.hpp cannot be included (see above). display_context.hpp names the class
+/// without defining it; these calls bind to the library's own definitions of the members.
+class ToolManager : public QObject
+{
+public:
+  RVIZ_COMMON_PUBLIC int numTools();
+  RVIZ_COMMON_PUBLIC Tool * getTool(int index);
+};
+}  // namespace rviz_common
 
 // The hidden Displays panel: the off-screen window state (reusable, Qt only) and the
 // RViz side that makes the panel (needs rviz_common, so it lives in this package).
@@ -146,6 +167,108 @@ namespace qar_rviz_streaming
 namespace seam = qar_qt_streaming::seam;
 using qar_capi_panels::to_c;
 using qar_capi_panels::to_seam;
+
+/// A URL panel that the host can ask for its pose and its gestures although the Topics buffer or
+/// the pop-out ring owns and ticks it. Every call is forwarded to the panel of the real adapter;
+/// drain_results() keeps the outcomes of pose reads for the host and gives the rest to its caller.
+/// Nothing here waits: a read is only queued, and the answer is taken with take_pose_read().
+class ObservedUrlPanel : public qar_ar_core::IQarUrlPanelAdapter
+{
+public:
+  explicit ObservedUrlPanel(std::shared_ptr<qar_ar_core::IQarUrlPanelAdapter> inner)
+  : inner_(std::move(inner)) {}
+
+  bool navigate(const std::string & url) override {return inner_->navigate(url);}
+  bool set_placement(const qar_ar_core::UrlPanelPlacement & placement) override
+  {
+    return inner_->set_placement(placement);
+  }
+  bool set_state(QarGuiPanelState state) override {return inner_->set_state(state);}
+  bool set_display_name(const std::string & name) override
+  {
+    return inner_->set_display_name(name);
+  }
+  void close() override {inner_->close();}
+  void detach() override {inner_->detach();}
+  bool supports_detach() const override {return inner_->supports_detach();}
+  const std::string & last_error() const override {return inner_->last_error();}
+  bool pending() const override {return inner_->pending();}
+  bool closed_in_ar() const override {return inner_->closed_in_ar();}
+  bool reported_state(QarGuiPanelState & out) const override
+  {
+    return inner_->reported_state(out);
+  }
+  bool log_runtime_record() override {return inner_->log_runtime_record();}
+  std::string runtime_record() const override {return inner_->runtime_record();}
+  bool request_pose_read() override {return inner_->request_pose_read();}
+  bool subscribe_gestures() override {return inner_->subscribe_gestures();}
+  void drain_gestures(std::vector<qar_ar_core::UrlPanelGesture> & out) override
+  {
+    inner_->drain_gestures(out);
+  }
+  void drain_results(std::vector<qar_ar_core::PanelOpResult> & out) override
+  {
+    std::vector<qar_ar_core::PanelOpResult> mine;
+    inner_->drain_results(mine);
+    for (qar_ar_core::PanelOpResult & result : mine) {
+      if (result.op == qar_ar_core::PanelOpResult::Op::PoseRead) {
+        pose_reads_.push_back(std::move(result));
+      } else {
+        out.push_back(std::move(result));
+      }
+    }
+  }
+
+  /// The oldest outcome of a pose read that the owner of this panel has not handed on; false when
+  /// there is none.
+  bool take_pose_read(qar_ar_core::PanelOpResult & out)
+  {
+    if (pose_reads_.empty()) {
+      return false;
+    }
+    out = std::move(pose_reads_.front());
+    pose_reads_.erase(pose_reads_.begin());
+    return true;
+  }
+
+private:
+  std::shared_ptr<qar_ar_core::IQarUrlPanelAdapter> inner_;
+  std::vector<qar_ar_core::PanelOpResult> pose_reads_;
+};
+
+/// Makes the panels of the Topics buffer and of the pop-out ring through the factory of the
+/// session and remembers each one by its common name, so that the host can reach it as an
+/// ObservedUrlPanel. It holds the panels weakly: their owners decide how long they live.
+class ObservedUrlPanelFactory : public qar_ar_core::IQarUrlPanelFactory
+{
+public:
+  explicit ObservedUrlPanelFactory(qar_ar_core::IQarUrlPanelFactory & inner)
+  : inner_(inner) {}
+
+  std::shared_ptr<qar_ar_core::IQarUrlPanelAdapter> create_url_panel(
+    const qar_ar_core::UrlPanelDesc & desc) override
+  {
+    std::shared_ptr<qar_ar_core::IQarUrlPanelAdapter> made = inner_.create_url_panel(desc);
+    if (!made) {
+      return nullptr;
+    }
+    auto observed = std::make_shared<ObservedUrlPanel>(std::move(made));
+    panels_[desc.common_name] = observed;
+    return observed;
+  }
+  const std::string & last_error() const override {return inner_.last_error();}
+
+  /// The panel made under @p common_name that its owner still holds, or null.
+  std::shared_ptr<ObservedUrlPanel> find(const std::string & common_name) const
+  {
+    const auto found = panels_.find(common_name);
+    return found == panels_.end() ? nullptr : found->second.lock();
+  }
+
+private:
+  qar_ar_core::IQarUrlPanelFactory & inner_;
+  std::map<std::string, std::weak_ptr<ObservedUrlPanel>> panels_;
+};
 
 namespace
 {
@@ -224,6 +347,11 @@ QString boolWord(bool on)
 {
   return on ? QStringLiteral("true") : QStringLiteral("false");
 }
+
+/// How long the line `Restored: ...` waits for the pop-out ring to hold every restored panel.
+constexpr std::chrono::seconds kRestoreReportWait(90);
+/// The pace of the restored pop-outs: one panel a second.
+constexpr std::chrono::seconds kRestorePopOutSpacing(1);
 
 /// Where the value in force of @p key comes from, for a log line: "from QAR_PANEL_PEER_ADMISSION",
 /// "from the panel settings" (the saved configuration or the Settings tab) or "the default".
@@ -446,12 +574,6 @@ constexpr const char * kCloseModeUnusedToolTip =
   "Used only when \"Hide panels in AR instead of closing them\" is off: hiding parks every "
   "closed window.";
 
-/// Why the publish toggle is grey in the close mode while a QarOS session runs.
-constexpr const char * kWritableToggleNeedsHidingToolTip =
-  "Needs \"Hide panels in AR instead of closing them\" on while a QarOS session runs: with it "
-  "off, the toggle would close the AR panel of the tool and make a new one. Turn it on, or "
-  "end the session, to change the publish flag.";
-
 /// The two environment variables of the test markers: the python to run and the script it runs.
 constexpr const char * kTestMarkersPythonEnv = "QAR_PANEL_TEST_MARKERS_PYTHON";
 constexpr const char * kTestMarkersScriptEnv = "QAR_PANEL_TEST_MARKERS_SCRIPT";
@@ -578,6 +700,58 @@ bool environmentSwitch(const char * name, bool fallback, QString & note)
   note = QString("%1='%2' is not a switch (on or off) - using %3")
     .arg(QString::fromLatin1(name), raw, fallback ? QStringLiteral("on") : QStringLiteral("off"));
   return fallback;
+}
+
+/// Reads a number from the environment. Unset or blank gives @p fallback; so does a text that is
+/// no number or lies outside [@p low, @p high], and then @p note says so.
+double environmentNumber(
+  const char * name, double fallback, double low, double high, QString & note)
+{
+  const QString raw = qEnvironmentVariable(name).trimmed();
+  if (raw.isEmpty()) {
+    return fallback;
+  }
+  bool ok = false;
+  const double value = raw.toDouble(&ok);
+  if (!ok || !std::isfinite(value) || value < low || value > high) {
+    note = QString("%1='%2' is not a number from %3 to %4 - using %5")
+      .arg(QString::fromLatin1(name), raw)
+      .arg(low).arg(high).arg(fallback);
+    return fallback;
+  }
+  return value;
+}
+
+/// The id of the page of the popped-out TF tree (PanelSession::panel_id()), and of the page that a
+/// ring panel shows until it holds a topic.
+constexpr const char * kTfPopOutPanelId = "qar_tf";
+constexpr const char * kRingSparePanelId = "qar_ring_spare";
+
+/// The words of a view command for the log.
+std::string viewCommandWords(const ControlPanelCommand & command, const ArControlPanelView & view)
+{
+  switch (command.kind) {
+    case ControlPanelCommandKind::SetTab:
+      return std::string("tab ") + to_string(view.tab);
+    case ControlPanelCommandKind::PageStep:
+      return command.page_step < 0 ? "previous page" : "next page";
+    case ControlPanelCommandKind::OpenTool:
+      return "tool " + printableText(view.open_tool, 60) + " opened";
+    case ControlPanelCommandKind::ToolBack:
+      return "back to the tools";
+    case ControlPanelCommandKind::SetToolView:
+      return std::string("tool view ") + to_string(view.tool_view);
+    case ControlPanelCommandKind::SetTopicsFilter:
+      return std::string("topics filter ") + to_string(view.filter);
+    case ControlPanelCommandKind::OpenGroup:
+      return "group " + printableText(view.group_path.empty() ? "" : view.group_path.back(), 60) +
+             " opened";
+    case ControlPanelCommandKind::GroupBack:
+      return "back to the groups";
+    default:
+      break;
+  }
+  return "view";
 }
 
 /// Where a streamed panel stands as an AR panel. A notice (a retired panel) shows no window and
@@ -871,6 +1045,22 @@ private:
   const char * previous_;
 };
 
+/// A gap of the Qt thread of at least this many milliseconds that the heartbeat does not print as
+/// its longest gap is named on its own, with its step.
+constexpr double kHeartbeatGapNamedMs = 100.0;
+
+/// A read of the ROS graph on the Qt thread that takes this many milliseconds is logged.
+constexpr double kGraphReadLogMs = 20.0;
+
+/// True once the application announced that it is about to quit (the signal is connected by the
+/// first panel that makes an owner). A panel that is destroyed after that ends its owner in
+/// place: the window is gone, and the exit guard bounds the wait.
+std::atomic<bool> & application_quitting()
+{
+  static std::atomic<bool> quitting{false};
+  return quitting;
+}
+
 }  // namespace
 
 QarStreamingPanel::~QarStreamingPanel()
@@ -945,14 +1135,39 @@ QarStreamingPanel::~QarStreamingPanel()
     ar_control_session_->set_control_sink(nullptr);
     disconnect(ar_control_session_.get(), nullptr, this, nullptr);
   }
+  for (ArControlInstance & instance : control_instances_) {
+    if (instance.session) {
+      instance.session->set_control_sink(nullptr);
+      disconnect(instance.session.get(), nullptr, this, nullptr);
+    }
+  }
+  // The pages of the Topics panel and of its tools the same way.
+  for (const auto & session :
+    {topics_.session, topics_.previous, topics_.tf_page, topics_.spare_page})
+  {
+    if (session) {
+      session->set_control_sink(nullptr);
+      disconnect(session.get(), nullptr, this, nullptr);
+    }
+  }
+  for (const std::unique_ptr<ArToolPanel> & tool : ar_tools_) {
+    if (tool && tool->session) {
+      tool->session->set_control_sink(nullptr);
+      disconnect(tool->session.get(), nullptr, this, nullptr);
+    }
+  }
   // Everything built on the QAROS session goes first, in the order of the teardown (the QarOS
   // panels are hidden and let go, never closed), and then the session owner: its thread is
-  // joined here, so no thread of this plugin outlives it. The owner cancels a wait for approval
+  // joined here (when RViz is quitting) or on the thread of the owner reaper (when RViz keeps
+  // running), so no thread of this plugin outlives its code. The owner cancels a wait for approval
   // or for the Hub that is still in progress, and every step is bounded.
   stallStep("panel teardown: session consumers");
+  // Their release settles the velocity pages of a QarOS session; without a session the pages are
+  // settled below. One decision line per velocity tool, not two.
+  const bool pages_settled_with_session = live_stream_mode_;
   releaseSessionConsumers(QStringLiteral("RViz is closing"), /*update_ui=*/false);
   stallStep("panel teardown: session owner exit");
-  session_owner_.reset();
+  endSessionOwner();
   // The GL contexts of the render factories are deleted here, on the thread that owns the GL
   // context, and only those whose streams the owner thread has released.
   stallStep("panel teardown: GL contexts");
@@ -960,6 +1175,9 @@ QarStreamingPanel::~QarStreamingPanel()
   // The ROS entities on RViz's node, and the callback group that holds them, go while this
   // library is loaded: RViz destroys its node only after it has freed the library.
   stallStep("panel teardown: ROS entities");
+  if (!pages_settled_with_session) {
+    pageLeftAll("RViz is closing");
+  }
   releaseRosEntities();
   // Pairs the timeBeginPeriod(1) taken in onInitialize (no-op if it never ran).
   scheduling_guard_.release();
@@ -1035,6 +1253,10 @@ void QarStreamingPanel::buildUi()
   ar_copy_size_combo_ = view.ar_copy_size_combo;
   hidden_displays_checkbox_ = view.hidden_displays_checkbox;
   ar_control_checkbox_ = view.ar_control_checkbox;
+  ar_motion_combo_ = view.ar_motion_combo;
+  ar_shuffle_checkbox_ = view.ar_shuffle_checkbox;
+  ar_auto_send_checkbox_ = view.ar_auto_send_checkbox;
+  ar_web_update_combo_ = view.ar_web_update_combo;
   show_advanced_checkbox_ = view.show_advanced_checkbox;
   advanced_group_ = view.advanced_group;
   prime_checkbox_ = view.prime_checkbox;
@@ -1122,7 +1344,16 @@ void QarStreamingPanel::buildUi()
   connect(
     spatial_auto_confirm_, &QCheckBox::toggled, this,
     [this](bool on) {
+      // One setting for this box and the `Auto-confirm` switch of the AR control panel. The box
+      // does not refuse while a pick waits (the AR switch does): the waiting pick is published
+      // by the next sample, and the log says so.
+      if (on && spatial_.has_pending()) {
+        appendLog(
+          "SPATIAL: auto-confirm was switched on while a pick waits: the waiting pick is "
+          "published without Confirm.");
+      }
       spatial_.set_auto_confirm(on);
+      onSettingEdited(settings_key::kPickAutoConfirm, boolWord(on));
       refreshSpatialUi();
     });
   // A choice from the list and a name typed in end the same way; the one that comes second finds
@@ -1216,6 +1447,23 @@ void QarStreamingPanel::buildUi()
   connect(
     ar_control_checkbox_, &QCheckBox::toggled, this,
     [this](bool on) { onSettingEdited(settings_key::kArControlPanel, boolWord(on)); });
+  connect(
+    ar_motion_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+    [this](int) {
+      onSettingEdited(settings_key::kArMotion, ar_motion_combo_->currentData().toString());
+    });
+  connect(
+    ar_shuffle_checkbox_, &QCheckBox::toggled, this,
+    [this](bool on) { onSettingEdited(settings_key::kArWindowShuffle, boolWord(on)); });
+  connect(
+    ar_auto_send_checkbox_, &QCheckBox::toggled, this,
+    [this](bool on) { onSettingEdited(settings_key::kArAutoSend, boolWord(on)); });
+  connect(
+    ar_web_update_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+    [this](int) {
+      onSettingEdited(
+        settings_key::kArWebPanelUpdate, ar_web_update_combo_->currentData().toString());
+    });
   connect(
     close_mode_combo_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
     [this](int) {
@@ -1593,6 +1841,24 @@ void QarStreamingPanel::applySettingsToUi()
     ar_control_checkbox_->setChecked(
       setting_bool(effective_settings_, settings_key::kArControlPanel));
   }
+  {
+    const QSignalBlocker blocker(ar_motion_combo_);
+    select_data(ar_motion_combo_, text(settings_key::kArMotion));
+  }
+  {
+    const QSignalBlocker blocker(ar_shuffle_checkbox_);
+    ar_shuffle_checkbox_->setChecked(
+      setting_bool(effective_settings_, settings_key::kArWindowShuffle));
+  }
+  {
+    const QSignalBlocker blocker(ar_auto_send_checkbox_);
+    ar_auto_send_checkbox_->setChecked(
+      setting_bool(effective_settings_, settings_key::kArAutoSend));
+  }
+  {
+    const QSignalBlocker blocker(ar_web_update_combo_);
+    select_data(ar_web_update_combo_, text(settings_key::kArWebPanelUpdate));
+  }
 
   // Advanced.
   {
@@ -1627,6 +1893,14 @@ void QarStreamingPanel::applySettingsToUi()
     spatial_frame_edit_->setText(text(settings_key::kPickFrame));
     spatial_.set_frame_id(text(settings_key::kPickFrame).toStdString());
   }
+  {
+    // The pick mode is never part of a configuration: only the rule for a pick that is made.
+    const bool auto_confirm = setting_bool(effective_settings_, settings_key::kPickAutoConfirm);
+    const QSignalBlocker blocker(spatial_auto_confirm_);
+    spatial_auto_confirm_->setChecked(auto_confirm);
+    spatial_.set_auto_confirm(auto_confirm);
+  }
+  markEnvironmentControl(spatial_auto_confirm_, resolved(settings_key::kPickAutoConfirm));
   // The Topic drop-down says when the variable of the topic list decides.
   markEnvironmentControl(spatial_topic_combo_, resolved(settings_key::kPickTopics));
   applyPickTopicsSetting();
@@ -1646,6 +1920,9 @@ void QarStreamingPanel::applySettingsToUi()
   markEnvironmentControl(
     hidden_displays_checkbox_, resolved(settings_key::kHiddenDisplaysOnConnect));
   markEnvironmentControl(ar_control_checkbox_, resolved(settings_key::kArControlPanel));
+  markEnvironmentControl(ar_motion_combo_, resolved(settings_key::kArMotion));
+  markEnvironmentControl(ar_shuffle_checkbox_, resolved(settings_key::kArWindowShuffle));
+  markEnvironmentControl(ar_web_update_combo_, resolved(settings_key::kArWebPanelUpdate));
   markEnvironmentControl(ar_visibility_checkbox_, resolved(settings_key::kArVisibility));
   markEnvironmentControl(ar_panel_scale_spin_, resolved(settings_key::kWebPanelScale));
   markEnvironmentControl(ar_copy_size_combo_, resolved(settings_key::kArCopySize));
@@ -1808,9 +2085,56 @@ void QarStreamingPanel::load(const rviz_common::Config & config)
     }
     ar_panels_kept_ = restore_plan_.panels;
     restore_pending_ = !restore_plan_.panels.empty();
-    restore_tools_pending_ = !restore_plan_.tools.empty() || !restore_plan_.watched.empty();
+
+    // The tabs of the Topics panel in the order they are exposed (the strip left to right, then
+    // the ring slots) and the layout round them. Nothing is exposed here: restoreArToolsStep()
+    // does one tab per tick, restoreTopicsLayoutStep() the rest once the Qt panels are started.
+    restore_result_ = apply_topics_layout(restore_plan_, nullptr);
+    for (const std::string & warning : restore_result_.warnings) {
+      appendLog("SETTINGS: " + QString::fromStdString(warning));
+    }
+    restore_tabs_.clear();
+    const auto add_restore_tab = [this](const ArTabPlan & tab, int slot) {
+        RestoreTab step;
+        step.tf = tab.ref.tf;
+        step.tool = tab.tool;
+        step.slot = slot;
+        step.hidden = tab.hidden;
+        restore_tabs_.push_back(step);
+      };
+    for (const ArTabPlan & tab : restore_result_.strip) {
+      add_restore_tab(tab, -1);
+    }
+    for (int slot = 0; slot < kArRingSlots; ++slot) {
+      if (restore_result_.ring[static_cast<std::size_t>(slot)].has_value()) {
+        add_restore_tab(*restore_result_.ring[static_cast<std::size_t>(slot)], slot);
+      }
+    }
+    restore_tab_next_ = 0;
+    restore_tools_pending_ = !restore_tabs_.empty() || !restore_plan_.watched.empty();
+    restore_layout_pending_ = !restore_tabs_.empty();
+    restore_topics_ = 0;
+    restore_unavailable_ = 0;
+    restore_popouts_open_ = false;
+    restore_report_pending_ = false;
     restore_watched_done_ = false;
-    restore_tool_next_ = 0;
+
+    // The words that seed every control page, and the places that differ from the circle.
+    {
+      const ArLayoutState & layout = restore_result_.layout;
+      ControlTab tab = ControlTab::Panels;
+      seed_tab_ = control_tab_from_string(layout.main_tab, tab) ? tab : ControlTab::Panels;
+      TopicsFilter filter = TopicsFilter::All;
+      seed_filter_ = topics_filter_from_string(layout.topics_filter, filter) ? filter
+        : TopicsFilter::All;
+      ToolView help = ToolView::Animation;
+      seed_help_view_ = tool_view_from_string(layout.help_view, help) && help == ToolView::Text
+        ? ToolView::Text : ToolView::Animation;
+      saved_places_[0] = layout.topics_place;
+      for (std::size_t i = 0; i < layout.ring_place.size(); ++i) {
+        saved_places_[1 + i] = layout.ring_place[i];
+      }
+    }
     if (!restore_plan_.empty()) {
       appendLog(
         QString("SETTINGS: read the AR state: %1 panel(s), %2 tool(s), %3 watched topic(s)")
@@ -2383,6 +2707,9 @@ ArRestorePlan QarStreamingPanel::currentArState() const
   ArRestorePlan plan;
   plan.panels = currentArPanels();
 
+  // The tabs of the Topics panel by order, not by number: the tools, the strip, the ring slots and
+  // the words of the layout (make_topics_layout() turns them into the record).
+  ArTopicsLayoutInput input;
   for (const ExposedEntity & row : exposures_.entries()) {
     if (row.entity.type_name.empty()) {
       continue;
@@ -2394,21 +2721,158 @@ ArRestorePlan QarStreamingPanel::currentArState() const
     tool.writable = row.writable;
     for (const auto & panel : ar_tools_) {
       if (panel->panel_id == row.panel_id) {
-        const bool hidden = panel->ar_hidden || panel->pending_hide || panel->restore_hidden;
-        tool.shown = panel->pending_show || !hidden;
+        // Shown = a tab of the Topics panel or a pop-out; hidden = kept by the desktop's Hide.
+        const TopicsTab * tab = topics_.state.find(panel->content_id);
+        tool.shown = tab == nullptr || !tab->hidden;
+        // A tool made read-only keeps the value of its switch; it is saved when it differs from
+        // the setting that new pages start with, so that the switch comes back as it was.
+        if (!panel->auto_send_label.empty() ||
+          panel->auto_send != setting_bool(effective_settings_, settings_key::kArAutoSend))
+        {
+          tool.auto_send = panel->auto_send;
+        }
         break;
       }
     }
-    plan.tools.push_back(std::move(tool));
+    input.tools.push_back(std::move(tool));
   }
-  // Tools and topics of the plan that the steps of the restore have not reached yet are kept.
-  if (restore_tools_pending_) {
-    for (std::size_t i = restore_tool_next_; i < restore_plan_.tools.size(); ++i) {
-      const ArToolState & tool = restore_plan_.tools[i];
-      if (!exposures_.contains(tool.kind, tool.name)) {
-        plan.tools.push_back(tool);
+  // The tabs of the plan that the steps of the restore have not reached yet are kept.
+  const bool restoring = restore_layout_pending_;
+  for (std::size_t i = restore_tab_next_; restore_tools_pending_ && i < restore_tabs_.size(); ++i) {
+    if (restore_tabs_[i].tf) {
+      continue;
+    }
+    const ArToolState & tool = restore_plan_.tools[restore_tabs_[i].tool];
+    if (!exposures_.contains(tool.kind, tool.name)) {
+      input.tools.push_back(tool);
+    }
+  }
+  const auto ref_of_tab = [](const TopicsTab & tab) {
+      ArTabRef ref;
+      ref.tf = tab.is_tf;
+      if (!tab.is_tf) {
+        ros_entity_kind_from_string(tab.kind, ref.kind);
+        ref.name = tab.name;
+      }
+      return ref;
+    };
+  const auto ref_of_step = [this](const RestoreTab & step) {
+      ArTabRef ref;
+      ref.tf = step.tf;
+      if (!step.tf) {
+        ref.kind = restore_plan_.tools[step.tool].kind;
+        ref.name = restore_plan_.tools[step.tool].name;
+      }
+      return ref;
+    };
+  bool tf_pending = false;
+  if (restoring) {
+    // Before the last step of the restore the tabs stand where the plan put them, not where the
+    // steps left them (a tab of the ring is in the strip until it is popped out).
+    for (const RestoreTab & step : restore_tabs_) {
+      tf_pending = tf_pending || step.tf;
+      const ArTabRef ref = ref_of_step(step);
+      if (step.slot >= 0 && !input.ring[static_cast<std::size_t>(step.slot)].has_value()) {
+        input.ring[static_cast<std::size_t>(step.slot)] = ref;
+      } else {
+        input.strip.push_back(ref);
       }
     }
+    // A tab that was added since is at the end.
+    for (const std::string & content_id : topics_.state.strip()) {
+      const TopicsTab * tab = topics_.state.find(content_id);
+      if (tab == nullptr) {
+        continue;
+      }
+      const ArTabRef ref = ref_of_tab(*tab);
+      const auto in_ring = [&ref](const std::optional<ArTabRef> & held) {
+          return held.has_value() && *held == ref;
+        };
+      if (std::find(input.strip.begin(), input.strip.end(), ref) == input.strip.end() &&
+        std::none_of(input.ring.begin(), input.ring.end(), in_ring))
+      {
+        input.strip.push_back(ref);
+      }
+    }
+  } else {
+    // The strip, left to right; a hidden tab stands after the tab that preceded it when it was
+    // added (the state keeps no other record of where it stood).
+    std::vector<std::string> order;
+    for (const std::string & content_id : topics_.state.composition()) {
+      const TopicsTab * tab = topics_.state.find(content_id);
+      if (tab != nullptr && tab->ring_slot < 0) {
+        order.push_back(content_id);
+      }
+    }
+    std::vector<std::string> strip = topics_.state.strip();
+    for (std::size_t i = 0; i < order.size(); ++i) {
+      const TopicsTab * tab = topics_.state.find(order[i]);
+      if (tab == nullptr || !tab->hidden) {
+        continue;
+      }
+      std::size_t at = 0;
+      for (std::size_t before = i; before > 0; --before) {
+        const auto found = std::find(strip.begin(), strip.end(), order[before - 1]);
+        if (found != strip.end()) {
+          at = static_cast<std::size_t>(found - strip.begin()) + 1;
+          break;
+        }
+      }
+      strip.insert(strip.begin() + static_cast<std::ptrdiff_t>(at), order[i]);
+    }
+    for (const std::string & content_id : strip) {
+      if (const TopicsTab * tab = topics_.state.find(content_id)) {
+        input.strip.push_back(ref_of_tab(*tab));
+      }
+    }
+    for (int slot = 0; slot < kArRingSlots; ++slot) {
+      if (const TopicsTab * tab = topics_.state.find(topics_.state.ring_content(slot))) {
+        input.ring[static_cast<std::size_t>(slot)] = ref_of_tab(*tab);
+      }
+    }
+    if (const TopicsTab * active = topics_.state.find(topics_.state.active())) {
+      input.active = ref_of_tab(*active);
+    }
+  }
+
+  // The other fields of the layout. Before the last step of the restore, what the plan said.
+  ArLayoutState & layout = input.layout;
+  ArTabRef saved_active;
+  if (restoring && ar_tab_from_word(restore_result_.layout.active_tab, saved_active)) {
+    input.active = saved_active;
+  }
+  layout.topics_shown = restoring ? restore_result_.layout.topics_shown || topics_.shown
+    : topics_.shown;
+  layout.main_tab = to_string(seed_tab_);
+  layout.topics_filter = to_string(seed_filter_);
+  layout.help_view = to_string(seed_help_view_);
+  const bool tf_live = topics_.state.find(ar_topics::kTfContentId) != nullptr;
+  layout.tf_on = tf_live || tf_pending;
+  if (tf_live || !tf_pending) {
+    layout.tf_mode = to_string(topics_.tf_view.mode());
+    layout.tf_list = to_string(topics_.tf_view.list());
+    layout.tf_rotation = to_string(topics_.tf_view.rotation());
+    layout.tf_a = topics_.tf_view.frame_a();
+    layout.tf_b = topics_.tf_view.frame_b();
+  } else {
+    layout.tf_mode = restore_result_.layout.tf_mode;
+    layout.tf_list = restore_result_.layout.tf_list;
+    layout.tf_rotation = restore_result_.layout.tf_rotation;
+    layout.tf_a = restore_result_.layout.tf_a;
+    layout.tf_b = restore_result_.layout.tf_b;
+  }
+  layout.topics_place = saved_places_[0];
+  for (std::size_t i = 0; i < layout.ring_place.size(); ++i) {
+    layout.ring_place[i] = saved_places_[1 + i];
+  }
+  // A configuration with no tab and nothing but the defaults keeps no layout.
+  const bool has_places = std::any_of(
+    saved_places_.begin(), saved_places_.end(),
+    [](const std::optional<ArPlace> & place) {return place.has_value();});
+  if (!input.tools.empty() || layout.tf_on || has_places || seed_tab_ != ControlTab::Panels ||
+    seed_filter_ != TopicsFilter::All || seed_help_view_ != ToolView::Animation)
+  {
+    make_topics_layout(input, plan);
   }
 
   for (const AddTopicSelection & topic : watched_topics_) {
@@ -2813,6 +3277,21 @@ void QarStreamingPanel::onStartQar()
       appendLog("QarOS: connect already in progress - RViz stays live; please wait.");
       return;
     }
+    if (!session_owner_ && qar_rviz_streaming::process_owner_reaper_pending() > 0) {
+      // The owner of a panel that RViz deleted is still ending on the thread of the reaper (at
+      // most 3.5 s). A new owner would load the QAROS runtime beside it, so the connect waits;
+      // the render tick starts it (tickConnectWait()) and the state line counts the seconds.
+      if (!connect_waits_for_owner_) {
+        connect_waits_for_owner_ = true;
+        connect_wait_shown_s_ = -1;
+        appendLog(
+          "QarOS: the QarOS session of the closed panel is still ending; connecting when it "
+          "has ended (RViz stays responsive).");
+      }
+      refreshConnectionView();
+      return;
+    }
+    connect_waits_for_owner_ = false;
     // The owner loads the QAROS runtime and joins the Hub on its own thread: this click returns
     // at once, and the render tick collects the state changes.
     ensureSessionOwner();
@@ -2913,11 +3392,15 @@ void QarStreamingPanel::releaseRosEntities()
   for (const std::unique_ptr<ArToolPanel> & tool : ar_tools_) {
     if (tool) {
       tool->subscription.reset();
+      tool->jog_deadline.reset();  // its action holds the publisher; the worker leaves first
       tool->publisher.reset();
       tool->goal.reset();
     }
   }
   spatial_publisher_.reset();
+  // The TF bridge spins a thread of its own; its destructor joins it, so it goes while the node
+  // and this library are still there.
+  topics_.tf_bridge.reset();
   action_bridge_.reset();
   service_bridge_.reset();
   topic_bridge_.reset();
@@ -3274,12 +3757,18 @@ void QarStreamingPanel::startExitGuardOnce()
       QString note;
       const bool enabled = environmentSwitch("QAR_EXIT_GUARD", true, note);
       qar_rviz_streaming::start_process_exit_guard(enabled);
-      if (enabled) {
-        if (QCoreApplication * const app = QCoreApplication::instance()) {
-          QObject::connect(
-            app, &QCoreApplication::aboutToQuit, app,
-            [] { qar_rviz_streaming::arm_process_exit_guard(); }, Qt::DirectConnection);
-        }
+      // The thread on which the owner of a panel that RViz deletes (File > Open Config, Delete
+      // Panel) ends. Made here for the same reason as the guard: before the first QAROS call.
+      qar_rviz_streaming::start_process_owner_reaper(true);
+      if (QCoreApplication * const app = QCoreApplication::instance()) {
+        QObject::connect(
+          app, &QCoreApplication::aboutToQuit, app,
+          [enabled] {
+            application_quitting().store(true, std::memory_order_release);
+            if (enabled) {
+              qar_rviz_streaming::arm_process_exit_guard();
+            }
+          }, Qt::DirectConnection);
       }
       if (!note.isEmpty()) {
         appendLog(note);
@@ -3290,6 +3779,88 @@ void QarStreamingPanel::startExitGuardOnce()
           "when it has not ended by then (QAR_EXIT_GUARD=off turns it off)") :
         QStringLiteral("QAROS: exit guard off (QAR_EXIT_GUARD=off): RViz waits for its own exit"));
     });
+}
+
+bool QarStreamingPanel::ownerEndsOffTheQtThread() const
+{
+  return !QCoreApplication::closingDown() &&
+         !application_quitting().load(std::memory_order_acquire) &&
+         qar_rviz_streaming::process_owner_reaper_running();
+}
+
+void QarStreamingPanel::endSessionOwner()
+{
+  if (!session_owner_) {
+    return;
+  }
+  connect_waits_for_owner_ = false;
+  if (ownerEndsOffTheQtThread()) {
+    // RViz keeps running (File > Open Config, Panels > Delete Panel): the destructor of the owner
+    // waits for its thread for up to 3.5 s, which the GUI must never sit through. The last
+    // reference goes to the reaper; it moves the pointer only when it takes it. A reference that
+    // is still held elsewhere would make that holder the one that waits, so the count is logged.
+    const long references = session_owner_.use_count();
+    if (references != 1) {
+      appendLog(
+        QString("QAROS: the session owner is still referenced %1 times at the hand-over to its "
+          "own thread; the last holder waits for it").arg(references));
+    }
+    std::shared_ptr<void> owner(std::move(session_owner_));
+    if (qar_rviz_streaming::hand_over_to_process_reaper(std::move(owner))) {
+      return;
+    }
+    // The reaper did not take it (it was not running after all): the bounded wait is here, as
+    // when RViz quits.
+    owner.reset();
+    return;
+  }
+  session_owner_.reset();
+}
+
+void QarStreamingPanel::tickConnectWait()
+{
+  if (!connect_waits_for_owner_) {
+    return;
+  }
+  if (qar_rviz_streaming::process_owner_reaper_pending() == 0) {
+    connect_waits_for_owner_ = false;
+    connect_wait_shown_s_ = -1;
+    appendLog("QarOS: the previous QarOS session has ended; connecting.");
+    if (connection_phase_ == ConnectionPhase::Idle ||
+      connection_phase_ == ConnectionPhase::Failed)
+    {
+      onStartQar();
+    } else {
+      updateRuntimeStateLabel();
+    }
+    return;
+  }
+  // The text on screen counts whole seconds; it is made again when the count changes.
+  const int seconds = static_cast<int>(qar_rviz_streaming::process_owner_reaper_waiting_s());
+  if (seconds != connect_wait_shown_s_) {
+    connect_wait_shown_s_ = seconds;
+    refreshConnectionView();
+  }
+}
+
+void QarStreamingPanel::noteGraphRead(
+  std::chrono::steady_clock::time_point began, std::size_t topics)
+{
+  const auto now = std::chrono::steady_clock::now();
+  const double took_ms = std::chrono::duration<double, std::milli>(now - began).count();
+  if (took_ms < kGraphReadLogMs) {
+    return;
+  }
+  if (graph_read_logged_.time_since_epoch().count() != 0 &&
+    now - graph_read_logged_ < std::chrono::seconds(1))
+  {
+    return;
+  }
+  graph_read_logged_ = now;
+  appendLog(
+    QString("GRAPH: reading the ROS graph took %1 ms (%2 topics)")
+    .arg(took_ms, 0, 'f', 0)
+    .arg(static_cast<qulonglong>(topics)));
 }
 
 void QarStreamingPanel::pollSessionOwner()
@@ -3375,6 +3946,8 @@ void QarStreamingPanel::handleSessionEvent(const qar_qar_adapter::SessionEvent &
         }
         if (event.state == SessionState::kReconnecting) {
           hub_was_silent_ = true;
+          // The pages that drive a robot cannot be trusted while the link is down: one zero each.
+          pageLeftAll("the QarOS link is reconnecting");
         } else if (event.state != SessionState::kRunning) {
           hub_was_silent_ = false;
           verdict_armed_ = false;
@@ -3687,22 +4260,29 @@ void QarStreamingPanel::restoreArToolsStep()
       }
     }
   }
-  if (restore_tool_next_ >= restore_plan_.tools.size()) {
+  if (restore_tab_next_ >= restore_tabs_.size()) {
     restore_tools_pending_ = false;
     return;
   }
 
-  // One tool per tick: the exposure is local work (introspection, a served page), but a long list
-  // must not hold the Qt thread. No QarOS call: the QarOS panel is made by the tool tick.
-  const ArToolState tool = restore_plan_.tools[restore_tool_next_++];
-  if (restore_tool_next_ >= restore_plan_.tools.size()) {
+  // One tab per tick: the exposure is local work (introspection, a served page), but a long list
+  // must not hold the Qt thread. No QarOS call: the tool becomes a tab of the Topics panel, in
+  // the order of the plan (the strip left to right, then the ring slots).
+  const RestoreTab step = restore_tabs_[restore_tab_next_++];
+  if (restore_tab_next_ >= restore_tabs_.size()) {
     restore_tools_pending_ = false;
   }
+  if (step.tf) {
+    restoreTfTab();
+    return;
+  }
+  const ArToolState tool = restore_plan_.tools[step.tool];
   const QString name = QString::fromStdString(tool.name);
   const QString type = QString::fromStdString(tool.type);
   if (exposures_.contains(tool.kind, tool.name)) {
     appendLog(
       QString("AR TOOL: %1 is exposed already; the RViz config leaves it as it is").arg(name));
+    ++restore_topics_;
     return;
   }
   AddTopicSelection selection;
@@ -3710,18 +4290,37 @@ void QarStreamingPanel::restoreArToolsStep()
   selection.name = name;
   selection.message_type = type;
   selection.expose_as_ar_tool = true;
-  selection.allow_publish = tool.writable;
-  // The flag is a choice only when it differs from the rule of the type, as in the dialog.
-  selection.write_chosen = tool.writable != default_write_for(tool.kind, tool.type).writable;
+  selection.auto_send = tool.auto_send;
+  if (tool.kind == RosEntityKind::Topic) {
+    // A saved writable flag is kept only for a type that may still publish from AR. The flag is a
+    // choice only when it differs from the rule of the type, as in the dialog.
+    const WriteRule write_rule = write_rule_for(tool.kind, tool.type);
+    selection.allow_publish = tool.writable && write_rule.may_write;
+    if (tool.writable && !write_rule.may_write) {
+      appendLog(
+        QString("AR TOOL: %1 [%2] restored read-only: %3")
+        .arg(name, type, QString::fromStdString(write_rule.reason)));
+    }
+    selection.write_chosen = selection.allow_publish != write_rule.default_on;
+  } else {
+    selection.allow_publish = tool.writable;
+    selection.write_chosen = tool.writable != default_write_for(tool.kind, tool.type).writable;
+  }
+  // The tab does not make the Topics panel wanted: restoreTopicsLayoutStep() says whether it is.
+  restoring_tab_ = true;
   const QString error = exposeEntity(selection);
+  restoring_tab_ = false;
   if (!error.isEmpty()) {
     appendLog(QString("AR TOOL: %1 [%2] not restored: %3").arg(name, type, error));
+    ++restore_unavailable_;
     return;
   }
+  ++restore_topics_;
   const ExposedEntity * row = exposures_.find(tool.kind, tool.name);
   if (!tool.shown && row != nullptr) {
-    if (ArToolPanel * panel = findArTool(row->panel_id)) {
-      panel->restore_hidden = true;
+    // Kept by the desktop's Hide: a tab that is not in the strip.
+    if (const ArToolPanel * panel = findArTool(row->panel_id)) {
+      topics_.state.set_hidden(panel->content_id, true);
     }
   }
   appendLog(
@@ -3729,6 +4328,216 @@ void QarStreamingPanel::restoreArToolsStep()
     .arg(name, type,
       row != nullptr && row->writable ? QStringLiteral("writable") : QStringLiteral("read-only"),
       tool.shown ? QStringLiteral("shown") : QStringLiteral("hidden")));
+}
+
+void QarStreamingPanel::restoreTfTab()
+{
+  if (topics_.state.find(ar_topics::kTfContentId) != nullptr) {
+    return;  // the person chose it already
+  }
+  const QString error = ensureTfBridge();
+  if (!error.isEmpty()) {
+    appendLog(QString("TF: the TF tree is not restored: %1").arg(error));
+    ++restore_unavailable_;
+    return;
+  }
+  TopicsTab tab;
+  tab.content_id = ar_topics::kTfContentId;
+  tab.is_tf = true;
+  tab.name = "TF tree";
+  std::string why;
+  if (!topics_.state.add(tab, why)) {
+    appendLog(QString("TF: the TF tree is not restored: %1").arg(QString::fromStdString(why)));
+    ++restore_unavailable_;
+    return;
+  }
+  // The view comes back by the names of the frames: a frame that TF does not know yet waits and
+  // is dropped by the view after the first TF data (ArTfViewState::restore).
+  const ArLayoutState & layout = restore_result_.layout;
+  topics_.tf_view.restore(
+    layout.tf_mode == "two" ? TfMode::Two : TfMode::One,
+    layout.tf_list == "az" ? TfList::AZ : TfList::Tree,
+    layout.tf_rotation == "quat" ? TfRotation::Quaternion : TfRotation::Rpy,
+    layout.tf_a, layout.tf_b);
+  appendLog(
+    QString("TF: the TF tree is restored from the RViz config (%1, %2, %3, frames '%4' and '%5')")
+    .arg(
+      QString::fromLatin1(to_string(topics_.tf_view.mode())),
+      QString::fromLatin1(to_string(topics_.tf_view.list())),
+      QString::fromLatin1(to_string(topics_.tf_view.rotation())),
+      QString::fromStdString(topics_.tf_view.frame_a()),
+      QString::fromStdString(topics_.tf_view.frame_b())));
+}
+
+void QarStreamingPanel::restoreTopicsLayoutStep(std::chrono::steady_clock::time_point now)
+{
+  if (!restore_layout_pending_ && !restore_report_pending_) {
+    return;
+  }
+  // The content id of the tab that a step of the plan made, or "".
+  const auto content_of_step = [this](const RestoreTab & step) -> std::string {
+      if (step.tf) {
+        return ar_topics::kTfContentId;
+      }
+      const ArToolState & tool = restore_plan_.tools[step.tool];
+      for (const auto & panel : ar_tools_) {
+        if (panel->entity.kind == tool.kind && panel->entity.name == tool.name) {
+          return panel->content_id;
+        }
+      }
+      return std::string();
+    };
+
+  if (restore_layout_pending_) {
+    // The order of the design: the Qt panels first (queuePanelsOfTheConfig() and the one-per-tick
+    // start), the tabs are all exposed, and only then the Topics panel and its pop-outs.
+    if (restore_tools_pending_ || restore_pending_ || !panels_to_restore_.empty() ||
+      !pending_dock_starts_.empty())
+    {
+      return;
+    }
+    restore_layout_pending_ = false;
+    const ArLayoutState & layout = restore_result_.layout;
+
+    // The tabs of the ring slots leave the strip; the ring serves them one at a second.
+    std::size_t popped = 0;
+    for (const RestoreTab & step : restore_tabs_) {
+      if (step.slot < 0) {
+        continue;
+      }
+      const std::string content_id = content_of_step(step);
+      const TopicsTab * tab = content_id.empty() ? nullptr : topics_.state.find(content_id);
+      if (tab == nullptr || tab->hidden || tab->ring_slot >= 0) {
+        continue;
+      }
+      std::string why;
+      if (topics_.state.pop_out(content_id, why, step.slot) < 0) {
+        appendLog(
+          QString("AR POP-OUT: %1 stays in the strip - %2")
+          .arg(QString::fromStdString(tab->name), QString::fromStdString(why)));
+        continue;
+      }
+      ++popped;
+    }
+
+    // The active tab of the plan (the first visible tab when the saved one is gone).
+    if (restore_result_.active.has_value() &&
+      *restore_result_.active < restore_result_.strip.size())
+    {
+      const ArTabRef & ref = restore_result_.strip[*restore_result_.active].ref;
+      std::string content_id;
+      if (ref.tf) {
+        content_id = ar_topics::kTfContentId;
+      } else {
+        for (const auto & panel : ar_tools_) {
+          if (panel->entity.kind == ref.kind && panel->entity.name == ref.name) {
+            content_id = panel->content_id;
+          }
+        }
+      }
+      if (!content_id.empty()) {
+        topics_.state.set_active(content_id);
+      }
+    }
+
+    // The Topics panel: shown as it was saved, or as the person has set it since.
+    wantTopicsPanel(layout.topics_shown || topics_.shown);
+
+    // The tab, the filter and the help view of the control pages that exist already.
+    seedControlView(ar_control_preview_);
+    for (ArControlInstance & instance : control_instances_) {
+      seedControlView(instance.page);
+    }
+    restore_popped_ = popped;
+    restore_popouts_open_ = popped > 0;
+    restore_popout_at_ = now;
+    restore_report_pending_ = true;
+    restore_report_since_ = SteadyTime{};
+    appendLog(
+      QString("AR TOPICS: restoring %1 tab(s) from the RViz config, %2 of them popped out, the "
+        "Topics panel is %3")
+      .arg(static_cast<qulonglong>(topics_.state.count()))
+      .arg(static_cast<qulonglong>(popped))
+      .arg(topics_.shown ? QStringLiteral("shown") : QStringLiteral("hidden")));
+  }
+
+  // The line for the control pages, once the ring holds what it should (or after 90 s).
+  if (restore_report_pending_ && !control_instances_.empty()) {
+    if (restore_report_since_.time_since_epoch().count() == 0) {
+      restore_report_since_ = now;
+    }
+    std::size_t held = 0;
+    std::size_t waiting = 0;
+    for (int slot = 0; slot < kArRingSlots; ++slot) {
+      const std::string content_id = topics_.state.ring_content(slot);
+      if (content_id.empty()) {
+        continue;
+      }
+      if (topics_.ring && topics_.ring->slot_of(content_id) >= 0) {
+        ++held;
+      } else {
+        ++waiting;
+      }
+    }
+    if (waiting > 0 && now - restore_report_since_ < kRestoreReportWait) {
+      return;
+    }
+    restore_report_pending_ = false;
+    restore_popouts_open_ = false;
+    // A tab that the ring refused went back to the strip: it did not come back as popped out.
+    const std::size_t returned =
+      restore_popped_ > held + waiting ? restore_popped_ - held - waiting : 0;
+    const std::size_t unavailable = restore_unavailable_ + returned + waiting;
+    std::string text = "Restored: " + std::to_string(restore_topics_) + " topics, " +
+      std::to_string(held) + " popped out";
+    if (unavailable > 0) {
+      text += ", " + std::to_string(unavailable) + " not available";
+    }
+    answerAllArControlPages(text);
+  }
+}
+
+void QarStreamingPanel::answerAllArControlPages(const std::string & text)
+{
+  appendLog(QString("AR CONTROL PANEL: %1").arg(QString::fromStdString(text)));
+  const SteadyTime until = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+  ar_control_preview_.answer = text;
+  ar_control_preview_.answer_until = until;
+  for (ArControlInstance & instance : control_instances_) {
+    instance.page.answer = text;
+    instance.page.answer_until = until;
+  }
+  ar_control_dirty_ = true;
+}
+
+void QarStreamingPanel::seedControlView(ArControlPage & page)
+{
+  // Only what the person has not chosen on this page yet.
+  if (page.view.tab == ControlTab::Panels && seed_tab_ != ControlTab::Panels) {
+    page.view.tab = seed_tab_;
+    topic_census_due_ = topic_census_due_ || seed_tab_ == ControlTab::Topics;
+  }
+  if (page.view.filter == TopicsFilter::All) {
+    page.view.filter = seed_filter_;
+  }
+  if (page.view.last_help_view == ToolView::Animation) {
+    page.view.last_help_view = seed_help_view_;
+  }
+  ar_control_dirty_ = true;
+}
+
+void QarStreamingPanel::noteControlViewSeeds(const ArControlPanelView & view)
+{
+  const ToolView help =
+    view.last_help_view == ToolView::Text ? ToolView::Text : ToolView::Animation;
+  if (seed_tab_ == view.tab && seed_filter_ == view.filter && seed_help_view_ == help) {
+    return;
+  }
+  seed_tab_ = view.tab;
+  seed_filter_ = view.filter;
+  seed_help_view_ = help;
+  // The words are part of the saved layout.
+  Q_EMIT configChanged();
 }
 
 void QarStreamingPanel::restorePanelsWhenAPeerStreams()
@@ -3906,6 +4715,10 @@ void QarStreamingPanel::finishLiveConnect()
   // once (a resume after a pause runs this again); the start is idempotent.
   hidden_displays_start_pending_ = true;
 
+  // How the page of the Topics panel is changed (a setting and two variables): read now, so that
+  // a change takes effect at the next connect and the panels never mix two ways.
+  readTopicsPolicy();
+
   // Last: the AR control panel. The page is served now; its QarOS panels are made by the
   // render tick, each in front of its user once that user's head pose is known. Idempotent
   // like the start above: a second connect creates nothing new.
@@ -3984,6 +4797,8 @@ void QarStreamingPanel::releaseSessionConsumers(
   if (!live_stream_mode_) {
     return;
   }
+  // The pages of AR are going: a velocity that a page sent last is stopped first.
+  pageLeftAll("the QarOS session ended (" + reason.toStdString() + ")");
   // A start that waits for its dock to be fitted ends here: no stream is added to a session that
   // is going.
   cancelPendingDockStarts(reason);
@@ -4025,34 +4840,53 @@ void QarStreamingPanel::releaseSessionConsumers(
     }
   }
 
-  // 1. The browser panels (the AR tools and the AR control panel): hidden and let go. The owner
+  // 1. The browser panels (the Topics panel and the AR control panel): hidden and let go. The owner
   //    runs its tasks in the order they were queued, and a destroy of a video sender can hang
   //    (the QAROS Hub may be gone): the hide of a browser panel queued behind it would never run,
   //    and the next session would find the page of this one still on show.
-  for (const std::unique_ptr<ArToolPanel> & tool : ar_tools_) {
-    if (!tool) {
-      continue;
+  releasePopOutRing();
+  if (topics_.buffer) {
+    // The panel or the two panels of the Topics panel: hidden and let go, so that the Hub keeps
+    // them by name. The page is shown again, from the same session, at the next connect. What it
+    // made goes into the session total before its counters are dropped.
+    foldBufferCounters();
+    topics_.buffer->detach_all();
+    for (const std::string & line : topics_.buffer->take_log()) {
+      appendLog(QString::fromStdString(line));
     }
-    releaseUrlPanel(tool->ar_panel);
-    tool->ar_panel.reset();
-    tool->ar_panel_pending = true;
-    tool->pending_show = false;
-    tool->pending_hide = false;
-    tool->ar_hidden = false;
-    tool->pending_logged = false;
-    tool->open_retry_at = std::chrono::steady_clock::time_point{};
-    if (ExposedEntity * row = exposures_.find_by_panel_id(tool->panel_id)) {
-      row->ar_panel_open = false;
-    }
+    topics_.buffer.reset();
+    topics_.made_seen = 0;
+    topics_.reattached_seen = 0;
   }
-  for (auto & parked : parked_tool_panels_) {
-    releaseUrlPanel(parked.second.adapter);
-  }
-  parked_tool_panels_.clear();
+  // The ring and the buffer are gone: nothing holds the panels any more, and what was read from
+  // them or heard of them is not of the next session.
+  topics_.observed_factory.reset();
+  topics_.gestures_subscribed = false;
+  topics_.gestures.clear();
+  topics_.presser.reset();
+  topics_.topics_read_pose.reset();
+  topics_.ring_read_pose = {};
+  topics_.pose_reads_open = 0;
+  topics_.replace_pending = false;
   for (ArControlInstance & instance : control_instances_) {
     releaseUrlPanel(instance.adapter);
     instance.adapter.reset();
+    instance.read_open = false;
+    instance.recreate_waits = false;
     instance.next_attempt = std::chrono::steady_clock::time_point{};
+  }
+  // What this session made, and a new count for the next one; a lost session that is joined again
+  // goes on with the same one.
+  logWebPanelsMade();
+  if (!session_lost) {
+    web_panels_made_ = WebPanelsMade{};
+    // The next connect reads the policy again: a change of the setting takes effect then.
+    topics_.policy_read = false;
+    topics_.placed = false;
+    topics_.reference_asked = false;
+    topics_.anchor.clear();
+    topics_.anchor_wait_since = SteadyTime{};
+    topics_.anchor_wait_logged = false;
   }
 
   // 2. The QarOS panels of the streamed windows: the manager hides each of them and lets go of
@@ -4240,7 +5074,12 @@ void QarStreamingPanel::refreshConnectionView()
   if (hub_widget_ == nullptr) {
     return;
   }
-  const ConnectionView view = make_connection_view(connectionInput());
+  ConnectionView view = make_connection_view(connectionInput());
+  if (connect_waits_for_owner_) {
+    // A Connect click waits for the owner of a deleted panel to end (tickConnectWait()).
+    view.state_text = QStringLiteral("Waiting for the previous QarOS session to end (%1 s)")
+      .arg(std::max(0, connect_wait_shown_s_)).toStdString();
+  }
   hub_widget_->apply(view);
   if (HubConnectionWidget * const copy_hub = copyHubWidget()) {
     copy_hub->apply(view);
@@ -5221,6 +6060,7 @@ void QarStreamingPanel::onRenderTick()
   if (live_stream_mode_) {
     stallStep("session owner poll");
     pollSessionOwner();
+    tickConnectWait();
   }
 
   // AR GUI panels run BEFORE the early-outs below: they are independent of the
@@ -5243,6 +6083,11 @@ void QarStreamingPanel::onRenderTick()
   // call it makes belongs on this tick, not on a click or on a control event.
   stallStep("AR control panel");
   tickArControlPanel();
+  // The Topics panel: its page, its tabs and the TF tree. Every QarOS call of it is queued for
+  // the owner's thread here, never made from a click or from a control event.
+  stallStep("Topics panel");
+  restoreTopicsLayoutStep(tick_now);
+  tickTopicsPanel(tick_now);
   // Same again for spatial picks: they arrive on the QarOS gesture thread, are
   // drained here on the Qt thread, and need neither a DisplayContext nor a peer.
   stallStep("spatial interaction");
@@ -6132,6 +6977,24 @@ void QarStreamingPanel::emitHeartbeat()
         tick_max_gap_began_.time_since_epoch()).count())
       .toString("@HH:mm:ss.zzz");
   }
+  // The step the watchdog attributes to the longest gap of this window (the longest single
+  // stretch inside it). The watchdog also counts the gap across a change of the tick timer, which
+  // the panel does not: a window gap that differs from the printed one is named on its own.
+  StallWindowGap window_gap;
+  if (stall_watchdog_ && stall_watchdog_->take_window_gap(&window_gap)) {
+    const bool same_gap = tick_max_gap_ms_ > 0.0 &&
+      std::fabs(window_gap.gap_ms - tick_max_gap_ms_) <= std::max(10.0, 0.1 * tick_max_gap_ms_);
+    if (same_gap) {
+      line += QString(" in '%1'").arg(QString::fromLatin1(window_gap.step));
+    } else if (window_gap.gap_ms >= kHeartbeatGapNamedMs) {
+      char began[16];
+      format_stall_clock(window_gap.began_ms_of_day, began);
+      line += QString(" (watchdog gap %1ms@%2 in '%3')")
+        .arg(window_gap.gap_ms, 0, 'f', 1)
+        .arg(QString::fromLatin1(began))
+        .arg(QString::fromLatin1(window_gap.step));
+    }
+  }
 
   std::uint64_t trace_rows_total = 0;
   std::uint64_t trace_changed_total = 0;
@@ -6853,18 +7716,50 @@ QString QarStreamingPanel::startPanelManager(qar_qt_streaming::QtPanelStreamingC
         .arg(settingSourceWords(effective_settings_, settings_key::kArVisibility))
       : settingSourceWords(effective_settings_, settings_key::kArPanelCloseMode),
       closeModeSentence(close_choice.mode)));
+  configureWindowShuffle(config);
   try {
     panel_manager_ = std::make_unique<qar_qt_streaming::QtPanelStreamManager>(config);
   } catch (const std::exception & e) {
     return QString("could not start the AR panel manager: %1").arg(e.what());
   }
+  // What the stacks of windows do is written to the log, a line for each window that is placed and
+  // for each move that ends; both only read poses, and both run on this thread.
+  panel_manager_->set_shuffle_reporter(
+    [this](const qar_qt_streaming::QtPanelStreamManager::ShuffleEvent & event) {
+      logShuffleEvent(event);
+    });
+  panel_manager_->set_motion_reporter(
+    [this](const qar_qt_streaming::QtPanelStreamManager::MotionEvent & event) {
+      logMotionEvent(event);
+    });
+  // A stack of windows is pushed away from the nearest head: the owner steps back, not towards
+  // the wearer. Read on this thread when the first dialog of an owner opens.
+  panel_manager_->set_viewer_provider(
+    [this](
+      const qar_qt_streaming::seam::Vector3 & around, qar_qt_streaming::seam::Vector3 & viewer) {
+      double metres = 0.0;
+      return nearestHead(around, viewer, metres);
+    });
   // A dialog that is promoted to a panel of its own (the Add-display box, say) hangs beside its
   // owner; the ground rule keeps its lower edge off the RViz ground like every other AR panel.
   // The manager gives no key here, so the line says "dialog".
   panel_manager_->set_dialog_pose_adjuster(
     [this](const seam::Pose & top_centre, float height_m) {
       const GroundedPose grounded = liftAboveGround(to_c(top_centre), height_m);
-      logGroundRaise(QStringLiteral("dialog"), grounded);
+      // The manager asks again for a dialog that waits (to place the windows behind it) and for
+      // the same dialog when its panel is made: the same pose is one line, not two.
+      const std::array<float, 4> seen{
+        grounded.pose.position.x, grounded.pose.position.y, grounded.pose.position.z,
+        grounded.raised_m};
+      if (std::find(dialog_raise_logged_.begin(), dialog_raise_logged_.end(), seen) ==
+        dialog_raise_logged_.end())
+      {
+        if (dialog_raise_logged_.size() >= kDialogRaiseMemory) {
+          dialog_raise_logged_.erase(dialog_raise_logged_.begin());
+        }
+        dialog_raise_logged_.push_back(seen);
+        logGroundRaise(QStringLiteral("dialog"), grounded);
+      }
       return to_seam(grounded.pose);
     });
   // A dialog is fitted to its scroll areas on the desktop before its AR panel is created: the
@@ -6899,6 +7794,198 @@ QString QarStreamingPanel::startPanelManager(qar_qt_streaming::QtPanelStreamingC
       reportDialogScale(owner_key, dialog, applied);
     });
   return QString();
+}
+
+void QarStreamingPanel::configureWindowShuffle(qar_qt_streaming::QtPanelStreamingConfig & config)
+{
+  // The shuffle is the setting "AR Window Shuffle" in force: the variable QAR_PANEL_SHUFFLE
+  // decides when it is set and is never written, and a text that does not fit was named by the
+  // settings (reportSettings()). The distances and the motion are variables only. A text that
+  // does not fit is named in the log and the default stands.
+  QString note;
+  const bool shuffle = setting_bool(effective_settings_, settings_key::kArWindowShuffle);
+  config.dialog_placement = shuffle ? qar_qt_streaming::DialogPlacement::InFront :
+    qar_qt_streaming::DialogPlacement::Beside;
+  // The owner steps back this far for each level behind the window in front. The library's own
+  // default is shorter, so the plugin passes its value here.
+  constexpr double kShuffleBackM = 0.50;
+  config.shuffle.back_m = environmentNumber(
+    "QAR_PANEL_SHUFFLE_BACK_M", kShuffleBackM, 0.02, 2.0, note);
+  config.shuffle.drop_m = environmentNumber(
+    "QAR_PANEL_SHUFFLE_DROP_M", config.shuffle.drop_m, 0.0, 1.0, note);
+  config.shuffle.max_drop_m = std::max(config.shuffle.max_drop_m, 2.0 * config.shuffle.drop_m);
+  // An owner that steps back behind a dialog also stands this much higher for each level, so that
+  // its title bar stays visible above the dialog. The library's own default is no lift, so the
+  // plugin passes its value here.
+  constexpr double kShuffleLiftM = 0.12;
+  config.shuffle.lift_m = environmentNumber(
+    "QAR_PANEL_SHUFFLE_LIFT_M", kShuffleLiftM, 0.0, 0.5, note);
+  const bool flip = environmentSwitch("QAR_PANEL_SHUFFLE_FLIP", false, note);
+  // With a head known the owner moves away from it (the provider set with the manager); without
+  // one it moves along -Z of its panel space. The flip turns either round.
+  config.shuffle.back_sign = -1.0;
+  config.shuffle.flip = flip;
+  // QarOS keeps an early update of a quick series of pose updates, so a move is sent as one
+  // update unless the variable asks for the animation.
+  std::string motion_note;
+  const QString motion_text = qEnvironmentVariable("QAR_PANEL_SHUFFLE_MOTION");
+  config.motion = shuffle_motion_animated(motion_text.toStdString(), motion_note) ?
+    qar_qt_streaming::MotionMode::Animated : qar_qt_streaming::MotionMode::Step;
+  if (!motion_note.empty()) {
+    note += (note.isEmpty() ? QString() : QStringLiteral("; ")) +
+      QString::fromStdString(motion_note);
+  }
+  if (!note.isEmpty()) {
+    appendLog("AR SHUFFLE: " + note.trimmed());
+  }
+  appendLog(
+    QString("AR SHUFFLE: dialogs %1, back %2 m, drop %3 m (at most %4 m), lift %5 m, flip %6, "
+      "motion %7")
+    .arg(
+      shuffle ? QStringLiteral("stand in front of their owner") : QStringLiteral("stand beside "
+        "their owner"))
+    .arg(config.shuffle.back_m, 0, 'f', 2)
+    .arg(config.shuffle.drop_m, 0, 'f', 2)
+    .arg(config.shuffle.max_drop_m, 0, 'f', 2)
+    .arg(config.shuffle.lift_m, 0, 'f', 2)
+    .arg(flip ? QStringLiteral("on") : QStringLiteral("off"))
+    .arg(
+      QString(config.motion == qar_qt_streaming::MotionMode::Step ? QStringLiteral("step")
+        : QStringLiteral("animated")) +
+      (motion_text.trimmed().isEmpty() ? QString() :
+        QStringLiteral(" (QAR_PANEL_SHUFFLE_MOTION)"))));
+}
+
+bool QarStreamingPanel::nearestHeadDistance(
+  const qar_qt_streaming::seam::Vector3 & point, double & metres)
+{
+  qar_qt_streaming::seam::Vector3 head{};
+  return nearestHead(point, head, metres);
+}
+
+bool QarStreamingPanel::nearestHead(
+  const qar_qt_streaming::seam::Vector3 & point, qar_qt_streaming::seam::Vector3 & nearest,
+  double & metres)
+{
+  bool found = false;
+  const auto consider = [&](const QarVector3 & head) {
+      const double dx = static_cast<double>(point.x) - static_cast<double>(head.x);
+      const double dy = static_cast<double>(point.y) - static_cast<double>(head.y);
+      const double dz = static_cast<double>(point.z) - static_cast<double>(head.z);
+      const double distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+      if (!found || distance < metres) {
+        metres = distance;
+        nearest = qar_qt_streaming::seam::Vector3{head.x, head.y, head.z};
+        found = true;
+      }
+    };
+  // The heads as they are, from the eye poses of each stream; the head an instance was placed
+  // by is the fallback when no stream reports one.
+  if (manager_) {
+    for (const QarPeerId & id : live_peers_) {
+      qar_ogre_streaming::OgreQarStereoStream * stream = manager_->get_stream(id);
+      QarPose left{};
+      QarPose right{};
+      QarVector3 head{};
+      QarVector3 gaze{};
+      if (stream != nullptr && stream->last_eye_poses(left, right) &&
+        head_from_eye_poses(left, right, scene_placement_, head, gaze))
+      {
+        consider(head);
+      }
+    }
+  }
+  if (!found) {
+    for (const ArControlInstance & instance : control_instances_) {
+      if (instance.has_head) {
+        consider(instance.head);
+      }
+    }
+  }
+  return found;
+}
+
+void QarStreamingPanel::logShuffleEvent(
+  const qar_qt_streaming::QtPanelStreamManager::ShuffleEvent & event)
+{
+  const auto words = [](const qar_qt_streaming::seam::Vector3 & v) {
+      return QString("%1, %2, %3")
+        .arg(static_cast<double>(v.x), 0, 'f', 2)
+        .arg(static_cast<double>(v.y), 0, 'f', 2)
+        .arg(static_cast<double>(v.z), 0, 'f', 2);
+    };
+  const double dx = static_cast<double>(event.to.position.x - event.from.position.x);
+  const double dy = static_cast<double>(event.to.position.y - event.from.position.y);
+  const double dz = static_cast<double>(event.to.position.z - event.from.position.z);
+  double before = 0.0;
+  double after = 0.0;
+  const bool heads_known =
+    nearestHeadDistance(event.from.position, before) &&
+    nearestHeadDistance(event.to.position, after);
+  const QString heads = heads_known
+    ? QString("nearest head %1 m -> %2 m").arg(before, 0, 'f', 2).arg(after, 0, 'f', 2)
+    : QStringLiteral("nearest head unknown");
+  // The edges of the window that moves (top = y of its top-centre pose, bottom = top - height) and
+  // how far its title bar stands above the top of the window directly in front of it.
+  const double top_to = static_cast<double>(event.to.position.y);
+  const double top_from = static_cast<double>(event.from.position.y);
+  const bool height_known = event.height_m > 0.0;
+  const auto edges = [&](bool moved) {
+      QString text = moved
+        ? QString("top %1 -> %2 m").arg(top_from, 0, 'f', 2).arg(top_to, 0, 'f', 2)
+        : QString("top %1 m").arg(top_to, 0, 'f', 2);
+      if (height_known) {
+        text += moved
+          ? QString(", bottom %1 -> %2 m").arg(top_from - event.height_m, 0, 'f', 2)
+            .arg(top_to - event.height_m, 0, 'f', 2)
+          : QString(", bottom %1 m").arg(top_to - event.height_m, 0, 'f', 2);
+      }
+      if (std::isfinite(event.front_top_y) && std::isfinite(event.front_height_m)) {
+        const double margin = top_to - event.front_top_y;
+        text += QString("; window in front: top %1, bottom %2 m, title bar %3 m %4 its top")
+          .arg(event.front_top_y, 0, 'f', 2)
+          .arg(event.front_top_y - event.front_height_m, 0, 'f', 2)
+          .arg(std::fabs(margin), 0, 'f', 2)
+          .arg(margin >= 0.0 ? QStringLiteral("above") : QStringLiteral("below"));
+      }
+      return text;
+    };
+  if (event.level == 0) {
+    // The window in front takes the place of its owner (the owner's home pose); the distance
+    // between the two poses is the rise of the ground rule, not a step back.
+    appendLog(
+      QString("AR SHUFFLE: '%1' in front of '%2' at (%3) (%4); %5; %6")
+      .arg(
+        QString::fromStdString(printableText(event.window_key, 80)),
+        QString::fromStdString(printableText(event.owner_key, 80)), words(event.to.position))
+      .arg(
+        dy > 0.0005 ? QString("raised %1 m by the ground rule").arg(dy, 0, 'f', 2)
+        : QStringLiteral("not raised"),
+        heads, edges(false)));
+    return;
+  }
+  appendLog(
+    QString("AR SHUFFLE: '%1' of '%2' level %3 back %4 m along %5Z of the panel: (%6) -> (%7); "
+      "%8; %9")
+    .arg(
+      QString::fromStdString(printableText(event.window_key, 80)),
+      QString::fromStdString(printableText(event.owner_key, 80)))
+    .arg(event.level)
+    .arg(std::sqrt(dx * dx + dy * dy + dz * dz), 0, 'f', 2)
+    .arg(event.sign < 0.0 ? QStringLiteral("-") : QStringLiteral("+"))
+    .arg(words(event.from.position), words(event.to.position), heads, edges(true)));
+}
+
+void QarStreamingPanel::logMotionEvent(
+  const qar_qt_streaming::QtPanelStreamManager::MotionEvent & event)
+{
+  appendLog(
+    QString("AR MOTION: '%1' %2 steps in %3 ms (%4)")
+    .arg(QString::fromStdString(printableText(event.key, 80)))
+    .arg(event.steps)
+    .arg(event.ms, 0, 'f', 0)
+    .arg(event.mode == qar_qt_streaming::MotionMode::Step ? QStringLiteral("step")
+      : QStringLiteral("animated")));
 }
 
 QString QarStreamingPanel::closeModeSentence(qar_qt_streaming::PanelCloseMode mode)
@@ -7137,6 +8224,17 @@ QarStreamingPanel::dialogScaleFor(const std::string & owner_key, const QWidget &
   pending.scale = ar_dialog_scale(inputs);
   pending.text_scale = inputs.styled ? dialog_copy_text_.text_scale_of(dialog) : 0.0;
   pending_dialog_scale_[&dialog] = pending;
+  // A dialog that is dismissed (deleted) while it waits for its panel never reports: its entry is
+  // dropped with it, once per dialog.
+  if (watched_dialogs_.insert(&dialog).second) {
+    const QWidget * const key = &dialog;
+    connect(
+      &dialog, &QObject::destroyed, this,
+      [this, key]() {
+        pending_dialog_scale_.erase(key);
+        watched_dialogs_.erase(key);
+      });
+  }
   qar_qt_streaming::QtPanelStreamManager::DialogScale out;
   out.meters_per_logical_px = qar_qt_streaming::kDefaultMetersPerLogicalPx * pending.scale.factor;
   out.render_scale = pending.scale.render_scale;
@@ -7539,6 +8637,10 @@ QarPanelView QarStreamingPanel::desktopView() const
   v.ar_copy_size_combo = ar_copy_size_combo_;
   v.hidden_displays_checkbox = hidden_displays_checkbox_;
   v.ar_control_checkbox = ar_control_checkbox_;
+  v.ar_motion_combo = ar_motion_combo_;
+  v.ar_shuffle_checkbox = ar_shuffle_checkbox_;
+  v.ar_auto_send_checkbox = ar_auto_send_checkbox_;
+  v.ar_web_update_combo = ar_web_update_combo_;
   v.show_advanced_checkbox = show_advanced_checkbox_;
   v.advanced_group = advanced_group_;
   v.prime_checkbox = prime_checkbox_;
@@ -8050,14 +9152,15 @@ void QarStreamingPanel::pollDockCensus(std::chrono::steady_clock::time_point now
       QString("AR PANEL: the RViz panels changed: +%1 -%2")
       .arg(joinedTitles(added), joinedTitles(removed)));
   }
-  // The page lists every entry of the desktop's list but the standard Displays dock.
+  // The page lists every entry of the desktop's list but the standard Displays dock, at most
+  // kMaxListedPanels over its pages.
   std::size_t count = 0;
   for (const StreamableEntry & entry : collectStreamableEntries()) {
     if (entry.key != QString::fromLatin1(ar_control::kStandardDisplaysKey)) {
       ++count;
     }
   }
-  const std::size_t on_page = std::min(count, ar_control::kPanelSlots);
+  const std::size_t on_page = std::min(count, kMaxListedPanels);
   appendLog(
     QString("AR CONTROL PANEL: panels listed: %1 (%2 on the page, %3 more)")
     .arg(static_cast<qulonglong>(count))
@@ -8156,22 +9259,23 @@ std::vector<ArPanelListInput> QarStreamingPanel::collectArPanelListInput()
     }
     inputs.push_back(std::move(input));
   }
-  // The AR tools come last. Their QarOS panel is made by the tool tick once a session runs.
-  const bool session = static_cast<bool>(qar_factory_) && !attach_pending_;
+  // The AR tools come last. A tool has no QarOS panel of its own: it is a tab of the Topics panel
+  // or a panel of the pop-out ring, and "hidden" says that the desktop kept it out of the strip.
   for (const ExposedEntity & exposed : exposures_.entries()) {
     const ArToolPanel * tool = findArTool(exposed.panel_id);
-    const bool has_panel = tool != nullptr && static_cast<bool>(tool->ar_panel);
+    const TopicsTab * tab = tool != nullptr ? topicsTabOf(*tool) : nullptr;
     ArPanelListInput input;
     input.key = "tool:" + exposed.panel_id;
     input.title = exposed.entity.name;
     input.kind = ArPanelKind::ArTool;
     input.preview = preview;
-    input.frames_sent = has_panel;
-    input.in_manager = !preview && (has_panel || (tool != nullptr && session));
-    input.ar_hidden = has_panel && tool->ar_hidden;
-    input.ar_closed = has_panel && tool->ar_panel->closed_in_ar();
+    input.frames_sent = tab != nullptr;
+    input.in_manager = !preview && tab != nullptr;
+    input.ar_hidden = tab != nullptr && tab->hidden;
     input.error = exposed.last_error;
     input.detail = "AR tool: " + exposed.describe() +
+      (tab == nullptr ? "" : tab->hidden ? "; hidden" : tab->ring_slot >= 0 ? "; popped out" :
+      "; a tab of the Topics panel") +
       (exposed.writable ? "; can publish (Publish asks for a second press)" : "; read-only");
     inputs.push_back(std::move(input));
   }
@@ -8213,15 +9317,15 @@ void QarStreamingPanel::onArPanelListPrimary(const QString & key)
   }
   const std::string manager_key = key.toStdString();
   if (key.startsWith(QStringLiteral("tool:"))) {
-    // The panel of an AR tool is hidden or shown, the way the tool's switch on the AR control
-    // panel does it: the tool tick makes the QarOS call, off this click.
+    // The tab of an AR tool is hidden (kept out of the strip of the Topics panel) or shown
+    // again; no QarOS call is made.
     if (action == ArPanelAction::Show || action == ArPanelAction::Hide) {
       QueuedControlCommand command;
       command.kind = ControlPanelCommandKind::SetToolOn;
       command.key = manager_key.substr(5);
       command.title = title.toStdString();
       command.on = action == ArPanelAction::Show;
-      runToolSwitch(command, std::chrono::steady_clock::now(), false);
+      runToolSwitch(command);
       ar_control_dirty_ = true;
     }
     updateArPanelList();
@@ -8276,10 +9380,8 @@ void QarStreamingPanel::onArPanelListReopen(const QString & key)
   }
   if (key.startsWith(QStringLiteral("tool:"))) {
     const std::string panel_id = key.toStdString().substr(5);
-    ArToolPanel * tool = findArTool(panel_id);
-    ExposedEntity * row = exposures_.find_by_panel_id(panel_id);
-    if (tool != nullptr && row != nullptr) {
-      reopenArTool(*tool, *row);
+    if (ArToolPanel * tool = findArTool(panel_id)) {
+      reopenArTool(*tool);
       updateArPanelList();
     }
   }
@@ -9485,7 +10587,9 @@ std::vector<RosGraphEntry> QarStreamingPanel::queryRosGraph()
   // refresh() never waits on discovery: it reports what the middleware knows
   // now, and recovers actions from their five protocol entities (an action is
   // not a graph entity of its own).
+  const auto graph_read_began = std::chrono::steady_clock::now();
   const qar_ros_ui::Result refreshed = graph_discovery_->refresh();
+  noteGraphRead(graph_read_began, graph_discovery_->current().topics.size());
   if (!refreshed.ok()) {
     appendLog(QString("GRAPH: refresh failed — %1")
       .arg(QString::fromStdString(refreshed.message)));
@@ -9582,6 +10686,10 @@ QString QarStreamingPanel::exposeEntity(const AddTopicSelection & selection)
   if (exposures_.contains(entity.kind, entity.name)) {
     return selection.name + " is already exposed";
   }
+  // Every tool is a tab of the Topics panel; a tool that is made again keeps the tab it has.
+  if (!reexposing_ && topics_.state.count() >= ar_topics::kMaxTopics) {
+    return QString::fromLatin1(ar_topics::kRefusalFull);
+  }
 
   QString error = ensureRosBridges();
   if (!error.isEmpty()) {
@@ -9610,6 +10718,17 @@ QString QarStreamingPanel::exposeEntity(const AddTopicSelection & selection)
            .arg(selection.message_type, QString::fromStdString(introspected.message));
   }
 
+  // THE gate of the rule of keyboard-free types: every way to a writable page (the dialog, the
+  // desktop button, the AR switches, a restored configuration) ends here, so one that was missed
+  // upstream cannot publish. A service or an action whose request or goal needs a keyboard is not
+  // offered in AR at all.
+  const WriteRule write_rule = write_rule_for(entity.kind, entity.type_name, request.primary());
+  if (entity.kind == RosEntityKind::Topic) {
+    request.writable = selection.allow_publish && write_rule.may_write;
+  } else if (!write_rule.may_write) {
+    return QString("cannot be used from AR: %1").arg(QString::fromStdString(write_rule.reason));
+  }
+
   // The template seam. The registry holds the semantic layouts and the generic
   // form; a semantic template outscores the generic form for the types it claims.
   const PanelGenerationResult generated = panel_templates_.generate(request);
@@ -9623,8 +10742,10 @@ QString QarStreamingPanel::exposeEntity(const AddTopicSelection & selection)
   }
 
   std::string add_error;
+  // The page of the tool carries the bar of a popped-out topic (hidden until the topic is popped
+  // out); the router and the composed page of the Topics panel use the model without it.
   std::shared_ptr<qar_web_panels::PanelSession> session =
-    web_panel_server_->add_panel(generated.model, &add_error);
+    web_panel_server_->add_panel(with_popout_back_bar(generated.model), &add_error);
   if (!session) {
     return QString("panel server refused the model: %1").arg(QString::fromStdString(add_error));
   }
@@ -9641,14 +10762,60 @@ QString QarStreamingPanel::exposeEntity(const AddTopicSelection & selection)
     [this, session_panel_id](const qar_web_panels::PanelViewportReport & report) {
       onArToolViewport(session_panel_id, report);
     });
+  // A ring panel that is given this page reports it when its browser has connected.
+  connect(
+    session.get(), &qar_web_panels::PanelSession::client_count_changed, this,
+    [this, session_panel_id, viewers = ViewerRise{}](std::size_t count) mutable {
+      if (!viewers.update(count)) {
+        return;
+      }
+      if (const ArToolPanel * connected = findArTool(session_panel_id)) {
+        onPopOutPageConnected(connected->content_id);
+      }
+    });
 
   auto tool = std::make_unique<ArToolPanel>();
   tool->panel_id = generated.model.root.id;
   tool->entity = entity;
   tool->writable = request.writable;
+  tool->may_act = entity.kind == RosEntityKind::Topic ? request.writable : write_rule.may_write;
   tool->session = session;
   tool->router = std::make_unique<ArControlRouter>(
     entity, generated.model, generated.document_schema);
+  tool->page_model = generated.model;
+  tool->exposed_at = std::chrono::steady_clock::now();
+  // The switch of the message that the page sends by itself: the value the tool had, else the
+  // setting for new pages.
+  tool->auto_send_label = generated.auto_send_label;
+  tool->auto_send = selection.auto_send.value_or(
+    setting_bool(effective_settings_, settings_key::kArAutoSend));
+  // What the plugin fills when this tool's page sends: the message of the section the page
+  // stages, and the frame pickers of the page.
+  {
+    const char * const outgoing_key =
+      entity.kind == RosEntityKind::Topic ? ar_doc::kDraft
+      : entity.kind == RosEntityKind::Service ? ar_doc::kRequest : ar_doc::kGoal;
+    if (generated.document_schema) {
+      if (const qar_ui_model::FieldDescription * section =
+        generated.document_schema->find_field(outgoing_key))
+      {
+        tool->outgoing_description = section->message;
+      }
+    }
+    qar_ui_model::walk_widgets(
+      generated.model.root,
+      [&tool](const qar_ui_model::Widget & widget, const qar_ui_model::Widget *, std::size_t) {
+        if (widget.type == qar_ui_model::WidgetType::ListPicker && !widget.binding.empty()) {
+          tool->frame_bindings.push_back(widget.binding);
+        }
+        return qar_ui_model::WalkControl::Continue;
+      });
+    const std::string canonical = qar_ui_model::normalize_type_name(entity.type_name);
+    tool->velocity_command = entity.kind == RosEntityKind::Topic && request.writable &&
+      (canonical == "geometry_msgs/msg/Twist" || canonical == "geometry_msgs/msg/TwistStamped");
+    tool->velocity_prefix = canonical == "geometry_msgs/msg/TwistStamped" ? "twist" : "";
+    tool->jog_table = generated.jog;
+  }
 
   if (entity.kind == RosEntityKind::Topic) {
     // PULL, not push: the subscription keeps the newest serialized message and
@@ -9673,6 +10840,7 @@ QString QarStreamingPanel::exposeEntity(const AddTopicSelection & selection)
   row.page_url = web_panel_server_->page_url(*session);
   row.subscribed = static_cast<bool>(tool->subscription);
   row.refresh_hz = tool->refresh_hz;
+  row.ar_panel_open = true;  // a tab of the Topics panel: there is nothing else to wait for
 
   std::string registry_error;
   if (!exposures_.add(row, &registry_error)) {
@@ -9680,13 +10848,50 @@ QString QarStreamingPanel::exposeEntity(const AddTopicSelection & selection)
     return QString::fromStdString(registry_error);
   }
   ar_tools_.push_back(std::move(tool));
+  const QString tab_error = addTopicsTab(*ar_tools_.back());
+  if (!tab_error.isEmpty()) {
+    // Not reachable after the check above; a tool without a tab must not stay behind.
+    appendLog(QString("AR TOOL: %1 has no tab - %2").arg(selection.name, tab_error));
+    retireExposure(entity.kind, selection.name);
+    return tab_error;
+  }
   refreshExposureList();
+  if (!ar_tools_.back()->auto_send_label.empty()) {
+    // The page shows the value of its switch from the start (the schema default is off).
+    ArToolPanel & switched = *ar_tools_.back();
+    const std::string option = std::string(ar_doc::kOptions) + "." + ar_doc::kAutoSend;
+    switched.router->set_document_value(option, qar_ui_model::UiValue(switched.auto_send));
+    setToolValue(switched, option, qar_ui_model::UiValue(switched.auto_send));
+    appendLog(QString("AR TOOL: %1 page switch '%2' is %3")
+      .arg(selection.name, QString::fromStdString(switched.auto_send_label),
+        switched.auto_send ? QStringLiteral("on") : QStringLiteral("off")));
+  }
+  if (!ar_tools_.back()->jog_table.empty()) {
+    // The pad starts on its default speed, and the page shows that chip from the start.
+    ArToolPanel & padded = *ar_tools_.back();
+    const std::string option = std::string(ar_doc::kOptions) + "." + ar_doc::kJogSpeed;
+    const qar_ui_model::UiValue speed(padded.jog_table.default_speed);
+    padded.router->set_document_value(option, speed);
+    setToolValue(padded, option, speed);
+  }
+  if (!ar_tools_.back()->frame_bindings.empty()) {
+    // A page with a frame picker lists the frames of TF: the bridge is started here (it is the
+    // same one the TF tab uses), and the list and the default frame are set from what it knows.
+    const QString bridge_error = ensureTfBridge();
+    if (!bridge_error.isEmpty()) {
+      appendLog(QString("AR TOOL: %1 lists only the fixed frame - %2")
+        .arg(selection.name, bridge_error));
+    }
+    updateFrameOptions(
+      *ar_tools_.back(),
+      topics_.tf_bridge ? topics_.tf_bridge->snapshot(kTfMaxFrames).model : TfTreeModel{},
+      fixedFrameName());
+  }
 
   // Whether the tool can publish, and why: the rule of the type (a service or an action has its
   // own form), and whether the operator changed the box of the dialog from it.
-  const ArToolWriteDefault write_rule = default_write_for(entity.kind, entity.type_name);
   const bool exposed_writable =
-    entity.kind == RosEntityKind::Topic ? request.writable : write_rule.writable;
+    entity.kind == RosEntityKind::Topic ? request.writable : write_rule.may_write;
   appendLog(
     QString("AR TOOL: %1 [%2] exposed %3 (%4; %5)")
     .arg(selection.name, selection.message_type,
@@ -9694,8 +10899,8 @@ QString QarStreamingPanel::exposeEntity(const AddTopicSelection & selection)
       QString::fromStdString(write_rule.reason),
       selection.write_chosen ? QString("chosen") : QString("default")));
   appendLog(
-    QString("AR TOOL: exposed %1 as '%2' (%3) at %4. The QarOS panel is created "
-    "on the next tick, off this click.")
+    QString("AR TOOL: exposed %1 as '%2' (%3) at %4. It is a tab of the Topics panel; "
+    "no QarOS panel is made for it.")
     .arg(selection.name, QString::fromStdString(row.panel_id),
       QString::fromStdString(row.template_name), QString::fromStdString(row.page_url)));
   return QString();
@@ -9744,47 +10949,11 @@ void QarStreamingPanel::onArToolViewport(
     .arg(sized.columns == 1 ? QStringLiteral("1 column")
       : QStringLiteral("%1 columns").arg(static_cast<int>(sized.columns)));
   ar_viewport_note_ = tool->entity.name + ": " + described + fitted.toStdString();
-
-  // Only when it actually moves. The page re-reports on every resize, and a
-  // resize is what a re-placement causes, so pushing an unchanged size would be
-  // a loop; a millimetre of rounding is not a change. The size comes from the design
-  // viewport, so a report alone never moves it.
-  const bool moved =
-    std::abs(sized.size.width_meters - tool->placement.size.width_meters) > 0.005f ||
-    std::abs(sized.size.height_meters - tool->placement.size.height_meters) > 0.005f;
-  if (first || moved) {
+  if (first) {
     appendLog(QString("AR TOOL: %1 — %2.")
       .arg(QString::fromStdString(tool->entity.name), QString::fromStdString(sized.note)));
   }
-  if ((moved || tool->placement_refused) && tool->ar_panel &&
-    urlPanelResizeAllowed(
-      tool->resize_guard, QString("AR TOOL: '%1'").arg(QString::fromStdString(tool->entity.name)),
-      tool->placement.size, sized.size))
-  {
-    if (!placeArToolPanel(*tool, sized.size)) {
-      if (ExposedEntity * row = exposures_.find_by_panel_id(panel_id); row != nullptr) {
-        row->last_error = tool->ar_panel->last_error();
-      }
-    }
-  }
   refreshExposureList();
-}
-
-bool QarStreamingPanel::placeArToolPanel(ArToolPanel & tool, const QarGuiPanelSize & size)
-{
-  // The pose of the slot is lifted again for the new height: a panel that became taller reaches
-  // further down and may need to go up, and one that became shorter comes back to its slot.
-  tool.placement_refused = false;
-  qar_ar_core::UrlPanelPlacement placement = tool.placement;
-  placement.size = size;
-  const GroundedPose grounded = liftAboveGround(tool.nominal_pose, size.height_meters);
-  placement.pose = grounded.pose;
-  if (!tool.ar_panel->set_placement(placement)) {
-    return false;
-  }
-  tool.placement = placement;
-  logGroundRaise(QString("tool:%1").arg(QString::fromStdString(tool.entity.name)), grounded);
-  return true;
 }
 
 void QarStreamingPanel::retireExposure(RosEntityKind kind, const QString & name)
@@ -9796,39 +10965,19 @@ void QarStreamingPanel::retireExposure(RosEntityKind kind, const QString & name)
   }
   const std::string panel_id = row->panel_id;
 
-  // The line for a tool that has no QarOS panel (yet): there is nothing to close or park.
-  QString outcome = QString("AR TOOL: retired %1; it had no QarOS panel yet, so nothing was "
-    "closed or parked.").arg(name);
+  QString outcome = QString("AR TOOL: retired %1.").arg(name);
   for (auto it = ar_tools_.begin(); it != ar_tools_.end(); ++it) {
     if ((*it)->panel_id != panel_id) {
       continue;
     }
     ArToolPanel & tool = **it;
-    if (tool.ar_panel && arVisibilityHides()) {
-      // Closing a QarOS panel while a session runs crashed the desktop Visualizer, so the panel
-      // is hidden and kept until the session ends (parked_tool_panels_); a new exposure of the
-      // same entity takes it over. The hide is a QarOS call, and this is a desktop click: the
-      // panel is parked with a pending hide that the next tool tick carries out and logs
-      // (hideParkedToolPanels). A hide that QarOS refuses leaves the panel visible, kept all
-      // the same: it is reported and never closed here.
-      std::string parked_key = parkedToolKey(kind, entity_name);
-      while (parked_tool_panels_.count(parked_key) > 0) {
-        parked_key += "+";  // one panel per key; two cannot meet in practice
-      }
-      const bool hidden_already = tool.ar_hidden;
-      ParkedToolPanel parked{std::move(tool.ar_panel), tool.placement};
-      parked.pending_hide = !hidden_already;
-      parked.name = entity_name;
-      parked_tool_panels_[parked_key] = std::move(parked);
-      if (hidden_already) {
-        outcome = QString("AR TOOL: retired %1; its QarOS panel is parked (hidden in AR) until "
-          "the session ends.").arg(name);
-      } else {
-        outcome.clear();  // said by the tick that hides it
-      }
-    } else if (tool.ar_panel) {
-      tool.ar_panel->close();
-      outcome = QString("AR TOOL: retired %1.").arg(name);
+    if (tool.velocity_command) {
+      pageLeft(tool, reexposing_ ? "its page is replaced" : "its tool is retired");
+    }
+    // A tool that is made again keeps its tab; any other leaves the Topics panel with its tool.
+    if (!reexposing_ && !tool.content_id.empty()) {
+      removeTopicsTab(tool.content_id);
+      outcome = QString("AR TOOL: retired %1; its tab left the Topics panel.").arg(name);
     }
     if (tool.session && web_panel_server_) {
       // Forgets the token BEFORE closing the viewers, so a viewer's automatic
@@ -9843,185 +10992,7 @@ void QarStreamingPanel::retireExposure(RosEntityKind kind, const QString & name)
   exposures_.remove(kind, entity_name);
   refreshExposureList();
   ar_control_dirty_ = true;
-  if (!outcome.isEmpty()) {
-    appendLog(outcome);
-  }
-}
-
-std::string QarStreamingPanel::parkedToolKey(RosEntityKind kind, const std::string & name)
-{
-  return std::string(to_string(kind)) + ":" + name;
-}
-
-void QarStreamingPanel::hideParkedToolPanels()
-{
-  for (auto & entry : parked_tool_panels_) {
-    drainParkedResults(entry.second);
-    if (entry.second.pending_hide) {
-      carryOutParkedHide(entry.second);
-    }
-  }
-}
-
-void QarStreamingPanel::carryOutParkedHide(ParkedToolPanel & parked)
-{
-  parked.pending_hide = false;
-  const QString name = QString::fromStdString(parked.name);
-  if (parked.adapter->set_state(QAR_GUI_PANEL_STATE_HIDDEN)) {
-    appendLog(QString("AR TOOL: retired %1; its QarOS panel is parked (hidden in AR) until "
-      "the session ends.").arg(name));
-    return;
-  }
-  const QString refusal = QString::fromStdString(parked.adapter->last_error());
-  appendLog(QString("AR TOOL: retired %1; its QarOS panel could not be hidden (%2), so "
-    "it stays visible and is kept until the session ends.").arg(name, refusal));
-  setLastError(
-    QString("AR tool: could not hide the QarOS panel of '%1' (%2); it stays visible and "
-      "is kept until the session ends.").arg(name, refusal));
-}
-
-void QarStreamingPanel::drainParkedResults(ParkedToolPanel & parked)
-{
-  if (!parked.adapter) {
-    return;
-  }
-  std::vector<qar_ar_core::PanelOpResult> results;
-  parked.adapter->drain_results(results);
-  for (const qar_ar_core::PanelOpResult & result : results) {
-    if (result.ok || result.op != qar_ar_core::PanelOpResult::Op::State) {
-      continue;
-    }
-    const QString name = QString::fromStdString(parked.name);
-    const QString refusal = result.error.empty() ? QStringLiteral("no reason given")
-                                                 : QString::fromStdString(result.error);
-    appendLog(QString("AR TOOL: retired %1; its QarOS panel could not be hidden (%2), so "
-      "it stays visible and is kept until the session ends.").arg(name, refusal));
-    setLastError(
-      QString("AR tool: could not hide the QarOS panel of '%1' (%2); it stays visible and "
-        "is kept until the session ends.").arg(name, refusal));
-  }
-}
-
-void QarStreamingPanel::drainArToolResults(ArToolPanel & tool)
-{
-  if (!tool.ar_panel) {
-    return;
-  }
-  std::vector<qar_ar_core::PanelOpResult> results;
-  tool.ar_panel->drain_results(results);
-  for (const qar_ar_core::PanelOpResult & result : results) {
-    if (!tool.ar_panel) {
-      break;  // an earlier result let the panel go; the rest was about it
-    }
-    if (result.ok) {
-      continue;  // the success branch ran when the call was accepted
-    }
-    const QString reason = result.error.empty() ? QStringLiteral("no reason given")
-                                                : QString::fromStdString(result.error);
-    const QString name = QString::fromStdString(tool.entity.name);
-    ExposedEntity * row = exposures_.find_by_panel_id(tool.panel_id);
-    switch (result.op) {
-      case qar_ar_core::PanelOpResult::Op::Create:
-        // The panel was never made: the tool is pending again and the open is tried later.
-        appendLog(QString("AR TOOL: %1 could not be made in AR: %2; trying again shortly")
-          .arg(name, reason));
-        tool.ar_panel.reset();
-        tool.ar_panel_pending = true;
-        tool.ar_hidden = false;
-        tool.pending_logged = true;  // said just now
-        tool.open_retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        if (row != nullptr) {
-          row->last_error = result.error;
-          row->ar_panel_open = false;
-        }
-        refreshExposureList();
-        break;
-      case qar_ar_core::PanelOpResult::Op::Navigate:
-        appendLog(QString("AR TOOL: %1 - QarOS would not open the page: %2").arg(name, reason));
-        if (row != nullptr) {
-          row->last_error = result.error;
-        }
-        refreshExposureList();
-        break;
-      case qar_ar_core::PanelOpResult::Op::Placement:
-        // Asked again with the next report of the page.
-        tool.placement_refused = true;
-        appendLog(QString("AR TOOL: %1 - QarOS would not place the panel: %2").arg(name, reason));
-        if (row != nullptr) {
-          row->last_error = result.error;
-        }
-        refreshExposureList();
-        break;
-      case qar_ar_core::PanelOpResult::Op::State:
-        if (result.state == QAR_GUI_PANEL_STATE_HIDDEN) {
-          reportArToolHideRefused(tool, reason);
-        } else {
-          reportArToolShowRefused(tool, reason);
-        }
-        break;
-      case qar_ar_core::PanelOpResult::Op::VisibleTo:
-      case qar_ar_core::PanelOpResult::Op::Close:
-      case qar_ar_core::PanelOpResult::Op::Detach:
-        break;
-    }
-  }
-}
-
-void QarStreamingPanel::reportArToolHideRefused(ArToolPanel & tool, const QString & reason)
-{
-  ExposedEntity * row = exposures_.find_by_panel_id(tool.panel_id);
-  const QString name = "tool:" + QString::fromStdString(tool.entity.name);
-  // QarOS refused: the panel stays visible, nothing is closed, and the page's switch is told the
-  // truth.
-  tool.ar_hidden = false;
-  appendLog(
-    QString("AR VISIBILITY: set_state(HIDDEN) failed for '%1': %2 - left visible (nothing is "
-      "closed)").arg(name, reason));
-  setLastError(
-    QString("AR tool: could not hide '%1' in AR (%2); it stays visible.")
-    .arg(QString::fromStdString(tool.entity.name), reason));
-  if (row != nullptr) {
-    row->last_error = reason.toStdString();
-  }
-  ar_control_resync_ = true;
-  refreshExposureList();
-}
-
-void QarStreamingPanel::reportArToolShowRefused(ArToolPanel & tool, const QString & reason)
-{
-  ExposedEntity * row = exposures_.find_by_panel_id(tool.panel_id);
-  const QString name = "tool:" + QString::fromStdString(tool.entity.name);
-  if (arVisibilityHides()) {
-    // Hiding is the way of the switch: nothing is closed and nothing is made again, because
-    // closing a QarOS panel while a session runs crashed the desktop Visualizer. The panel stays
-    // as it is, and the page's switch is told the truth.
-    tool.ar_hidden = true;
-    appendLog(
-      QString("AR VISIBILITY: set_state(VISIBLE) failed for '%1': %2 - left as it is (hiding is "
-        "the way of the switch: no panel is closed or made again)").arg(name, reason));
-    setLastError(
-      QString("AR tool: could not show '%1' again (%2); it was not re-created.")
-      .arg(QString::fromStdString(tool.entity.name), reason));
-    if (row != nullptr) {
-      row->last_error = reason.toStdString();
-    }
-    ar_control_resync_ = true;
-    refreshExposureList();
-    return;
-  }
-  // Closing is the way of the switch: QarOS would not show it, so it is closed and made again by
-  // the next open.
-  appendLog(QString("AR VISIBILITY: set_state(VISIBLE) failed for '%1': %2 - re-created it")
-    .arg(name, reason));
-  tool.ar_panel->close();
-  tool.ar_panel.reset();
-  tool.ar_hidden = false;
-  tool.ar_panel_pending = true;
-  tool.pending_logged = false;
-  if (row != nullptr) {
-    row->ar_panel_open = false;
-  }
-  refreshExposureList();
+  appendLog(outcome);
 }
 
 void QarStreamingPanel::refreshExposureList()
@@ -10038,12 +11009,15 @@ void QarStreamingPanel::refreshExposureList()
   for (const ExposedEntity & row : exposures_.entries()) {
     QString label = QString::fromStdString(row.describe());
     const ArToolPanel * tool = findArTool(row.panel_id);
-    if (!row.ar_panel_open) {
+    const TopicsTab * tab = tool != nullptr ? topicsTabOf(*tool) : nullptr;
+    if (tab == nullptr) {
       label += "  [pending]";
-    } else if (tool != nullptr && tool->ar_hidden) {
-      label += "  [hidden in AR]";
+    } else if (tab->hidden) {
+      label += "  [hidden]";
+    } else if (tab->ring_slot >= 0) {
+      label += "  [popped out]";
     } else {
-      label += "  [in AR]";
+      label += "  [tab]";
     }
     if (row.writable) {
       label += " [writable]";
@@ -10102,6 +11076,24 @@ void QarStreamingPanel::onRemoveExposure()
   Q_EMIT configChanged();  // the tools are saved in the RViz config
 }
 
+namespace
+{
+
+// The rule of keyboard-free types for a topic, asked with the fields of its message: a type
+// without a row of the table is decided by them, the same way the gate of exposeEntity() decides.
+// The description is read from the cache of the introspection (a type that is known to the graph
+// has been described before); when it cannot be read the verdict stays the open one.
+WriteRule topic_write_rule(const std::string & type_name)
+{
+  qar_ui_model::MessageDescriptionPtr message;
+  if (!qar_ros_ui::introspect_message(type_name, message).ok()) {
+    message.reset();
+  }
+  return write_rule_for(RosEntityKind::Topic, type_name, message.get());
+}
+
+}  // namespace
+
 void QarStreamingPanel::refreshExposureWritableButton()
 {
   if (toggle_writable_button_ == nullptr) {
@@ -10115,23 +11107,22 @@ void QarStreamingPanel::refreshExposureWritableButton()
   if (toggle_writable_button_->text() != text) {
     toggle_writable_button_->setText(text);
   }
-  // With closing as the way of the switch the toggle would close the QarOS panel of the tool
-  // and make a new one, so it waits for hiding or for the end of the session.
-  const bool needs_hiding = writableToggleNeedsHiding();
-  const bool enabled = topic && !needs_hiding;
+  // The rule of keyboard-free types: "Make read-only" always works, "Allow publishing" only for a
+  // type that can be set without a keyboard; a type that cannot says why.
+  const WriteRule rule = topic && !row->writable ? topic_write_rule(row->entity.type_name)
+                                                 : WriteRule{};
+  const bool enabled = topic && (row->writable || rule.may_write);
   if (toggle_writable_button_->isEnabled() != enabled) {
     toggle_writable_button_->setEnabled(enabled);
   }
-  const QString tip = QString::fromLatin1(
-    needs_hiding ? kWritableToggleNeedsHidingToolTip : kWritableToggleToolTip);
+  QString tip = QString::fromLatin1(kWritableToggleToolTip);
+  if (topic && !enabled) {
+    tip += QString("\n%1: %2").arg(
+      QString::fromStdString(row->entity.type_name), QString::fromStdString(rule.reason));
+  }
   if (toggle_writable_button_->toolTip() != tip) {
     toggle_writable_button_->setToolTip(tip);
   }
-}
-
-bool QarStreamingPanel::writableToggleNeedsHiding() const
-{
-  return !arVisibilityHides() && qar_factory_ && !attach_pending_;
 }
 
 QString QarStreamingPanel::reexposeWithWritable(const ExposedEntity & row, bool writable)
@@ -10146,35 +11137,49 @@ QString QarStreamingPanel::reexposeWithWritable(const ExposedEntity & row, bool 
   selection.write_chosen = true;
   const bool previous_writable = row.writable;
 
-  // What the tool had before: its place in both lists (the slot of its AR panel and the order of
-  // the lists come from it) and whether it was hidden in AR.
+  // What the tool had before: its place in both lists (the order of the lists comes from it) and
+  // its tab, which the tool that is made again takes over.
   const std::string old_panel_id = row.panel_id;
   const std::string entity_name = row.entity.name;
   const std::size_t tool_index = arToolIndex(old_panel_id);
   const std::size_t row_index = exposureIndex(old_panel_id);
-  bool was_hidden = false;
+  std::string content_id;
   if (const ArToolPanel * old_tool = findArTool(old_panel_id)) {
-    was_hidden = (old_tool->ar_hidden || old_tool->pending_hide || old_tool->restore_hidden) &&
-      !old_tool->pending_show;
+    content_id = old_tool->content_id;
+    selection.auto_send = old_tool->auto_send;  // the switch of the page stays what it was
   }
+  // The tool that is made again has a page of its own: a ring panel that shows the old one is
+  // given up, and the tab returns to the strip.
+  returnPopOut(content_id, std::chrono::steady_clock::now());
 
+  reexposing_ = !content_id.empty();
+  reexpose_content_id_ = content_id;
   retireExposure(selection.kind, selection.name);
+  QString result;
   const QString error = exposeEntity(selection);
   if (error.isEmpty()) {
-    putExposureBack(selection.kind, entity_name, tool_index, row_index, was_hidden);
-    return QString();
+    putExposureBack(selection.kind, entity_name, tool_index, row_index);
+  } else {
+    // Leave the operator the tool they had, as it was chosen: a flag that is the rule of the type
+    // was not a choice.
+    selection.allow_publish = previous_writable;
+    selection.write_chosen = previous_writable !=
+      write_rule_for(selection.kind, selection.message_type.toStdString()).default_on;
+    const QString restore_error = exposeEntity(selection);
+    if (restore_error.isEmpty()) {
+      putExposureBack(selection.kind, entity_name, tool_index, row_index);
+      result = error + "; the tool is back as it was";
+    } else {
+      result = error + "; and the tool could not be made again: " + restore_error;
+    }
   }
-  // Leave the operator the tool they had, as it was chosen: a flag that is the rule of the type
-  // was not a choice.
-  selection.allow_publish = previous_writable;
-  selection.write_chosen = previous_writable !=
-    default_write_for(selection.kind, selection.message_type.toStdString()).writable;
-  const QString restore_error = exposeEntity(selection);
-  if (restore_error.isEmpty()) {
-    putExposureBack(selection.kind, entity_name, tool_index, row_index, was_hidden);
-    return error + "; the tool is back as it was";
+  reexposing_ = false;
+  reexpose_content_id_.clear();
+  // A tab whose tool could not be made again goes with it.
+  if (!content_id.empty() && findArToolByContent(content_id) == nullptr) {
+    removeTopicsTab(content_id);
   }
-  return error + "; and the tool could not be made again: " + restore_error;
+  return result;
 }
 
 std::size_t QarStreamingPanel::arToolIndex(const std::string & panel_id) const
@@ -10199,11 +11204,12 @@ std::size_t QarStreamingPanel::exposureIndex(const std::string & panel_id) const
 }
 
 void QarStreamingPanel::putExposureBack(
-  RosEntityKind kind, const std::string & name, std::size_t tool_index, std::size_t row_index,
-  bool was_hidden)
+  RosEntityKind kind, const std::string & name, std::size_t tool_index, std::size_t row_index)
 {
+  (void)kind;
+  (void)name;
   // A tool that is made again is the last of both lists; it goes back to the place it had, so that
-  // the slot of its AR panel, the list and the AR control panel keep their order.
+  // the list and the AR control panel keep their order.
   if (tool_index < ar_tools_.size() - 1) {
     std::rotate(ar_tools_.begin() + static_cast<std::ptrdiff_t>(tool_index),
       ar_tools_.end() - 1, ar_tools_.end());
@@ -10220,15 +11226,6 @@ void QarStreamingPanel::putExposureBack(
       }
     }
   }
-  // A tool that was hidden in AR stays hidden: the QarOS panel is hidden again as soon as it is
-  // pointed at the new page, the way the RViz config restores it.
-  if (was_hidden) {
-    if (const ExposedEntity * made = exposures_.find(kind, name)) {
-      if (ArToolPanel * tool = findArTool(made->panel_id)) {
-        tool->restore_hidden = true;
-      }
-    }
-  }
   refreshExposureList();
   ar_control_dirty_ = true;
 }
@@ -10239,12 +11236,22 @@ void QarStreamingPanel::onToggleExposureWritable()
   if (row == nullptr || row->entity.kind != RosEntityKind::Topic) {
     return;
   }
-  if (writableToggleNeedsHiding()) {
-    return;  // the button is grey; this keeps any other caller from closing the panel
-  }
   const bool writable = !row->writable;
   const RosEntityKind kind = row->entity.kind;
   const std::string name = row->entity.name;
+  if (writable) {
+    // The button may be stale: the rule of the type is asked again before the tool is made again.
+    const WriteRule rule = topic_write_rule(row->entity.type_name);
+    if (!rule.may_write) {
+      setLastError(
+        QString("AR tool: %1 cannot publish: %2").arg(
+          QString::fromStdString(name), QString::fromStdString(rule.reason)));
+      appendLog(QString("AR TOOL: %1 cannot publish: %2").arg(
+        QString::fromStdString(name), QString::fromStdString(rule.reason)));
+      refreshExposureWritableButton();
+      return;
+    }
+  }
   // The AR list keeps the selection by key, and the remade tool has another panel id.
   const QString old_key = QString("tool:") + QString::fromStdString(row->panel_id);
   const bool list_selected = ar_panel_list_ != nullptr && ar_panel_list_->selected_key() == old_key;
@@ -10256,6 +11263,14 @@ void QarStreamingPanel::onToggleExposureWritable()
     appendLog(QString("AR TOOL: could not make %1 %2 - %3")
       .arg(QString::fromStdString(name),
         writable ? QStringLiteral("writable") : QStringLiteral("read-only"), error));
+  } else if (const ExposedEntity * remade = exposures_.find(kind, name);
+    writable && remade != nullptr && !remade->writable)
+  {
+    // The gate of exposeEntity() decided against the flag: say so instead of reporting success.
+    const QString message = QString("%1 cannot publish: it is not a keyboard-free command type")
+      .arg(QString::fromStdString(name));
+    setLastError("AR tool: " + message);
+    appendLog("AR TOOL: " + message);
   }
   // The remade tool has another panel id: the selection follows the entity.
   if (const ExposedEntity * made = exposures_.find(kind, name);
@@ -10296,95 +11311,28 @@ void QarStreamingPanel::onReopenExposure()
   if (tool == nullptr) {
     return;
   }
-  reopenArTool(*tool, *row);
+  reopenArTool(*tool);
 }
 
-void QarStreamingPanel::reopenArTool(ArToolPanel & tool, ExposedEntity & row)
+void QarStreamingPanel::reopenArTool(ArToolPanel & tool)
 {
-  // The page and its token are untouched in both ways: only the QarOS panel is shown again or
-  // made again, and that happens on the next render tick like every other QarOS call.
-  if (arVisibilityHides() && tool.ar_panel) {
-    tool.pending_show = true;
-    tool.pending_hide = false;
-    appendLog(QString("AR TOOL: %1 will be shown again on the next tick.")
-      .arg(QString::fromStdString(row.entity.name)));
+  // The tab is shown again (a hidden tab comes back as the active tab) or made the active tab, and
+  // the Topics panel is shown. The page and its token are untouched, and no QarOS call is made
+  // here: the tick that follows shows the panel.
+  const TopicsTab * tab = topicsTabOf(tool);
+  if (tab == nullptr) {
     return;
   }
-  if (tool.ar_panel) {
-    tool.ar_panel->close();
-    tool.ar_panel.reset();
+  const std::string content_id = tab->content_id;
+  if (tab->hidden) {
+    topics_.state.set_hidden(content_id, false);
+  } else if (tab->ring_slot < 0) {
+    topics_.state.set_active(content_id);
   }
-  tool.pending_show = false;
-  tool.pending_hide = false;
-  tool.ar_hidden = false;
-  tool.ar_panel_pending = true;
-  tool.pending_logged = false;
-  row.ar_panel_open = false;
+  wantTopicsPanel(true);
+  appendLog(QString("AR TOOL: %1 is shown in the Topics panel.")
+    .arg(QString::fromStdString(tool.entity.name)));
   refreshExposureList();
-  appendLog(QString("AR TOOL: %1 will be re-opened on the next tick.")
-    .arg(QString::fromStdString(row.entity.name)));
-}
-
-void QarStreamingPanel::showArToolAgain(ArToolPanel & tool)
-{
-  tool.pending_show = false;
-  tool.pending_hide = false;
-  if (!tool.ar_panel) {
-    return;  // no QarOS panel yet: the pending open on this tick makes one
-  }
-  ExposedEntity * row = exposures_.find_by_panel_id(tool.panel_id);
-  const QString name = "tool:" + QString::fromStdString(tool.entity.name);
-  ar_control_dirty_ = true;
-  if (tool.ar_panel->set_state(QAR_GUI_PANEL_STATE_VISIBLE)) {
-    tool.ar_hidden = false;
-    appendLog(QString("AR VISIBILITY: '%1' shown again in AR (no new QarOS panel)").arg(name));
-    // The size box next to "Re-open in AR" applies here too, as it does to a new panel.
-    if (ar_panel_scale_spin_ != nullptr && web_panel_server_ && tool.session) {
-      qar_web_panels::UrlPanelSizing sizing = urlPanelSizing();
-      sizing.scale = ar_panel_scale_spin_->value();
-      qar_web_panels::use_design_viewport(sizing);
-      const qar_web_panels::UrlPanelSizeResult sized = qar_web_panels::size_url_panel_for(
-        tool.session->model(), web_panel_server_->config().render.theme, sizing);
-      if ((std::abs(sized.size.width_meters - tool.placement.size.width_meters) > 0.005f ||
-        std::abs(sized.size.height_meters - tool.placement.size.height_meters) > 0.005f) &&
-        urlPanelResizeAllowed(
-          tool.resize_guard,
-          QString("AR TOOL: '%1'").arg(QString::fromStdString(tool.entity.name)),
-          tool.placement.size, sized.size))
-      {
-        placeArToolPanel(tool, sized.size);
-      }
-    }
-    if (row != nullptr) {
-      row->ar_panel_open = true;
-      row->last_error.clear();
-    }
-    refreshExposureList();
-    return;
-  }
-  reportArToolShowRefused(tool, QString::fromStdString(tool.ar_panel->last_error()));
-}
-
-void QarStreamingPanel::hideArTool(ArToolPanel & tool)
-{
-  tool.pending_hide = false;
-  if (!tool.ar_panel || tool.ar_hidden) {
-    return;  // nothing to hide, or hidden already
-  }
-  ExposedEntity * row = exposures_.find_by_panel_id(tool.panel_id);
-  const QString name = "tool:" + QString::fromStdString(tool.entity.name);
-  ar_control_dirty_ = true;
-  if (tool.ar_panel->set_state(QAR_GUI_PANEL_STATE_HIDDEN)) {
-    tool.ar_hidden = true;
-    appendLog(
-      QString("AR VISIBILITY: '%1' hidden in AR; its QarOS panel is kept").arg(name));
-    if (row != nullptr) {
-      row->last_error.clear();
-    }
-    refreshExposureList();
-    return;
-  }
-  reportArToolHideRefused(tool, QString::fromStdString(tool.ar_panel->last_error()));
 }
 
 void QarStreamingPanel::onCopyExposureUrl()
@@ -10397,152 +11345,6 @@ void QarStreamingPanel::onCopyExposureUrl()
     clipboard->setText(QString::fromStdString(row->page_url));
   }
   appendLog(QString("AR TOOL: copied %1").arg(QString::fromStdString(row->page_url)));
-}
-
-QString QarStreamingPanel::openArPanelFor(ArToolPanel & tool)
-{
-  if (!sessionReadyForPanels()) {
-    return "QarOS session is not running — connect to QarOS first (live mode)";
-  }
-  ensureUrlPanelFactory();
-  ExposedEntity * row = exposures_.find_by_panel_id(tool.panel_id);
-  if (row == nullptr || row->page_url.empty()) {
-    return "the panel has no URL yet";
-  }
-  if (!tool.session || !web_panel_server_) {
-    // The page is what is measured, so there is nothing to size against.
-    return "the panel has no served session yet";
-  }
-
-  qar_ar_core::UrlPanelDesc desc;
-  desc.url = row->page_url;
-  desc.display_name = tool.entity.name;
-  desc.common_name = panelCommonName("tool:" + parkedToolKey(tool.entity.kind, tool.entity.name));
-  // No call asks QarOS where the operator is: the viewer's pose comes only with a render
-  // sender's frame information (qar_ogre_adapter docs/QAROS_INTEGRATION_NOTES.md,
-  // "Known SDK limitations"), so a fixed placement is the best available choice; each
-  // tool steps sideways so several do not stack on top of one another.
-  std::size_t slot = 0;
-  for (const auto & other : ar_tools_) {
-    if (other.get() == &tool) {
-      break;
-    }
-    ++slot;
-  }
-  desc.placement.pose.position = fixedPanelPosition(-0.7f * static_cast<float>(slot), -1.2f);
-  desc.placement.pose.orientation = QarQuaternion{0.0f, 0.0f, 0.0f, 1.0f};
-
-  // Size from the PAGE, not from a guess. qar_ui_model::fit_page_to_viewport and measure_page
-  // walk the generated widget tree with the AR theme's own numbers for the design viewport;
-  // url_panel_sizing turns the result into metres at the same arc-minutes of text a QWidget
-  // panel gets (see its file comment). A fixed landscape size would show only the top half of a
-  // generated form, which is portrait.
-  qar_web_panels::UrlPanelSizing sizing = urlPanelSizing();
-  if (ar_panel_scale_spin_ != nullptr) {
-    sizing.scale = ar_panel_scale_spin_->value();
-  }
-  // The design viewport, not a viewport that a page reported: the size must not depend on a
-  // value that the panel's own size produces. See the "DESIGN viewport" section of
-  // url_panel_sizing.hpp.
-  qar_web_panels::use_design_viewport(sizing);
-  const qar_web_panels::UrlPanelSizeResult sized = qar_web_panels::size_url_panel_for(
-    tool.session->model(), web_panel_server_->config().render.theme, sizing);
-  desc.placement.size = sized.size;
-  // The lower edge stays above the RViz ground. The pose of the slot is kept, so that a resize
-  // can lift it again for the new height.
-  tool.nominal_pose = desc.placement.pose;
-  const GroundedPose grounded = liftAboveGround(tool.nominal_pose, sized.size.height_meters);
-  desc.placement.pose = grounded.pose;
-  const QString tool_label = QString("tool:%1").arg(QString::fromStdString(tool.entity.name));
-
-  // A QarOS panel that an earlier exposure of this entity left parked is taken over instead of
-  // making a new one.
-  switch (takeOverParkedToolPanel(tool, *row, desc.placement, QString::fromStdString(sized.note))) {
-    case ParkedToolPanelTakeOver::Done:
-      logGroundRaise(tool_label, grounded);
-      return QString();
-    case ParkedToolPanelTakeOver::Refused:
-      return QString::fromStdString(row->last_error);
-    case ParkedToolPanelTakeOver::NoPanel:
-      break;
-  }
-
-  std::shared_ptr<qar_ar_core::IQarUrlPanelAdapter> adapter =
-    url_panel_factory_->create_url_panel(desc);
-  if (!adapter) {
-    row->last_error = url_panel_factory_->last_error();
-    tool.open_retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    return QString::fromStdString(row->last_error);
-  }
-  tool.ar_panel = std::move(adapter);
-  tool.placement = desc.placement;
-  tool.ar_hidden = false;
-  tool.ar_panel_pending = false;
-  tool.pending_logged = false;
-  row->ar_panel_open = true;
-  row->last_error.clear();
-  refreshExposureList();
-  appendLog(QString("AR TOOL: opened %1 in AR at %2 — %3.")
-    .arg(QString::fromStdString(tool.entity.name), QString::fromStdString(row->page_url),
-      QString::fromStdString(sized.note)));
-  logGroundRaise(tool_label, grounded);
-  return QString();
-}
-
-QarStreamingPanel::ParkedToolPanelTakeOver QarStreamingPanel::takeOverParkedToolPanel(
-  ArToolPanel & tool, ExposedEntity & row, const qar_ar_core::UrlPanelPlacement & placement,
-  const QString & size_note)
-{
-  const auto parked = parked_tool_panels_.find(parkedToolKey(tool.entity.kind, tool.entity.name));
-  if (parked == parked_tool_panels_.end()) {
-    return ParkedToolPanelTakeOver::NoPanel;
-  }
-  // A hide that the retirement left for the tick comes before the show below, so QarOS sees them
-  // in that order and the retire line is logged. (The tool tick hides the parked panels before
-  // it opens any tool, so this only runs for a caller outside the tick.)
-  if (parked->second.pending_hide) {
-    carryOutParkedHide(parked->second);
-  }
-  // Pointed at the new page, sized and shown (or kept hidden, for a tool that was hidden in AR).
-  // If QarOS refuses a step the panel stays parked, nothing is closed or made, and the attempt is
-  // repeated later.
-  const std::shared_ptr<qar_ar_core::IQarUrlPanelAdapter> adapter = parked->second.adapter;
-  const bool stay_hidden = tool.restore_hidden;
-  std::string step;
-  if (!adapter->navigate(row.page_url)) {
-    step = "navigate";
-  } else if (!adapter->set_placement(placement)) {
-    step = "set_placement";
-  } else if (!adapter->set_state(
-      stay_hidden ? QAR_GUI_PANEL_STATE_HIDDEN : QAR_GUI_PANEL_STATE_VISIBLE))
-  {
-    step = stay_hidden ? "set_state(HIDDEN)" : "set_state(VISIBLE)";
-  }
-  if (!step.empty()) {
-    row.last_error = "could not take over the parked QarOS panel (" + step + "): " +
-      adapter->last_error();
-    tool.open_retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    refreshExposureList();
-    return ParkedToolPanelTakeOver::Refused;
-  }
-  tool.ar_panel = adapter;
-  parked_tool_panels_.erase(parked);
-  tool.placement = placement;
-  tool.ar_hidden = stay_hidden;
-  tool.restore_hidden = false;
-  tool.ar_panel_pending = false;
-  tool.pending_logged = false;
-  row.ar_panel_open = true;
-  row.last_error.clear();
-  refreshExposureList();
-  ar_control_dirty_ = true;
-  const QString name = QString::fromStdString(tool.entity.name);
-  appendLog(QString("AR TOOL: %1 reuses its parked QarOS panel (no new QarOS panel).").arg(name));
-  if (stay_hidden) {
-    appendLog(QString("AR TOOL: %1 stays hidden in AR, as it was.").arg(name));
-  }
-  appendLog(QString("AR TOOL: %1 - %2.").arg(name, size_note));
-  return ParkedToolPanelTakeOver::Done;
 }
 
 void QarStreamingPanel::ensureUrlPanelFactory()
@@ -10584,7 +11386,8 @@ void QarStreamingPanel::pushArToolData(
       // The router's document is what a later publish stages against, so both
       // copies move together.
       tool.router->set_document_value(ar_doc::kMessage, value);
-      tool.session->set_value(ar_doc::kMessage, value);
+      tool.last_data_at = now;
+      setToolValue(tool, ar_doc::kMessage, value);
     }
     return;
   }
@@ -10592,50 +11395,43 @@ void QarStreamingPanel::pushArToolData(
   if (tool.entity.kind == RosEntityKind::Action && tool.goal) {
     qar_ui_model::UiValue feedback;
     if (tool.goal->take_feedback(feedback)) {
-      tool.session->set_value(ar_doc::kFeedback, feedback);
+      setToolValue(tool, ar_doc::kFeedback, feedback);
     }
     // +1 so "never published" (0) is distinguishable from GoalStatus::Unknown.
     const auto status = static_cast<std::uint64_t>(tool.goal->status()) + 1;
     if (status != tool.last_status_published) {
       tool.last_status_published = status;
-      tool.session->set_value(
-        ar_doc::kStatus,
+      setToolValue(
+        tool, ar_doc::kStatus,
         qar_ui_model::UiValue(std::string(qar_ros_ui::to_string(tool.goal->status()))));
     }
     if (!tool.result_published && tool.goal->finished()) {
       qar_ui_model::UiValue result;
       if (tool.goal->result(result)) {
-        tool.session->set_value(ar_doc::kResult, result);
+        setToolValue(tool, ar_doc::kResult, result);
       }
       tool.result_published = true;
     }
   }
 }
 
-void QarStreamingPanel::noteArToolClosedInAr(ArToolPanel & tool)
+void QarStreamingPanel::setToolValue(
+  ArToolPanel & tool, const std::string & path, const qar_ui_model::UiValue & value)
 {
-  // The flag is one atomic that the runtime's thread writes: no QarOS call here. Without a panel
-  // there is nothing to report, and the change of the panel itself refreshes the list.
-  const bool closed = tool.ar_panel && tool.ar_panel->closed_in_ar();
-  if (closed == tool.ar_closed_seen) {
-    return;
+  if (tool.session) {
+    tool.session->set_value(path, value);
   }
-  tool.ar_closed_seen = closed;
-  if (!tool.ar_panel) {
-    return;
+  // The composed page shows the content of its active tab only: the other contents keep their
+  // last values and get the whole document when their tab is switched to.
+  if (!tool.content_id.empty() && topics_.state.active() == tool.content_id &&
+    !topicsFramesMode())
+  {
+    publishTopics({qar_ui_model::PatchEntry{prefix_path(tool.content_id, path), value}});
   }
-  const QString name = QString::fromStdString(tool.entity.name);
-  appendLog(closed ? QString("AR TOOL: %1 was closed in AR").arg(name)
-    : QString("AR TOOL: %1 is shown in AR again").arg(name));
-  updateArPanelList();
-  ar_control_dirty_ = true;
 }
 
 void QarStreamingPanel::tickArToolPanels()
 {
-  // First, and whether or not a tool is left: the panels that retirements parked since the last
-  // tick are hidden here, ahead of any tool that takes one of them over.
-  hideParkedToolPanels();
   if (ar_tools_.empty()) {
     return;
   }
@@ -10661,34 +11457,6 @@ void QarStreamingPanel::tickArToolPanels()
   }
 
   for (auto & tool : ar_tools_) {
-    drainArToolResults(*tool);
-    noteArToolClosedInAr(*tool);
-    if (tool->pending_hide) {
-      hideArTool(*tool);
-    }
-    if (tool->pending_show) {
-      // Ahead of the open below: when QarOS cannot show the panel again and closing is the way
-      // of the switch, it is closed here and made again by that very open.
-      showArToolAgain(*tool);
-    }
-    if (tool->ar_panel_pending && now >= tool->open_retry_at) {
-      const QString error = openArPanelFor(*tool);
-      if (!error.isEmpty() && !tool->pending_logged) {
-        // Once per tool, not once per tick: "no session yet" is the normal state
-        // until the operator connects to QarOS.
-        tool->pending_logged = true;
-        appendLog(QString("AR TOOL: %1 is served but not in AR yet — %2")
-          .arg(QString::fromStdString(tool->entity.name), error));
-      }
-    }
-    if (tool->restore_hidden && tool->ar_panel && !tool->ar_panel_pending) {
-      // The RViz config says the tool was hidden in AR: its QarOS panel is hidden as soon as it
-      // exists; nothing is closed.
-      tool->restore_hidden = false;
-      appendLog(QString("AR TOOL: %1 is hidden in AR, as the RViz config says")
-        .arg(QString::fromStdString(tool->entity.name)));
-      hideArTool(*tool);
-    }
     pushArToolData(*tool, now);
   }
 }
@@ -10702,9 +11470,18 @@ void QarStreamingPanel::on_control(
     onArControlEvent(session, event);
     return;
   }
+  if (session.panel_id() == ar_topics::kPanelId || session.panel_id() == kTfPopOutPanelId) {
+    onTopicsEvent(session, event);
+    return;
+  }
   ArToolPanel * tool = findArTool(session.panel_id());
   if (tool == nullptr) {
     session.ack(event, false, "this panel is no longer bound to a ROS entity");
+    return;
+  }
+  if (event.control.control == ar_topics::kIdBack) {
+    // The back bar of a popped-out topic is the host's, not the tool's: the router never sees it.
+    handlePopOutBack(tool->content_id, session, event);
     return;
   }
   const ControlRouting routing = tool->router->route(event.control);
@@ -10716,75 +11493,205 @@ void QarStreamingPanel::on_control(
         QString::fromStdString(routing.error)));
     return;
   }
-  executeControlIntent(*tool, routing.intent, event);
+  executeControlIntent(*tool, routing.intent, event, session);
+}
+
+bool QarStreamingPanel::refuseUnwritable(
+  const ArToolPanel & tool, const qar_web_panels::PanelControlEvent & event,
+  qar_web_panels::PanelSession & origin)
+{
+  if (tool.may_act) {
+    return false;
+  }
+  const std::string name = tool.entity.name;
+  origin.ack(event, false, name + " is read-only");
+  appendLog(QString("AR CONTROL: refused an outgoing call on %1 - it is read-only")
+    .arg(QString::fromStdString(name)));
+  return true;
 }
 
 void QarStreamingPanel::executeControlIntent(
   ArToolPanel & tool, const ControlIntent & intent,
-  const qar_web_panels::PanelControlEvent & event)
+  const qar_web_panels::PanelControlEvent & event, qar_web_panels::PanelSession & origin)
 {
   // Deferred callbacks capture the panel id, never a pointer into ar_tools_: a
   // service response or a goal event arrives later, by which time the tool may
-  // have been retired.
+  // have been retired. The page the event came from is found again by its token the same way
+  // (the tool's own page, or the composed page of the Topics panel), and a page that is gone
+  // gets no answer.
   const std::string panel_id = tool.panel_id;
+  const std::string origin_token = origin.token();
   const std::uint64_t client_id = event.client_id;
   const std::uint64_t event_seq = event.seq;
+  const auto answer_origin = [this, origin_token, client_id, event_seq](
+    bool ok, const std::string & text) {
+      if (!web_panel_server_) {
+        return;
+      }
+      if (const auto page = web_panel_server_->find_panel(origin_token)) {
+        page->ack(client_id, event_seq, ok, text);
+      }
+    };
 
   switch (intent.kind) {
     case RosActionKind::SetField:
       // The page applied it optimistically; echoing it makes every OTHER viewer
       // of this panel see the edit at once, which the protocol leaves to the host.
-      tool.session->set_value(intent.document_path, intent.value);
-      tool.session->ack(event, true, "staged");
+      if (std::find(
+          tool.frame_bindings.begin(), tool.frame_bindings.end(), intent.document_path) !=
+        tool.frame_bindings.end())
+      {
+        tool.frame_chosen = true;  // a frame the person picked is never replaced by a default
+      }
+      if (intent.document_path == std::string(ar_doc::kOptions) + "." + ar_doc::kAutoSend &&
+        intent.value.is_bool())
+      {
+        setToolAutoSend(tool, intent.value.as_bool());
+      }
+      setToolValue(tool, intent.document_path, intent.value);
+      origin.ack(event, true, "staged");
       return;
 
     case RosActionKind::PublishTopic: {
-      if (!tool.publisher) {
-        qar_ros_ui::TopicPublisherOptions options;
-        const qar_ros_ui::Result advertised = topic_bridge_->advertise(
-          tool.entity.name, tool.entity.type_name, options, tool.publisher);
-        if (!advertised.ok()) {
-          tool.session->ack(event, false, advertised.message);
-          return;
-        }
+      if (refuseUnwritable(tool, event, origin)) {
+        return;
       }
-      const qar_ros_ui::Result published = tool.publisher->publish(intent.payload);
-      tool.session->ack(
+      const std::string advertise_error = ensureToolPublisher(tool);
+      if (!advertise_error.empty()) {
+        origin.ack(event, false, advertise_error);
+        return;
+      }
+      // The stamp and an empty frame are the plugin's: a page has no clock and no keyboard.
+      qar_ui_model::UiValue payload = intent.payload;
+      prepareOutgoing(tool, payload);
+      const qar_ros_ui::Result published = tool.publisher->publish(payload);
+      origin.ack(
         event, published.ok(), published.ok() ? "published" : published.message);
+      QString outcome = published.ok() ? QString("ok") : QString::fromStdString(published.message);
+      if (published.ok() && tool.velocity_command) {
+        // Every message of AR on a velocity topic is noted, zero or not: the guard sends the zero
+        // of a page leave when the last one was not zero. A publish replaces a running jog.
+        outcome += QString(" - %1").arg(
+          QString::fromStdString(velocity_summary(payload, tool.velocity_prefix)));
+        JogFacts jog_facts;
+        if (tool.jog.cancel(std::chrono::steady_clock::now(), &jog_facts)) {
+          appendLog(QString("AR VELOCITY: %1 jog %2 replaced by a publish after %3 s (%4 messages)")
+            .arg(QString::fromStdString(tool.entity.name),
+              QString::fromStdString(jog_facts.direction),
+              QString::number(jog_facts.elapsed.count() / 1000.0, 'f', 1))
+            .arg(jog_facts.messages));
+        }
+        disarmJogDeadline(tool);  // the publish is the command now; no zero of a jog follows it
+        noteVelocitySent(tool, payload, origin_token, client_id);
+      }
       appendLog(QString("AR CONTROL: publish to %1 %2")
-        .arg(QString::fromStdString(tool.entity.name),
-          published.ok() ? QString("ok") : QString::fromStdString(published.message)));
+        .arg(QString::fromStdString(tool.entity.name), outcome));
+      return;
+    }
+
+    case RosActionKind::JogTopic: {
+      if (refuseUnwritable(tool, event, origin)) {
+        return;
+      }
+      if (!tool.velocity_command || tool.jog_table.empty() || !tool.outgoing_description) {
+        origin.ack(event, false, tool.entity.name + " has no jog pad");
+        return;
+      }
+      const std::string direction = intent.value.is_string() ? intent.value.as_string() : "";
+      const qar_ui_model::UiValue & document = tool.router->document();
+      const qar_ui_model::UiValue * options = document.find(ar_doc::kOptions);
+      const qar_ui_model::UiValue * speed_word =
+        options != nullptr ? options->find(ar_doc::kJogSpeed) : nullptr;
+      const JogSpeed * row = tool.jog_table.find_or_default(
+        speed_word != nullptr && speed_word->is_string() ? speed_word->as_string() : "");
+      if (row == nullptr) {
+        origin.ack(event, false, "the jog pad has no speed");
+        return;
+      }
+      qar_ui_model::UiValue payload;
+      std::string jog_error;
+      if (!jog_command(
+          *tool.outgoing_description, tool.jog_table.prefix, direction,
+          JogSpeeds{row->forward, row->strafe, row->turn}, document.find(ar_doc::kDraft), payload,
+          jog_error))
+      {
+        origin.ack(event, false, jog_error);
+        appendLog(QString("AR VELOCITY: %1 jog refused - %2")
+          .arg(QString::fromStdString(tool.entity.name), QString::fromStdString(jog_error)));
+        return;
+      }
+      const std::string advertise_error = ensureToolPublisher(tool);
+      if (!advertise_error.empty()) {
+        origin.ack(event, false, advertise_error);
+        return;
+      }
+      prepareOutgoing(tool, payload);
+      const qar_ros_ui::Result published = tool.publisher->publish(payload);
+      origin.ack(event, published.ok(), published.ok() ? "jog " + direction : published.message);
+      if (!published.ok()) {
+        appendLog(QString("AR VELOCITY: %1 jog %2 could not send (%3)")
+          .arg(QString::fromStdString(tool.entity.name), QString::fromStdString(direction),
+            QString::fromStdString(published.message)));
+        return;
+      }
+      noteVelocitySent(tool, payload, origin_token, client_id);
+      tool.jog_payload = payload;
+      const JogStart started = tool.jog.start(direction, std::chrono::steady_clock::now());
+      // The worker thread sends the zero 0.5 s after the planned end if this thread has not.
+      armJogDeadline(tool, started != JogStart::Extended);
+      if (started != JogStart::Extended) {
+        // One line per start or change of direction; a repeated tap or a re-send adds none.
+        const bool turning = direction == ar_jog::kTurnLeft || direction == ar_jog::kTurnRight;
+        const bool strafing = direction == ar_jog::kStrafeLeft || direction == ar_jog::kStrafeRight;
+        const bool curving = direction == ar_jog::kCurveLeft || direction == ar_jog::kCurveRight;
+        QString speed = QString("%1 %2")
+          .arg(QString::number(turning ? row->turn : strafing ? row->strafe : row->forward, 'f', 2),
+            turning ? QStringLiteral("rad/s") : QStringLiteral("m/s"));
+        if (curving) {
+          speed += QString(", turn %1 rad/s").arg(QString::number(row->turn / 2.0, 'f', 2));
+        }
+        appendLog(QString("AR VELOCITY: %1 jog %2 at %3 (%4)")
+          .arg(QString::fromStdString(tool.entity.name), QString::fromStdString(direction),
+            QString::fromStdString(row->name), speed));
+      }
       return;
     }
 
     case RosActionKind::CallService: {
+      if (refuseUnwritable(tool, event, origin)) {
+        return;
+      }
       qar_ros_ui::ServiceCallOptions options;
+      qar_ui_model::UiValue request = intent.payload;
+      prepareOutgoing(tool, request);
       const qar_ros_ui::Result queued = service_bridge_->call(
-        tool.entity.name, tool.entity.type_name, intent.payload, options,
-        [this, panel_id, client_id, event_seq](const qar_ros_ui::ServiceCallOutcome & outcome) {
+        tool.entity.name, tool.entity.type_name, request, options,
+        [this, panel_id, answer_origin](const qar_ros_ui::ServiceCallOutcome & outcome) {
           ArToolPanel * live = findArTool(panel_id);
           if (live == nullptr || !live->session) {
             return;  // the tool was retired while the call was in flight
           }
           if (outcome.ok()) {
             live->router->set_document_value(ar_doc::kResponse, outcome.response);
-            live->session->set_value(ar_doc::kResponse, outcome.response);
+            setToolValue(*live, ar_doc::kResponse, outcome.response);
           }
-          live->session->ack(
-            client_id, event_seq, outcome.ok(),
-            outcome.ok() ? std::string("responded") : outcome.status.message);
+          answer_origin(
+            outcome.ok(), outcome.ok() ? std::string("responded") : outcome.status.message);
         });
       if (!queued.ok()) {
-        tool.session->ack(event, false, queued.message);
+        origin.ack(event, false, queued.message);
       }
       // Otherwise the ack is the callback's job: nothing here waits.
       return;
     }
 
     case RosActionKind::SendGoal: {
+      if (refuseUnwritable(tool, event, origin)) {
+        return;
+      }
       qar_ros_ui::ActionGoalOptions options;
       options.on_event =
-        [this, panel_id, client_id, event_seq](
+        [this, panel_id, answer_origin](
         const std::shared_ptr<qar_ros_ui::ActionGoalHandle> &,
         const qar_ros_ui::GoalEvent & goal_event) {
           ArToolPanel * live = findArTool(panel_id);
@@ -10793,13 +11700,13 @@ void QarStreamingPanel::executeControlIntent(
           }
           switch (goal_event.kind) {
             case qar_ros_ui::GoalEventKind::Accepted:
-              live->session->ack(client_id, event_seq, true, "goal accepted");
+              answer_origin(true, "goal accepted");
               break;
             case qar_ros_ui::GoalEventKind::Rejected:
-              live->session->ack(client_id, event_seq, false, "goal rejected");
+              answer_origin(false, "goal rejected");
               break;
             case qar_ros_ui::GoalEventKind::Error:
-              live->session->ack(client_id, event_seq, false, goal_event.error.message);
+              answer_origin(false, goal_event.error.message);
               break;
             default:
               break;  // feedback / status / result reach the page on the tick
@@ -10807,32 +11714,34 @@ void QarStreamingPanel::executeControlIntent(
         };
       tool.last_status_published = 0;
       tool.result_published = false;
+      qar_ui_model::UiValue goal = intent.payload;
+      prepareOutgoing(tool, goal);
       const qar_ros_ui::Result sent = action_bridge_->send_goal(
-        tool.entity.name, tool.entity.type_name, intent.payload, options, tool.goal);
+        tool.entity.name, tool.entity.type_name, goal, options, tool.goal);
       if (!sent.ok()) {
-        tool.session->ack(event, false, sent.message);
+        origin.ack(event, false, sent.message);
       }
       return;
     }
 
     case RosActionKind::CancelGoal: {
       if (!tool.goal) {
-        tool.session->ack(event, false, "no goal is in flight");
+        origin.ack(event, false, "no goal is in flight");
         return;
       }
       const qar_ros_ui::Result cancelled = action_bridge_->cancel(tool.goal);
-      tool.session->ack(
+      origin.ack(
         event, cancelled.ok(), cancelled.ok() ? std::string("cancel requested")
         : cancelled.message);
       return;
     }
 
     case RosActionKind::None:
-      tool.session->ack(event, false, "nothing to do");
+      origin.ack(event, false, "nothing to do");
       return;
 
     case RosActionKind::OpenVideoPanel:
-      openVideoPanel(tool, event);
+      openVideoPanel(tool, event, origin);
       return;
   }
 }
@@ -10883,7 +11792,8 @@ std::shared_ptr<RosImageFrameSource> QarStreamingPanel::acquireFrameSource(
 }
 
 void QarStreamingPanel::openVideoPanel(
-  ArToolPanel & tool, const qar_web_panels::PanelControlEvent & event)
+  ArToolPanel & tool, const qar_web_panels::PanelControlEvent & event,
+  qar_web_panels::PanelSession & origin)
 {
   if (!ros_node_ && getDisplayContext() != nullptr) {
     auto ros_abstraction = getDisplayContext()->getRosNodeAbstraction().lock();
@@ -10892,12 +11802,12 @@ void QarStreamingPanel::openVideoPanel(
     }
   }
   if (!ros_node_) {
-    tool.session->ack(event, false, "no ROS node available");
+    origin.ack(event, false, "no ROS node available");
     return;
   }
   const QString manager_error = ensurePanelManager();
   if (!manager_error.isEmpty()) {
-    tool.session->ack(event, false, manager_error.toStdString());
+    origin.ack(event, false, manager_error.toStdString());
     return;
   }
 
@@ -10908,19 +11818,19 @@ void QarStreamingPanel::openVideoPanel(
     // The window and its ROS source were kept with the parked panel (tickVideoPanels()): the
     // panel is shown again on them, with the QarOS panel and the sender it already has.
     if (streamPanelByKey(QString::fromStdString(key))) {
-      tool.session->ack(event, true, "video panel shown again");
+      origin.ack(event, true, "video panel shown again");
     } else {
-      tool.session->ack(event, false, last_error_text_.toStdString());
+      origin.ack(event, false, last_error_text_.toStdString());
     }
     return;
   }
   if (panel_manager_->has_panel(key) && !panel_manager_->is_tombstoned(key)) {
-    tool.session->ack(event, true, "video panel already open");
+    origin.ack(event, true, "video panel already open");
     return;
   }
   const auto waiting = video_panels_.find(key);
   if (waiting != video_panels_.end() && waiting->second.pending) {
-    tool.session->ack(event, true, "video panel opens when the video arrives");
+    origin.ack(event, true, "video panel opens when the video arrives");
     return;
   }
   // A tombstoned key cannot be revived onto its OLD widget: reviving means a
@@ -10932,7 +11842,9 @@ void QarStreamingPanel::openVideoPanel(
   const bool reviving = panel_manager_->is_tombstoned(key);
 
   std::vector<std::string> advertised_types;
+  const auto graph_read_began = std::chrono::steady_clock::now();
   const auto topic_types = ros_node_->get_topic_names_and_types();
+  noteGraphRead(graph_read_began, topic_types.size());
   const auto found_topic = topic_types.find(topic);
   if (found_topic != topic_types.end()) {
     advertised_types = found_topic->second;
@@ -10956,7 +11868,7 @@ void QarStreamingPanel::openVideoPanel(
   video_panels_[key] = std::move(entry);
 
   // The page's button is answered at once; the panel follows with the video.
-  tool.session->ack(event, true, "video panel opens when the video arrives");
+  origin.ack(event, true, "video panel opens when the video arrives");
 }
 
 QarStreamingPanel::VideoPanelStart QarStreamingPanel::startPendingVideoPanel(
@@ -11276,7 +12188,9 @@ void QarStreamingPanel::attachVideoRegions(const std::string & manager_key, QWid
     }
 
     std::vector<std::string> advertised_types;
+    const auto graph_read_began = std::chrono::steady_clock::now();
     const auto topic_types = ros_node_->get_topic_names_and_types();
+    noteGraphRead(graph_read_began, topic_types.size());
     const auto found_topic = topic_types.find(topic);
     if (found_topic != topic_types.end()) {
       advertised_types = found_topic->second;
@@ -11398,7 +12312,9 @@ void QarStreamingPanel::maintainVideoRegions()
         continue;  // try again next sweep
       }
       std::vector<std::string> advertised_types;
+      const auto graph_read_began = std::chrono::steady_clock::now();
       const auto topic_types = ros_node_->get_topic_names_and_types();
+      noteGraphRead(graph_read_began, topic_types.size());
       const auto found_topic = topic_types.find(current_topic);
       if (found_topic != topic_types.end()) {
         advertised_types = found_topic->second;
@@ -11720,7 +12636,7 @@ void QarStreamingPanel::refreshScenePlacement()
 void QarStreamingPanel::tickSpatialInteraction()
 {
   // The topics of the ROS graph for the pick topics: at most every five seconds, and only while a
-  // mode is armed.
+  // mode is armed or a pick tool's page is open.
   refreshPickGraphTopics(std::chrono::steady_clock::now(), false);
   // Hand whatever the runtime reported since the last tick to the same queue the
   // rest of the panel pushes into, so everything downstream sees one ordered
@@ -12113,12 +13029,62 @@ std::string pickModeName(SpatialMode mode)
   return mode == SpatialMode::Off ? std::string("off") : std::string(pick_mode_word(mode));
 }
 
+/// The modes of the tools with controls, in the order of ControlPanelSnapshot::pick_modes.
+constexpr ArPickMode kPageModes[] = {
+  ArPickMode::Point, ArPickMode::NavGoal, ArPickMode::InitialPose};
+
+/// The page's name of a controller mode; Off for Off and for the area mode that only the desktop
+/// arms.
+ArPickMode arPickModeOf(SpatialMode mode)
+{
+  switch (mode) {
+    case SpatialMode::Point:
+      return ArPickMode::Point;
+    case SpatialMode::NavGoal:
+      return ArPickMode::NavGoal;
+    case SpatialMode::InitialPose:
+      return ArPickMode::InitialPose;
+    case SpatialMode::Off:
+    case SpatialMode::Area:
+      break;
+  }
+  return ArPickMode::Off;
+}
+
+SpatialMode spatialModeOf(ArPickMode mode)
+{
+  switch (mode) {
+    case ArPickMode::Point:
+      return SpatialMode::Point;
+    case ArPickMode::NavGoal:
+      return SpatialMode::NavGoal;
+    case ArPickMode::InitialPose:
+      return SpatialMode::InitialPose;
+    case ArPickMode::Off:
+      break;
+  }
+  return SpatialMode::Off;
+}
+
+/// The name of the RViz tool of @p mode as the snapshot lists it, else RViz's own default name.
+std::string pickToolNameOf(const ControlPanelSnapshot & snapshot, ArPickMode mode)
+{
+  const std::string class_id = tool_class_for_pick_mode(mode);
+  for (const ControlPanelRvizToolEntry & tool : snapshot.rviz_tools) {
+    if (tool.class_id == class_id && !tool.name.empty()) {
+      return tool.name;
+    }
+  }
+  return mode == ArPickMode::Point ? "Publish Point"
+         : mode == ArPickMode::NavGoal ? "2D Goal Pose" : "2D Pose Estimate";
+}
+
 }  // namespace
 
 void QarStreamingPanel::refreshPickGraphTopics(
   std::chrono::steady_clock::time_point now, bool force)
 {
-  if (spatial_.mode() == SpatialMode::Off) {
+  if (spatial_.mode() == SpatialMode::Off && !pickToolPageOpen()) {
     return;
   }
   if (!force && pick_graph_last_.time_since_epoch().count() != 0 &&
@@ -12193,6 +13159,18 @@ void QarStreamingPanel::refreshPickGraphTopics(
   }
   ar_control_dirty_ = true;
   refreshSpatialUi();
+}
+
+bool QarStreamingPanel::pickToolPageOpen() const
+{
+  ArPickMode mode = ArPickMode::Off;
+  for (const ArControlInstance & instance : control_instances_) {
+    if (instance.session && pick_mode_for_tool(instance.page.view.open_tool, mode)) {
+      return true;
+    }
+  }
+  return ar_control_session_ &&
+         pick_mode_for_tool(ar_control_preview_.view.open_tool, mode);
 }
 
 std::vector<PickTopicOption> QarStreamingPanel::pickTopicOptionsFor(SpatialMode mode) const
@@ -12407,21 +13385,13 @@ QString QarStreamingPanel::ensureArControlPage()
   if (!error.isEmpty()) {
     return "panel server: " + error;
   }
+  std::string url;
   std::string add_error;
   std::shared_ptr<qar_web_panels::PanelSession> session =
-    web_panel_server_->add_panel(make_ar_control_page_model(), &add_error);
+    addControlSession("preview", url, add_error);
   if (!session) {
     return QString("panel server refused the page: %1").arg(QString::fromStdString(add_error));
   }
-  session->set_control_sink(this);
-  // Direct connections: the session lives on this thread, which is also the thread that may
-  // touch the QarOS panels. Both slots only record what they were told; the tick acts on it.
-  connect(
-    session.get(), &qar_web_panels::PanelSession::viewport_reported, this,
-    [this](const qar_web_panels::PanelViewportReport & report) {onArControlViewport(report);});
-  connect(
-    session.get(), &qar_web_panels::PanelSession::client_count_changed, this,
-    [this](std::size_t count) {onArControlViewers(count);});
 
   // How the instances are placed: one per peer, or one for everybody; and whether the yaw is
   // turned by half a turn for a panel that shows its back. Both are read when the page is made.
@@ -12438,8 +13408,9 @@ QString QarStreamingPanel::ensureArControlPage()
   control_policy_ = ControlPanelPlacementPolicy(20.0, per_peer);
 
   ar_control_session_ = session;
-  ar_control_state_ = ArControlPanelState();
-  ar_control_page_url_ = web_panel_server_->page_url(*session);
+  ar_control_preview_ = ArControlPage();
+  seedControlView(ar_control_preview_);
+  ar_control_page_url_ = url;
   ar_control_dirty_ = true;
   ar_control_snapshot_last_ = SteadyTime{};
   appendLog(
@@ -12499,6 +13470,2901 @@ void QarStreamingPanel::onArControlViewport(const qar_web_panels::PanelViewportR
     qar_web_panels::PanelViewportReport shown = report;
     shown.viewport.reason = printableText(report.viewport.reason);
     appendLog("AR CONTROL PANEL: " + QString::fromStdString(shown.describe()));
+  }
+}
+
+std::shared_ptr<qar_web_panels::PanelSession> QarStreamingPanel::addControlSession(
+  const std::string & key, std::string & url, std::string & error)
+{
+  std::shared_ptr<qar_web_panels::PanelSession> session =
+    web_panel_server_->add_panel(
+      make_ar_control_page_model(), &error, qar_ui_model::PageChrome::Overlay);
+  if (!session) {
+    return nullptr;
+  }
+  session->set_control_sink(this);
+  // Direct connections: the session lives on this thread, which is also the thread that may
+  // touch the QarOS panels. The slots only record what they were told; the tick acts on it.
+  connect(
+    session.get(), &qar_web_panels::PanelSession::viewport_reported, this,
+    [this](const qar_web_panels::PanelViewportReport & report) {onArControlViewport(report);});
+  connect(
+    session.get(), &qar_web_panels::PanelSession::client_count_changed, this,
+    [this](std::size_t) {onArControlViewers(controlViewerTotal());});
+  connect(
+    session.get(), &qar_web_panels::PanelSession::probe_reported, this,
+    [this, key](const qar_web_panels::PanelProbeReport & report) {onArControlProbe(key, report);});
+  url = web_panel_server_->page_url(*session);
+  return session;
+}
+
+bool QarStreamingPanel::ensureControlInstanceSession(ArControlInstance & instance)
+{
+  if (instance.session) {
+    return true;
+  }
+  if (!web_panel_server_ || !ar_control_session_) {
+    return false;
+  }
+  std::string url;
+  std::string error;
+  std::shared_ptr<qar_web_panels::PanelSession> session =
+    addControlSession(instance.key, url, error);
+  if (!session) {
+    instance.last_error = "panel server refused the page: " + error;
+    return false;
+  }
+  instance.session = std::move(session);
+  instance.page_url = url;
+  instance.page = ArControlPage();
+  seedControlView(instance.page);
+  appendLog(
+    QString("AR CONTROL PANEL: instance '%1' has a page of its own")
+    .arg(QString::fromStdString(instance.key)));
+  return true;
+}
+
+QarStreamingPanel::ArControlPage * QarStreamingPanel::controlPageOf(
+  const qar_web_panels::PanelSession & session, std::string * key)
+{
+  for (ArControlInstance & instance : control_instances_) {
+    if (instance.session.get() == &session) {
+      if (key != nullptr) {
+        *key = instance.key;
+      }
+      return &instance.page;
+    }
+  }
+  if (ar_control_session_.get() == &session) {
+    if (key != nullptr) {
+      *key = "preview";
+    }
+    return &ar_control_preview_;
+  }
+  return nullptr;
+}
+
+std::size_t QarStreamingPanel::controlViewerTotal() const
+{
+  std::size_t total = ar_control_session_ ? ar_control_session_->client_count() : 0;
+  for (const ArControlInstance & instance : control_instances_) {
+    total += instance.session ? instance.session->client_count() : 0;
+  }
+  return total;
+}
+
+void QarStreamingPanel::onArControlProbe(
+  const std::string & key, const qar_web_panels::PanelProbeReport & report)
+{
+  ArControlPage * page = nullptr;
+  if (key == "preview") {
+    page = &ar_control_preview_;
+  } else if (ArControlInstance * instance = findControlInstance(key)) {
+    page = &instance->page;
+  }
+  if (page == nullptr) {
+    return;
+  }
+  if (std::find(page->probed_clients.begin(), page->probed_clients.end(), report.client_id) !=
+    page->probed_clients.end())
+  {
+    return;  // one line for each browser, not for each report it repeats
+  }
+  page->probed_clients.push_back(report.client_id);
+  appendLog(
+    QString("AR BROWSER PROBE: %1 %2")
+    .arg(
+      QString::fromStdString(printableText(key, 60)),
+      QString::fromStdString(printableText(report.describe(), 300))));
+}
+
+ConnectionState QarStreamingPanel::controlConnectionState() const
+{
+  if (!live_stream_mode_) {
+    return qar_running_ ? ConnectionState::Preview : ConnectionState::Offline;
+  }
+  // The Hub is gone (the owner joins it again) or does not answer: nothing on the page can act.
+  if (connection_phase_ == ConnectionPhase::Lost ||
+    connection_phase_ == ConnectionPhase::Reconnecting)
+  {
+    return ConnectionState::HubLost;
+  }
+  if (connection_phase_ == ConnectionPhase::Loading ||
+    connection_phase_ == ConnectionPhase::WaitingForApproval)
+  {
+    return ConnectionState::Connecting;
+  }
+  if (live_connected_) {
+    return ConnectionState::Live;
+  }
+  return streamingPaused() ? ConnectionState::Paused : ConnectionState::Offline;
+}
+
+void QarStreamingPanel::fillRvizTools(ControlPanelSnapshot & snapshot)
+{
+  snapshot.rviz_tools.clear();
+  rviz_common::DisplayContext * const context = getDisplayContext();
+  rviz_common::ToolManager * const tools = context != nullptr ? context->getToolManager() : nullptr;
+  if (tools == nullptr) {
+    return;
+  }
+  // The class above is a partial declaration: before the two calls bind to the library's members,
+  // the object must be the class that the library defines. A different class name (an RViz whose
+  // tool list changed) gives an empty census and one log line, not a call on the wrong object.
+  if (std::strcmp(tools->metaObject()->className(), "rviz_common::ToolManager") != 0) {
+    if (!rviz_tool_census_refused_) {
+      rviz_tool_census_refused_ = true;
+      appendLog(
+        QString("AR TOOLS: the RViz tool list is a '%1', not an 'rviz_common::ToolManager'; the "
+          "tool census stays empty").arg(QString::fromLatin1(tools->metaObject()->className())));
+    }
+    return;
+  }
+  // RViz's own list, in the order of its tool bar: no ROS and no QarOS call, read on this thread.
+  const int count = tools->numTools();
+  for (int i = 0; i < count; ++i) {
+    rviz_common::Tool * const tool = tools->getTool(i);
+    if (tool == nullptr) {
+      continue;
+    }
+    ControlPanelRvizToolEntry entry;
+    entry.class_id = tool->getClassId().toStdString();
+    entry.name = tool->getName().toStdString();
+    if (entry.class_id.empty()) {
+      entry.class_id = "plugin:" + entry.name;
+    }
+    snapshot.rviz_tools.push_back(std::move(entry));
+  }
+}
+
+void QarStreamingPanel::refreshTopicCensus(SteadyTime now)
+{
+  bool wanted = topic_census_due_;
+  if (!wanted) {
+    bool shown = ar_control_preview_.view.tab == ControlTab::Topics;
+    for (const ArControlInstance & instance : control_instances_) {
+      shown = shown || instance.page.view.tab == ControlTab::Topics;
+    }
+    // The tabs of the Topics panel say when a topic has left the graph: the graph is read for
+    // them as well while the panel is on show.
+    shown = shown || (topics_.shown && topics_.state.count() > 0);
+    wanted = shown && (topic_census_at_.time_since_epoch().count() == 0 ||
+      std::chrono::duration<double>(now - topic_census_at_).count() >= 5.0);
+  }
+  if (!wanted) {
+    return;
+  }
+  topic_census_due_ = false;
+  topic_census_at_ = now;
+  const QString error = ensureRosBridges();
+  if (!error.isEmpty() || !graph_discovery_) {
+    if (!topic_census_failed_logged_) {
+      topic_census_failed_logged_ = true;
+      appendLog(
+        "AR CONTROL PANEL: the Topics tab cannot read the ROS graph - " +
+        (error.isEmpty() ? QStringLiteral("no graph discovery") : error));
+    }
+    return;
+  }
+  topic_census_failed_logged_ = false;
+  // refresh() never waits on discovery: it reports what the middleware knows at this moment.
+  const auto graph_read_began = std::chrono::steady_clock::now();
+  const qar_ros_ui::Result refreshed = graph_discovery_->refresh();
+  noteGraphRead(graph_read_began, graph_discovery_->current().topics.size());
+  if (!refreshed.ok()) {
+    appendLog(
+      QString("AR CONTROL PANEL: reading the ROS graph failed - %1")
+      .arg(QString::fromStdString(refreshed.message)));
+  }
+  topic_census_.clear();
+  for (const qar_ros_ui::GraphEntity & item : graph_discovery_->current().topics) {
+    ChooserTopicRow row;
+    row.name = item.name;
+    row.type = item.types.empty() ? std::string() : item.types.front();
+    topic_census_.push_back(std::move(row));
+  }
+  // A topic of a tab that nothing publishes or subscribes any more says so.
+  for (const std::string & content_id : topics_.state.composition()) {
+    const TopicsTab * tab = topics_.state.find(content_id);
+    if (tab == nullptr || tab->is_tf || tab->kind != "topic") {
+      continue;
+    }
+    const bool present = std::any_of(
+      topic_census_.begin(), topic_census_.end(),
+      [tab](const ChooserTopicRow & row) {return row.name == tab->name;});
+    topics_.state.set_in_graph(content_id, present);
+  }
+}
+
+void QarStreamingPanel::fillViewEntries(
+  ControlPanelSnapshot & snapshot, const ArControlPanelView & view)
+{
+  // The census of the graph and the tools that have a tab: a chosen topic that is missing from
+  // the graph stays on the list, marked as not in the graph. The tools are taken in the order of
+  // their tabs, which is the order of the flat list of the chosen topics.
+  std::vector<ChooserTopic> topics;
+  topics.reserve(topic_census_.size() + topics_.state.count());
+  for (const ChooserTopicRow & row : topic_census_) {
+    topics.push_back(make_chooser_topic(row.name, row.type, false, true));
+  }
+  const std::size_t in_graph = topics.size();
+  std::vector<ChooserTopic> chosen;
+  for (const std::string & content_id : topics_.state.composition()) {
+    const TopicsTab * tab = topics_.state.find(content_id);
+    if (tab == nullptr || tab->is_tf) {
+      continue;
+    }
+    if (tab->kind != "topic") {
+      // A service or an action is no topic of the graph census: it is listed as chosen only.
+      RosEntityKind other = RosEntityKind::Service;
+      ros_entity_kind_from_string(tab->kind, other);
+      chosen.push_back(make_chooser_topic(tab->name, tab->type, true, true, tab->writable, other));
+      continue;
+    }
+    const auto found = std::find_if(
+      topics.begin(), topics.begin() + static_cast<std::ptrdiff_t>(in_graph),
+      [tab](const ChooserTopic & topic) {return topic.name == tab->name;});
+    if (found != topics.begin() + static_cast<std::ptrdiff_t>(in_graph)) {
+      // The census row is a topic of the graph; the tab knows whether its view can publish.
+      found->chosen = true;
+      found->writable = tab->writable;
+      chosen.push_back(*found);
+      continue;
+    }
+    topics.push_back(make_chooser_topic(tab->name, tab->type, true, false, tab->writable));
+    chosen.push_back(topics.back());
+  }
+  snapshot.topics_in_graph = in_graph;
+  if (view.filter == TopicsFilter::Chosen && view.group_path.empty()) {
+    // The first level of the filter `Chosen` is the flat list of the chosen topics.
+    snapshot.topic_entries = chosen_entries(chosen);
+    snapshot.topic_heading = chosen.empty() ? std::string("No topics chosen yet") :
+      "Chosen (" + std::to_string(chosen.size()) + ")";
+    return;
+  }
+  snapshot.topic_entries =
+    chooser_entries(topics, view.filter, view.group_path, snapshot.topic_heading);
+}
+
+// ---------------------------------------------------------------------------
+// The Topics panel
+// ---------------------------------------------------------------------------
+//
+// The topics that were chosen are the tabs of ONE web panel. Its page is composed of the pages
+// of the tools (ar_topics_page.hpp): a change of the tabs needs another page, which the buffer of
+// ar_topics_buffer.hpp brings to the panel (a second panel taking turns, or a navigate in
+// place); a switch of the tab changes one value of the document and nothing else. Every QarOS
+// call is queued by the buffer for the thread that owns the session; nothing here waits.
+
+namespace
+{
+
+/// How long a topic may stay silent before its tab says so.
+constexpr std::chrono::seconds kTopicStaleAfter(5);
+/// The TF section is filled at this pace while its tab is on show, and its counters are logged at
+/// the second pace.
+constexpr std::chrono::milliseconds kTfPeriod(200);
+constexpr std::chrono::seconds kTfStatsPeriod(10);
+/// How long the Topics panel waits for the head of a person before it hangs at the fixed place.
+constexpr std::chrono::seconds kTopicsAnchorWait(25);
+/// How long the host waits for the pose of a panel to be read back before it goes on with the
+/// pose it set, and how long a pose that was read back stays the reference of a pop-out.
+constexpr std::chrono::milliseconds kPoseReadWait(500);
+constexpr std::chrono::seconds kPoseReadFresh(10);
+/// A press that comes within this time of the reads of an earlier press uses them (a burst).
+constexpr std::chrono::milliseconds kPoseReadReuse(1000);
+/// Ring panels whose pose a press reads back, besides the Topics panel: the newest pop-outs.
+constexpr std::size_t kPopOutPoseReadsMax = 2;
+/// The name on the back bar of a popped-out page is cut at the left to this many characters.
+constexpr std::size_t kPopOutNameChars = 30;
+
+/// The first name of a document path: "c3.message.x" -> "c3".
+std::string firstPathName(const std::string & path)
+{
+  const std::size_t end = path.find_first_of(".[");
+  return end == std::string::npos ? path : path.substr(0, end);
+}
+
+}  // namespace
+
+void QarStreamingPanel::readTopicsPolicy()
+{
+  // The default is one page with a frame for every topic (Frames); the browser of that page
+  // decides at its first probe whether it can load frames (fallBackFromFrames()).
+  WebPanelUpdate update = WebPanelUpdate::Frames;
+  bool from_environment = false;
+  const auto found = effective_settings_.find(settings_key::kArWebPanelUpdate);
+  if (found != effective_settings_.end()) {
+    from_environment = found->second.source == SettingSource::Environment;
+    if (!web_panel_update_from_string(found->second.value, update)) {
+      update = WebPanelUpdate::Frames;
+    }
+  }
+  QString note;
+  // The Topics panel is 1.5 times as tall as it is wide (the design viewport 500 x 750 CSS
+  // pixels); QAR_PANEL_TOPICS_TALL=off gives the square page.
+  const bool tall = environmentSwitch("QAR_PANEL_TOPICS_TALL", true, note);
+  if (!note.isEmpty()) {
+    appendLog("AR TOPICS: " + note);
+  }
+  // With inplace, a ring panel that exists is shown first and navigated while it is visible: the
+  // experiment of the risk that a navigate of a visible web panel crashes the QarOS browser.
+  note.clear();
+  const bool nav_visible = environmentSwitch("QAR_PANEL_RING_NAV_VISIBLE", false, note);
+  if (!note.isEmpty()) {
+    appendLog("AR POP-OUT: " + note);
+  }
+  topics_.policy_read = true;
+  if (topics_.buffer) {
+    // The panels of this session were made the way they were; a change waits for the next one.
+    appendLog("AR TOPICS: the page change of the running session is kept; a change of the setting "
+      "or of QAR_PANEL_WEB_UPDATE takes effect at the next connect");
+    return;
+  }
+  topics_.update = update;
+  topics_.tall = tall;
+  topics_.frames_fallback = false;
+  // The word in force and where it came from, in one fixed line that a check can read.
+  const SettingSource policy_source = found != effective_settings_.end() ?
+    found->second.source : SettingSource::Default;
+  appendLog(
+    QString("AR TOPICS: policy %1 (from %2)")
+    .arg(
+      QString::fromLatin1(to_string(update)),
+      policy_source == SettingSource::Environment ? QStringLiteral("env")
+      : policy_source == SettingSource::Saved ? QStringLiteral("setting")
+      : QStringLiteral("default")));
+  // The document of the frames page differs from the one of the composed page, and a page that
+  // was served for the other policy is not reused.
+  topics_.state.set_frames_enabled(update == WebPanelUpdate::Frames);
+  if (topics_.page_is_frames != (update == WebPanelUpdate::Frames)) {
+    topics_.composed = false;
+  }
+  topics_.ring_nav_visible = nav_visible && update == WebPanelUpdate::InPlace;
+  // The ring panels move as the setting "AR Motion" says (QAR_PANEL_MOTION decides when it is
+  // set); the stack of windows does not follow it.
+  topics_.ring_motion = setting_text(effective_settings_, settings_key::kArMotion) == "step"
+    ? RingMotion::Step : RingMotion::Animated;
+  appendLog(
+    QString("AR POP-OUT: the panels of the ring move %1 (%2), %3")
+    .arg(
+      topics_.ring_motion == RingMotion::Step ? QStringLiteral("in one step")
+      : QStringLiteral("in five steps"),
+      topics_.ring_motion == RingMotion::Step ? QStringLiteral("step") : QStringLiteral("animated"),
+      update != WebPanelUpdate::InPlace
+      ? QStringLiteral("a spare panel is made ahead and kept hidden")
+      : topics_.ring_nav_visible
+      ? QStringLiteral("a panel is made at the first pop-out and reused, navigated while visible "
+          "(QAR_PANEL_RING_NAV_VISIBLE=on)")
+      : QStringLiteral("a panel is made at the first pop-out and reused, navigated while hidden")));
+  appendLog(
+    QString("AR TOPICS: the page of the Topics panel changes %1 (%2), viewport %3")
+    .arg(
+      update == WebPanelUpdate::Frames
+      ? QStringLiteral("without a panel change: one page holds a frame for every topic (frames)")
+      : update == WebPanelUpdate::Buffer
+      ? QStringLiteral("by a second panel taking turns (buffer)")
+      : QStringLiteral("in place, by a navigate of the panel on show (inplace)"),
+      from_environment && found != effective_settings_.end()
+      ? QString::fromStdString(found->second.env_name)
+      : QStringLiteral("setting AR Web Panel Update"),
+      tall ? QStringLiteral("tall, 500 x 750 CSS px (QAR_PANEL_TOPICS_TALL=off gives the square "
+        "page)") : QStringLiteral("square (QAR_PANEL_TOPICS_TALL=off)")));
+}
+
+const TopicsTab * QarStreamingPanel::topicsTabOf(const ArToolPanel & tool) const
+{
+  return tool.content_id.empty() ? nullptr : topics_.state.find(tool.content_id);
+}
+
+QarStreamingPanel::ArToolPanel * QarStreamingPanel::findArToolByContent(
+  const std::string & content_id)
+{
+  if (content_id.empty()) {
+    return nullptr;
+  }
+  for (auto & tool : ar_tools_) {
+    if (tool->content_id == content_id) {
+      return tool.get();
+    }
+  }
+  return nullptr;
+}
+
+QarStreamingPanel::ArControlPage * QarStreamingPanel::controlPageByKey(const std::string & key)
+{
+  if (key == "preview") {
+    return &ar_control_preview_;
+  }
+  if (ArControlInstance * instance = findControlInstance(key)) {
+    return &instance->page;
+  }
+  return nullptr;
+}
+
+void QarStreamingPanel::answerArControlPage(const std::string & page_key, const std::string & text)
+{
+  appendLog(QString("AR CONTROL PANEL: %1").arg(QString::fromStdString(text)));
+  if (ArControlPage * page = controlPageByKey(page_key)) {
+    page->answer = text;
+    page->answer_until = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+  }
+  ar_control_dirty_ = true;
+}
+
+void QarStreamingPanel::refuseArControlPage(const std::string & page_key, const std::string & text)
+{
+  appendLog(QString("AR CONTROL PANEL: refused - %1").arg(QString::fromStdString(text)));
+  if (ArControlPage * page = controlPageByKey(page_key)) {
+    // The switch that was flipped springs back: the page gets its whole document again.
+    page->refusal = text;
+    page->refusal_until = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+    page->resync = true;
+  }
+  ar_control_dirty_ = true;
+}
+
+void QarStreamingPanel::logWebPanelsMade()
+{
+  const std::size_t total = web_panels_made_.main + web_panels_made_.topics +
+    web_panels_made_.ring + web_panels_made_.tools;
+  appendLog(
+    QString("AR PANELS: web panels made this session %1 (main %2, topics %3, ring %4, tools %5), "
+      "reattached %6")
+    .arg(static_cast<qulonglong>(total))
+    .arg(static_cast<qulonglong>(web_panels_made_.main))
+    .arg(static_cast<qulonglong>(web_panels_made_.topics))
+    .arg(static_cast<qulonglong>(web_panels_made_.ring))
+    .arg(static_cast<qulonglong>(web_panels_made_.tools))
+    .arg(static_cast<qulonglong>(web_panels_made_.reattached)));
+}
+
+QString QarStreamingPanel::addTopicsTab(ArToolPanel & tool)
+{
+  if (reexposing_ && !reexpose_content_id_.empty()) {
+    // The tool is made again with another publish flag: it takes its tab over, in its place.
+    tool.content_id = reexpose_content_id_;
+    topics_.state.set_writable(tool.content_id, tool.writable);
+    topics_.state.touch_composition();
+    return QString();
+  }
+  TopicsTab tab;
+  tab.content_id = topics_.state.next_content_id();
+  tab.tool_panel_id = tool.panel_id;
+  tab.name = tool.entity.name;
+  tab.type = tool.entity.type_name;
+  tab.kind = to_string(tool.entity.kind);
+  tab.writable = tool.writable;
+  std::string why;
+  if (!topics_.state.add(tab, why)) {
+    return QString::fromStdString(why);
+  }
+  tool.content_id = tab.content_id;
+  if (!restoring_tab_) {
+    wantTopicsPanel(true);
+  }
+  return QString();
+}
+
+void QarStreamingPanel::removeTopicsTab(const std::string & content_id)
+{
+  // The page keeps the content of the tab until the next page is composed; a ring panel that shows
+  // the tab is hidden at once.
+  dropPopOut(content_id, std::chrono::steady_clock::now());
+  if (const TopicsTab * tab = topics_.state.find(content_id);
+    tab != nullptr && tab->frame_slot >= 0 && topicsFramesMode())
+  {
+    appendLog(
+      QString("AR TOPICS: frame %1 freed (%2 removed)")
+      .arg(tab->frame_slot).arg(QString::fromStdString(printableText(tab->name, 80))));
+  }
+  topics_.state.remove(content_id);
+  ar_control_dirty_ = true;
+}
+
+void QarStreamingPanel::wantTopicsPanel(bool shown)
+{
+  const SteadyTime now = std::chrono::steady_clock::now();
+  // A panel that was hidden and is switched on by a person is placed again beside the AR control
+  // panel as that person stands now, and shown there; with pop-outs about, the reference of their
+  // places would move, so the panel stays where it is.
+  const bool place_again = shown && !topics_.shown && topics_.placed && topics_.buffer &&
+    !topics_.command_page.empty() && topics_.state.popped_count() == 0 &&
+    (!topics_.ring || topics_.ring->in_use() == 0);
+  topics_.shown = shown;
+  if (!shown) {
+    topics_.replace_pending = false;
+  }
+  if (place_again) {
+    topics_.placed = false;
+    topics_.reference_asked = false;
+    topics_.anchor = topics_.command_page;
+    topics_.replace_pending = true;
+    topics_.replace_since = now;
+  } else if (topics_.buffer && !topics_.replace_pending) {
+    topics_.buffer->set_shown(shown, now);
+  }
+  ar_control_dirty_ = true;
+}
+
+QString QarStreamingPanel::ensureTfBridge()
+{
+  if (topics_.tf_bridge) {
+    return QString();
+  }
+  QString error = ensureRosBridges();
+  if (!error.isEmpty()) {
+    return error;
+  }
+  if (!ros_node_) {
+    return "RViz has no ROS node";
+  }
+  // Its subscriptions live in a callback group that RViz's executor never runs, on a thread of
+  // the bridge: the traffic of /tf does not land on the Qt thread.
+  auto bridge = std::make_unique<TfTreeBridge>(ros_node_);
+  if (!bridge->error().empty()) {
+    return QString::fromStdString(bridge->error());
+  }
+  topics_.tf_bridge = std::move(bridge);
+  appendLog("TF: the bridge listens to /tf and /tf_static on a thread of its own.");
+  return QString();
+}
+
+void QarStreamingPanel::runTopicSwitch(const QueuedControlCommand & command)
+{
+  const std::string & name = command.key;
+  if (command.on) {
+    if (topics_.anchor.empty() && !topics_.placed) {
+      topics_.anchor = command.page_key;
+    }
+    AddTopicSelection selection;
+    selection.kind = RosEntityKind::Topic;
+    selection.name = QString::fromStdString(name);
+    selection.message_type = QString::fromStdString(command.type);
+    selection.expose_as_ar_tool = true;
+    // Only Bool, Empty, Twist and TwistStamped start with a publish form: the rule of the type.
+    selection.allow_publish = write_rule_for(RosEntityKind::Topic, command.type).default_on;
+    selection.write_chosen = false;
+    topics_.command_page = command.page_key;  // a panel that was hidden is shown for this person
+    const QString error = exposeEntity(selection);
+    topics_.command_page.clear();
+    if (!error.isEmpty()) {
+      const std::string text = error.startsWith(QStringLiteral("could not introspect"))
+        ? "Cannot show " + name + ": the type " + command.type +
+        " is not installed on the RViz machine"
+        : error.toStdString();
+      refuseArControlPage(command.page_key, text);
+      return;
+    }
+    answerArControlPage(command.page_key, "Added " + name + " to Topics");
+    Q_EMIT configChanged();  // the tools are saved in the RViz config
+    return;
+  }
+  const RosEntityKind kinds[] = {RosEntityKind::Topic, RosEntityKind::Service,
+    RosEntityKind::Action};
+  for (const RosEntityKind kind : kinds) {
+    if (exposures_.contains(kind, name)) {
+      retireExposure(kind, QString::fromStdString(name));
+      answerArControlPage(command.page_key, "Removed " + name);
+      Q_EMIT configChanged();
+      return;
+    }
+  }
+  answerArControlPage(command.page_key, name + " is not in Topics");
+}
+
+void QarStreamingPanel::runTopicWritableSwitch(const QueuedControlCommand & command)
+{
+  const std::string & name = command.key;
+  const char * const view_word = command.on ? "writable" : "read-only";
+  const ExposedEntity * row = exposures_.find(RosEntityKind::Topic, name);
+  if (row == nullptr) {
+    if (!command.on) {
+      answerArControlPage(command.page_key, name + " is not in Topics");
+      return;
+    }
+    // Not in the Topics panel: it is added with the publish form when its type may publish from
+    // AR (the chooser offers the switch for such a type only; the census may have changed).
+    const WriteRule rule = topic_write_rule(command.type);
+    if (!rule.may_write) {
+      refuseArControlPage(
+        command.page_key, name + " cannot publish: " + rule.reason);
+      return;
+    }
+    if (topics_.anchor.empty() && !topics_.placed) {
+      topics_.anchor = command.page_key;
+    }
+    AddTopicSelection selection;
+    selection.kind = RosEntityKind::Topic;
+    selection.name = QString::fromStdString(name);
+    selection.message_type = QString::fromStdString(command.type);
+    selection.expose_as_ar_tool = true;
+    selection.allow_publish = true;
+    selection.write_chosen = !rule.default_on;
+    topics_.command_page = command.page_key;
+    const QString error = exposeEntity(selection);
+    topics_.command_page.clear();
+    if (!error.isEmpty()) {
+      refuseArControlPage(command.page_key, "Cannot show " + name + ": " + error.toStdString());
+      return;
+    }
+    if (const ExposedEntity * added = exposures_.find(RosEntityKind::Topic, name);
+      added != nullptr && !added->writable)
+    {
+      // The gate of exposeEntity() decided against the flag: the tool is in Topics, read-only.
+      refuseArControlPage(
+        command.page_key, "Added " + name + " to Topics, but it cannot publish: it is not a "
+        "keyboard-free command type");
+      Q_EMIT configChanged();
+      return;
+    }
+    appendLog(QString("AR TOPICS: %1 added with its writable view").arg(
+      QString::fromStdString(printableText(name, 80))));
+    answerArControlPage(command.page_key, "Added " + name + " to Topics (writable)");
+    Q_EMIT configChanged();
+    return;
+  }
+  if (row->writable == command.on) {
+    answerArControlPage(command.page_key, name + " is " + view_word + " already");
+    return;
+  }
+  if (command.on) {
+    const WriteRule rule = topic_write_rule(row->entity.type_name);
+    if (!rule.may_write) {
+      refuseArControlPage(command.page_key, name + " cannot publish: " + rule.reason);
+      return;
+    }
+  }
+  // The tool is made again with the other publish flag and takes its tab over, in its place; a
+  // ring panel that showed the old page is given up first (reexposeWithWritable()).
+  const QString error = reexposeWithWritable(*row, command.on);
+  if (!error.isEmpty()) {
+    setLastError("AR tool: " + error);
+    refuseArControlPage(
+      command.page_key, std::string("Cannot make ") + name + " " + view_word + ": " +
+      error.toStdString());
+    return;
+  }
+  if (command.on) {
+    if (const ExposedEntity * remade = exposures_.find(RosEntityKind::Topic, name);
+      remade != nullptr && !remade->writable)
+    {
+      // The gate of exposeEntity() decided against the flag: say so instead of "is writable".
+      refuseArControlPage(
+        command.page_key, name + " cannot publish: it is not a keyboard-free command type");
+      Q_EMIT configChanged();
+      return;
+    }
+  }
+  appendLog(QString("AR TOPICS: %1 is %2 in the Topics panel").arg(
+    QString::fromStdString(printableText(name, 80)), QString(view_word)));
+  refreshExposureWritableButton();
+  updateArPanelList();
+  answerArControlPage(command.page_key, name + " is " + view_word);
+  Q_EMIT configChanged();
+}
+
+void QarStreamingPanel::runTfSwitch(const QueuedControlCommand & command)
+{
+  const bool on_now = topics_.state.find(ar_topics::kTfContentId) != nullptr;
+  if (command.on == on_now) {
+    return;
+  }
+  if (!command.on) {
+    dropPopOut(ar_topics::kTfContentId, std::chrono::steady_clock::now());
+    topics_.state.remove(ar_topics::kTfContentId);
+    answerArControlPage(command.page_key, "Removed the TF tree from Topics");
+    return;
+  }
+  const QString error = ensureTfBridge();
+  if (!error.isEmpty()) {
+    refuseArControlPage(command.page_key, "Cannot show the TF tree: " + error.toStdString());
+    return;
+  }
+  TopicsTab tab;
+  tab.content_id = ar_topics::kTfContentId;
+  tab.is_tf = true;
+  tab.name = "TF tree";
+  std::string why;
+  if (!topics_.state.add(tab, why)) {
+    refuseArControlPage(command.page_key, why);
+    return;
+  }
+  if (topics_.anchor.empty() && !topics_.placed) {
+    topics_.anchor = command.page_key;
+  }
+  topics_.command_page = command.page_key;
+  wantTopicsPanel(true);
+  topics_.command_page.clear();
+  answerArControlPage(command.page_key, "Added the TF tree to Topics");
+}
+
+void QarStreamingPanel::runTopicsPanelSwitch(const QueuedControlCommand & command, SteadyTime now)
+{
+  (void)now;
+  if (command.on && topics_.anchor.empty() && !topics_.placed) {
+    topics_.anchor = command.page_key;
+  }
+  topics_.command_page = command.page_key;
+  wantTopicsPanel(command.on);
+  topics_.command_page.clear();
+  answerArControlPage(
+    command.page_key, command.on ? "Topics panel shown" : "Topics panel hidden");
+}
+
+bool QarStreamingPanel::currentHeadOf(const QarPeerId & peer, QarVector3 & head, QarVector3 & gaze)
+{
+  if (!manager_) {
+    return false;
+  }
+  qar_ogre_streaming::OgreQarStereoStream * stream = manager_->get_stream(peer);
+  QarPose left{};
+  QarPose right{};
+  return stream != nullptr && stream->last_eye_poses(left, right) &&
+         head_from_eye_poses(left, right, scene_placement_, head, gaze);
+}
+
+void QarStreamingPanel::placeTopicsBesideControlPanel(
+  const ArControlInstance * reference, const QarGuiPanelSize & size)
+{
+  if (reference == nullptr) {
+    appendLog(
+      "AR LAYOUT: the Topics panel has no AR control panel to stand beside yet; it keeps its "
+      "place on the circle");
+    return;
+  }
+  // The head of the person NOW: their stream's latest eye poses. The head that the instance was
+  // made with is only the fallback, for a stream that reports none.
+  const QarPose control = reference->read_pose.value_or(reference->placement.pose);
+  QarVector3 head{};
+  QarVector3 gaze{};
+  bool have_head = false;
+  if (!reference->request.everybody) {
+    have_head = currentHeadOf(reference->request.peer, head, gaze);
+  } else {
+    // The instance of everybody: the head that is nearest to it.
+    double nearest = 0.0;
+    for (const QarPeerId & id : live_peers_) {
+      QarVector3 candidate{};
+      QarVector3 candidate_gaze{};
+      if (!currentHeadOf(id, candidate, candidate_gaze)) {
+        continue;
+      }
+      const double dx = static_cast<double>(candidate.x - control.position.x);
+      const double dz = static_cast<double>(candidate.z - control.position.z);
+      const double distance = std::sqrt(dx * dx + dz * dz);
+      if (!have_head || distance < nearest) {
+        nearest = distance;
+        head = candidate;
+        gaze = candidate_gaze;
+        have_head = true;
+      }
+    }
+  }
+  const bool from_eye_pose = have_head;
+  if (!have_head && reference->has_head) {
+    head = reference->head;
+    have_head = true;
+  }
+  const QString key = QString::fromStdString(reference->key);
+  if (!have_head) {
+    appendLog(
+      QString("AR LAYOUT: Topics beside '%1': no head is known; it keeps its place on the circle")
+      .arg(key));
+    return;
+  }
+  const double control_width =
+    reference->placement.size.width_meters > 0.05f ? reference->placement.size.width_meters
+                                                   : size.width_meters;
+  QarPose beside{};
+  if (!place_beside(
+      head, control, control_width, size.width_meters, BesideSide::Left, beside))
+  {
+    appendLog(
+      QString("AR LAYOUT: Topics beside '%1': the head (%2) is at the panel's axis; it keeps its "
+        "place on the circle").arg(key, vector3Words(head)));
+    return;
+  }
+  topics_.layout[0] = beside;
+  const GroundedPose grounded = liftAboveGround(beside, size.height_meters);
+  appendLog(
+    QString("AR LAYOUT: Topics left of '%1' for %2 head (%3) (%4): (%5) yaw %6; control panel at "
+      "(%7) (%8)")
+    .arg(
+      key,
+      reference->request.everybody ? QStringLiteral("the nearest")
+      : QString("peer %1").arg(shortPeerWords(reference->request.peer)),
+      vector3Words(head),
+      from_eye_pose ? QStringLiteral("eye pose") : QStringLiteral("creation head"),
+      vector3Words(grounded.pose.position))
+    .arg(yawDegrees(grounded.pose.orientation), 0, 'f', 1)
+    .arg(
+      vector3Words(control.position),
+      reference->read_pose.has_value() ? QStringLiteral("read back")
+      : QStringLiteral("as set")));
+}
+
+bool QarStreamingPanel::placeTopicsPanel(SteadyTime now)
+{
+  if (!topics_.session) {
+    return false;
+  }
+  // The size comes from the design viewport, square or tall, and the pose is lifted above the
+  // RViz ground for that height.
+  qar_web_panels::UrlPanelSizing sizing = urlPanelSizing();
+  if (ar_panel_scale_spin_ != nullptr) {
+    sizing.scale = ar_panel_scale_spin_->value();
+  }
+  if (topics_.tall) {
+    qar_web_panels::use_design_viewport(
+      sizing, 0.0, qar_web_panels::kDesignViewportCss,
+      qar_web_panels::kTallDesignViewportCssHeight);
+  } else {
+    qar_web_panels::use_design_viewport(sizing);
+  }
+  const qar_web_panels::UrlPanelSizeResult sized = qar_web_panels::size_url_panel_for(
+    topics_.session->model(), web_panel_server_->config().render.theme, sizing);
+  bool first = false;
+  if (!topics_.placed) {
+    // The AR control panel that the Topics panel stands beside: the instance of the person whose
+    // command showed the panel, else the first one that is made. Its place is read back from the
+    // runtime (the person may have moved it) and waited for at most 500 ms.
+    ArControlInstance * reference =
+      topics_.anchor.empty() ? nullptr : findControlInstance(topics_.anchor);
+    if (reference == nullptr || !reference->adapter) {
+      reference = nullptr;
+      for (ArControlInstance & instance : control_instances_) {
+        if (instance.adapter) {
+          reference = &instance;
+          break;
+        }
+      }
+    }
+    if (reference != nullptr && !topics_.reference_asked) {
+      topics_.reference_asked = true;
+      topics_.reference_asked_at = now;
+      reference->read_pose.reset();
+      reference->read_open = reference->adapter->request_pose_read();
+    }
+    if (reference != nullptr && reference->read_open && !reference->read_pose.has_value() &&
+      now - topics_.reference_asked_at < kPoseReadWait)
+    {
+      return false;
+    }
+    // The circle round the head of the anchor: the person whose command first showed the panel
+    // if their head is known, else the first person whose head is.
+    const ArControlInstance * anchor = nullptr;
+    if (!topics_.anchor.empty()) {
+      const ArControlInstance * named = findControlInstance(topics_.anchor);
+      anchor = named != nullptr && named->has_head ? named : nullptr;
+    }
+    if (anchor == nullptr) {
+      for (const ArControlInstance & instance : control_instances_) {
+        if (instance.has_head) {
+          anchor = &instance;
+          break;
+        }
+      }
+    }
+    if (topics_.anchor_wait_since.time_since_epoch().count() == 0) {
+      topics_.anchor_wait_since = now;
+    }
+    // An instance without a head hangs at the fixed place: the Topics panel follows it there.
+    // Without any instance the panel waits for a head, for a while.
+    const bool no_head_known = anchor == nullptr;
+    if (no_head_known && control_instances_.empty() &&
+      now - topics_.anchor_wait_since < kTopicsAnchorWait)
+    {
+      if (!topics_.anchor_wait_logged) {
+        topics_.anchor_wait_logged = true;
+        appendLog(
+          "AR LAYOUT: the Topics panel waits for the head of a person to be placed by (at most "
+          "25 s, then it hangs at the fixed place).");
+      }
+      return false;
+    }
+    const auto & slots = ar_layout_slots();
+    bool fallback = no_head_known;
+    for (std::size_t i = 0; i < slots.size() && !fallback; ++i) {
+      // A place that the configuration holds replaces the circle slot.
+      ControlPanelPlacementParams params = saved_places_[i].has_value()
+        ? circle_params(
+        saved_places_[i]->azimuth_deg, saved_places_[i]->radius_m,
+        saved_places_[i]->top_below_eyes_m)
+        : circle_params(slots[i].azimuth_deg);
+      params.flip_facing = control_flip_facing_;
+      QarPose pose{};
+      if (place_in_front_of(anchor->head, anchor->gaze, params, pose)) {
+        topics_.layout[i] = pose;
+      } else {
+        fallback = true;  // a gaze that is too steep has no direction to place along
+      }
+    }
+    if (fallback) {
+      for (std::size_t i = 0; i < slots.size(); ++i) {
+        topics_.layout[i] = fallback_layout_pose(i, control_policy_.fallback_top_y());
+      }
+    }
+    QString words = fallback
+      ? QStringLiteral("AR LAYOUT: no head pose: fixed places; ")
+      : QString("AR LAYOUT: anchor %1 head (%2); ")
+        .arg(QString::fromStdString(anchor->key), vector3Words(anchor->head));
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+      words += QString("%1 at az %2 -> (%3)%4")
+        .arg(QString::fromLatin1(slots[i].name))
+        .arg(saved_places_[i].has_value() ? saved_places_[i]->azimuth_deg : slots[i].azimuth_deg,
+          0, 'f', 0)
+        .arg(vector3Words(topics_.layout[i].position))
+        .arg(i + 1 < slots.size() ? QStringLiteral("; ") : QStringLiteral(""));
+    }
+    appendLog(words);
+    // The Topics panel stands left of the AR control panel as the person who switched it on sees
+    // it, facing that person: the circle slot above stays for a place that a saved layout holds.
+    if (!saved_places_[0].has_value()) {
+      placeTopicsBesideControlPanel(reference, sized.size);
+    }
+    topics_.anchor = anchor != nullptr ? anchor->key : std::string();
+    topics_.placed = true;
+    first = true;
+  }
+
+  const GroundedPose grounded = liftAboveGround(topics_.layout[0], sized.size.height_meters);
+  topics_.placement.pose = grounded.pose;
+  topics_.placement.size = sized.size;
+  if (first) {
+    appendLog(QString("AR TOPICS: panel size %1 x %2 m - %3.")
+      .arg(static_cast<double>(sized.size.width_meters), 0, 'f', 2)
+      .arg(static_cast<double>(sized.size.height_meters), 0, 'f', 2)
+      .arg(QString::fromStdString(sized.note)));
+    logGroundRaise("topics", grounded);
+  }
+  return true;
+}
+
+std::vector<qar_ui_model::PatchEntry> QarStreamingPanel::topicsFullPatch()
+{
+  std::vector<qar_ui_model::PatchEntry> patch;
+  for (const qar_ui_model::UiObjectEntry & entry : topics_.state.full_document().entries()) {
+    patch.push_back({entry.key, entry.value});
+  }
+  for (const std::string & content_id : topics_.state.composition()) {
+    if (content_id == ar_topics::kTfContentId) {
+      for (const qar_ui_model::UiObjectEntry & entry : topics_.tf_view.full_document().entries()) {
+        patch.push_back({entry.key, entry.value});
+      }
+      continue;
+    }
+    if (topicsFramesMode()) {
+      continue;  // a tool's data reaches its own page, which its frame shows
+    }
+    const ArToolPanel * tool = findArToolByContent(content_id);
+    if (tool != nullptr && tool->session) {
+      patch.push_back({prefix_path(content_id, std::string()), tool->session->document()});
+    }
+  }
+  return patch;
+}
+
+void QarStreamingPanel::publishTopics(const std::vector<qar_ui_model::PatchEntry> & patch)
+{
+  if (patch.empty()) {
+    return;
+  }
+  const auto deliver = [&](
+    qar_web_panels::PanelSession * session, const std::set<std::string> & contents) {
+      if (session == nullptr) {
+        return;
+      }
+      std::vector<qar_ui_model::PatchEntry> own;
+      own.reserve(patch.size());
+      for (const qar_ui_model::PatchEntry & entry : patch) {
+        const std::string name = firstPathName(entry.path);
+        // The data of a content that this page lacks (an older page) has no place in it, and a tab
+        // that the page cannot show is not made the active one: the older page keeps showing the
+        // tab it has until the new page takes over.
+        const bool is_content = name == ar_topics::kTfContentId ||
+          (name.size() > 1 && name[0] == 'c' && std::all_of(
+            name.begin() + 1, name.end(), [](char c) {return c >= '0' && c <= '9';}));
+        if (is_content && contents.count(name) == 0) {
+          continue;
+        }
+        if (entry.path == ar_topics::kPathActive && entry.value.is_string() &&
+          !entry.value.as_string().empty() && contents.count(entry.value.as_string()) == 0)
+        {
+          continue;
+        }
+        own.push_back(entry);
+      }
+      if (own.empty()) {
+        return;
+      }
+      std::string error;
+      if (!session->publish(std::move(own), &error)) {
+        appendLog(
+          QString("AR TOPICS: a page of the Topics panel could not be updated - %1")
+          .arg(QString::fromStdString(error)));
+      }
+    };
+  deliver(topics_.session.get(), topics_.session_contents);
+  deliver(topics_.previous.get(), topics_.previous_contents);
+  // The page of the popped-out TF tree holds the TF section and nothing else.
+  if (topics_.tf_page) {
+    std::vector<qar_ui_model::PatchEntry> own;
+    for (const qar_ui_model::PatchEntry & entry : patch) {
+      if (firstPathName(entry.path) == ar_topics::kTfContentId) {
+        own.push_back(entry);
+      }
+    }
+    std::string error;
+    if (!own.empty() && !topics_.tf_page->publish(std::move(own), &error)) {
+      appendLog(
+        QString("AR TOPICS: the page of the popped-out TF tree could not be updated - %1")
+        .arg(QString::fromStdString(error)));
+    }
+  }
+}
+
+std::vector<qar_ui_model::PatchEntry> QarStreamingPanel::topicsActiveContent()
+{
+  std::vector<qar_ui_model::PatchEntry> patch;
+  const std::string active = topics_.state.active();
+  topics_.active_published = active;
+  if (active == ar_topics::kTfContentId) {
+    for (const qar_ui_model::UiObjectEntry & entry : topics_.tf_view.full_document().entries()) {
+      patch.push_back({entry.key, entry.value});
+    }
+  } else if (const ArToolPanel * tool = findArToolByContent(active);
+    tool != nullptr && tool->session && !topicsFramesMode())
+  {
+    patch.push_back({prefix_path(active, std::string()), tool->session->document()});
+  }
+  return patch;
+}
+
+void QarStreamingPanel::publishTopicsChrome(bool with_content)
+{
+  std::vector<qar_ui_model::PatchEntry> patch = topics_.state.update();
+  if (with_content) {
+    for (qar_ui_model::PatchEntry & entry : topicsActiveContent()) {
+      patch.push_back(std::move(entry));
+    }
+  }
+  publishTopics(patch);
+}
+
+void QarStreamingPanel::composeTopicsPage(SteadyTime now)
+{
+  (void)now;
+  if (!web_panel_server_) {
+    return;
+  }
+  std::vector<TopicsPageContent> contents;
+  bool with_tf = false;
+  std::set<std::string> held;
+  const bool frames = topicsFramesMode();
+  qar_ui_model::UiModel model;
+  if (frames) {
+    // One page for the whole session: the strip, the action row and a frame for every topic. It
+    // holds the TF section whether or not the tree is a tab, so its data is always accepted.
+    model = make_topics_frames_page_model();
+    held.insert(ar_topics::kTfContentId);
+  } else {
+    for (const std::string & content_id : topics_.state.composition()) {
+      if (content_id == ar_topics::kTfContentId) {
+        with_tf = true;
+        held.insert(content_id);
+        continue;
+      }
+      const ArToolPanel * tool = findArToolByContent(content_id);
+      if (tool == nullptr) {
+        continue;
+      }
+      contents.push_back({content_id, &tool->page_model});
+      held.insert(content_id);
+    }
+    model = make_topics_page_model(contents, with_tf);
+  }
+  std::string error;
+  std::shared_ptr<qar_web_panels::PanelSession> session =
+    web_panel_server_->add_panel(model, &error, qar_ui_model::PageChrome::Overlay);
+  if (!session) {
+    appendLog(
+      QString("AR TOPICS: could not serve the page - %1").arg(QString::fromStdString(error)));
+    topics_.compose_retry_at = now + std::chrono::seconds(5);
+    return;
+  }
+  session->set_control_sink(this);
+  qar_web_panels::PanelSession * const raw = session.get();
+  connect(
+    raw, &qar_web_panels::PanelSession::client_count_changed, this,
+    [this, raw, viewers = ViewerRise{}](std::size_t count) mutable {
+      if (viewers.update(count) && raw == topics_.session.get() && topics_.buffer) {
+        topics_.buffer->page_connected(std::chrono::steady_clock::now());
+      }
+    });
+  connect(
+    raw, &qar_web_panels::PanelSession::viewport_reported, this,
+    [this](const qar_web_panels::PanelViewportReport & report) {
+      qar_web_panels::PanelViewportReport shown = report;
+      shown.viewport.reason = printableText(report.viewport.reason);
+      appendLog("AR TOPICS: " + QString::fromStdString(shown.describe()));
+      // The tall panel is 1.5 times as tall as wide; the browser lays the page out into about
+      // 1.44 times (the square panel's 312 x 325 CSS pixels at the same scale): off by more than
+      // 3 % says the viewport does not follow the panel's shape (go back to the square page).
+      if (topics_.tall && report.viewport.reason == "connect" &&
+        report.viewport.css_width > 0.0 && report.viewport.css_height > 0.0)
+      {
+        const double ratio = report.viewport.css_height / report.viewport.css_width;
+        appendLog(
+          QString("AR TOPICS: viewport height / width %1 (tall panel, expected 1.44 +- 3 %): %2")
+          .arg(ratio, 0, 'f', 2)
+          .arg(std::abs(ratio - 1.44) <= 0.03 * 1.44 ? QStringLiteral("as expected")
+            : QStringLiteral("off: QAR_PANEL_TOPICS_TALL=off gives the square page")));
+      }
+    });
+  connect(
+    raw, &qar_web_panels::PanelSession::probe_reported, this,
+    [this](const qar_web_panels::PanelProbeReport & report) {onTopicsProbe(report);});
+
+  // The page before the last is not shown by any panel any more: its address is forgotten.
+  if (topics_.previous) {
+    topics_.previous->set_control_sink(nullptr);
+    disconnect(topics_.previous.get(), nullptr, this, nullptr);
+    web_panel_server_->remove_panel(topics_.previous->token());
+  }
+  topics_.previous = std::move(topics_.session);
+  topics_.previous_contents = std::move(topics_.session_contents);
+  topics_.session = session;
+  topics_.session_contents = held;
+  topics_.composed_version = topics_.state.composition_version();
+  topics_.composed = true;
+  topics_.page_is_frames = frames;
+
+  // What the host knows is written into the new page before it loads: its first document is the
+  // one of an empty panel.
+  std::string publish_error;
+  if (!session->publish(topicsFullPatch(), &publish_error)) {
+    appendLog(
+      QString("AR TOPICS: the new page could not be filled - %1")
+      .arg(QString::fromStdString(publish_error)));
+  }
+
+  qar_ui_model::HtmlRenderOptions options = web_panel_server_->config().render;
+  options.chrome = qar_ui_model::PageChrome::Overlay;
+  std::string html;
+  std::vector<qar_ui_model::UiProblem> problems;
+  qar_ui_model::render_html_page(model, options, html, problems);
+  TopicsPageInfo info;
+  info.url = web_panel_server_->page_url(*session);
+  info.topics = contents.size();
+  info.tf = with_tf;
+  info.bytes = html.size();
+  info.session = session->token().substr(0, 8);
+  topics_.page = info;
+  if (frames) {
+    appendLog(
+      QString("AR TOPICS: the page with %1 frames is served (%2 bytes); it is made once and the "
+        "panel is never navigated, swapped or made again for a topic")
+      .arg(static_cast<qulonglong>(ar_topics::kFrameSlots))
+      .arg(static_cast<qulonglong>(info.bytes)));
+  }
+}
+
+void QarStreamingPanel::onTopicsProbe(const qar_web_panels::PanelProbeReport & report)
+{
+  if (std::find(topics_.probed_clients.begin(), topics_.probed_clients.end(), report.client_id) !=
+    topics_.probed_clients.end())
+  {
+    return;  // one line for each browser, not for each report it repeats
+  }
+  topics_.probed_clients.push_back(report.client_id);
+  appendLog(
+    QString("AR BROWSER PROBE: topics %1")
+    .arg(QString::fromStdString(printableText(report.describe(), 300))));
+  // The page of the Frames policy tests whether its browser loads a frame at all; one that does
+  // not gets the composed page instead.
+  if (report.probe.frame_load == qar_ui_model::FrameLoad::No) {
+    fallBackFromFrames();
+  }
+}
+
+void QarStreamingPanel::fallBackFromFrames()
+{
+  if (!topicsFramesMode() || topics_.frames_fallback) {
+    return;
+  }
+  const WebPanelUpdate chosen = topics_policy_for_probe(topics_.update, true);
+  if (chosen == topics_.update) {
+    return;
+  }
+  topics_.frames_fallback = true;
+  appendLog(
+    QString("AR TOPICS: the browser cannot load frames; using %1")
+    .arg(QString::fromLatin1(to_string(chosen))));
+  topics_.update = chosen;
+  topics_.state.set_frames_enabled(false);
+  topics_.frame_given.clear();
+  topics_.frame_ready_logged.clear();
+  // The composed page is made at the next tick. The buffer that runs keeps its panel and takes the
+  // new policy: the panel is not detached and made again (no second life of the QarOS panel), and
+  // the composed page reaches it by a hidden panel that is navigated and swapped in.
+  topics_.composed = false;
+  topics_.noted_version = 0;
+  if (topics_.buffer) {
+    topics_.buffer->switch_policy(chosen, std::chrono::steady_clock::now());
+    for (const std::string & line : topics_.buffer->take_log()) {
+      appendLog(QString::fromStdString(line));
+    }
+  }
+  ar_control_dirty_ = true;
+}
+
+void QarStreamingPanel::tickTfTree(SteadyTime now)
+{
+  if (!topics_.tf_bridge) {
+    return;
+  }
+  const TopicsTab * tab = topics_.state.find(ar_topics::kTfContentId);
+  if (tab == nullptr) {
+    return;
+  }
+  // On show: the active tab of a panel that is wanted, or a pop-out (which stays when the panel
+  // is hidden).
+  const bool on_show = tab->ring_slot >= 0 ||
+    (topics_.shown && topics_.state.active() == ar_topics::kTfContentId);
+  if (!on_show) {
+    return;
+  }
+  if (topics_.tf_last.time_since_epoch().count() != 0 && now - topics_.tf_last < kTfPeriod) {
+    return;
+  }
+  topics_.tf_last = now;
+  const TfTreeBridge * bridge = topics_.tf_bridge.get();
+  const TfSnapshot snapshot = bridge->snapshot(kTfMaxFrames);
+  topics_.state.set_tf_frames(snapshot.total_frames);
+  publishTopics(topics_.tf_view.document(
+      snapshot,
+      [bridge](const std::string & target, const std::string & source) {
+        return bridge->lookup(target, source);
+      },
+      snapshot.now_s));
+  if (topics_.tf_stats_at.time_since_epoch().count() == 0 ||
+    now - topics_.tf_stats_at >= kTfStatsPeriod)
+  {
+    topics_.tf_stats_at = now;
+    appendLog(QString::fromStdString(topics_.tf_bridge->stats().describe()));
+  }
+}
+
+std::string QarStreamingPanel::fixedFrameName()
+{
+  // The name is kept: the display context of RViz may be gone when the panel is torn down, and a
+  // zero velocity that is sent then must not ask it.
+  if (rviz_common::DisplayContext * const context = getDisplayContext()) {
+    fixed_frame_seen_ = tf_normalize_name(context->getFixedFrame().toStdString());
+  }
+  return fixed_frame_seen_;
+}
+
+void QarStreamingPanel::updateFrameOptions(
+  ArToolPanel & tool, const TfTreeModel & model, const std::string & fixed)
+{
+  if (tool.frame_bindings.empty()) {
+    return;
+  }
+  // What the pickers show now: the list, and the default frame while the person has not chosen.
+  const std::string default_frame = default_draft_frame(tool.velocity_command, model, fixed);
+  std::vector<std::string> frames = offered_frames(model, fixed);
+  const auto draft_frame = [&tool](const std::string & binding) {
+      qar_ui_model::FieldPath path;
+      std::string error;
+      if (!qar_ui_model::FieldPath::parse(binding, path, error)) {
+        return std::string();
+      }
+      const qar_ui_model::UiValue * value = qar_ui_model::get_path(tool.router->document(), path);
+      return value != nullptr && value->is_string() ? value->as_string() : std::string();
+    };
+  if (!tool.frame_chosen && !default_frame.empty()) {
+    for (const std::string & binding : tool.frame_bindings) {
+      if (draft_frame(binding) != default_frame) {
+        tool.router->set_document_value(binding, qar_ui_model::UiValue(default_frame));
+        setToolValue(tool, binding, qar_ui_model::UiValue(default_frame));
+      }
+    }
+  }
+  // A value the draft holds is listed even when TF does not know it (a frame of the person's
+  // choice that has left the tree).
+  for (const std::string & binding : tool.frame_bindings) {
+    const std::string held = draft_frame(binding);
+    if (!held.empty() && std::find(frames.begin(), frames.end(), held) == frames.end()) {
+      frames.push_back(held);
+    }
+  }
+  qar_ui_model::UiValue list = qar_ui_model::UiValue::array();
+  for (const std::string & frame : frames) {
+    list.push_back(qar_ui_model::UiValue(frame));
+  }
+  const std::string path = std::string(ar_doc::kOptions) + "." + ar_doc::kFrames;
+  tool.router->set_document_value(path, list);
+  setToolValue(tool, path, list);
+}
+
+void QarStreamingPanel::tickFrameOptions(SteadyTime now)
+{
+  // Once a second, and only while a tool has a frame picker: the copy of the tree is the cost.
+  static constexpr std::chrono::seconds kFramePeriod(1);
+  if (frame_options_at_.time_since_epoch().count() != 0 &&
+    now - frame_options_at_ < kFramePeriod)
+  {
+    return;
+  }
+  frame_options_at_ = now;
+  const std::string fixed = fixedFrameName();
+  const bool wanted = std::any_of(
+    ar_tools_.begin(), ar_tools_.end(),
+    [](const std::unique_ptr<ArToolPanel> & tool) { return !tool->frame_bindings.empty(); });
+  if (!wanted) {
+    return;
+  }
+  // Without the TF bridge the list is the fixed frame alone, and a change of the fixed frame
+  // still reaches it.
+  TfTreeModel model;
+  std::uint64_t version = 0;
+  if (topics_.tf_bridge) {
+    TfSnapshot snapshot = topics_.tf_bridge->snapshot(kTfMaxFrames);
+    version = snapshot.model.structure_version();
+    model = std::move(snapshot.model);
+  }
+  if (frame_options_valid_ && version == frame_options_version_ && fixed == frame_options_fixed_) {
+    return;
+  }
+  frame_options_valid_ = true;
+  frame_options_version_ = version;
+  frame_options_fixed_ = fixed;
+  for (const std::unique_ptr<ArToolPanel> & tool : ar_tools_) {
+    updateFrameOptions(*tool, model, fixed);
+  }
+}
+
+OutgoingFacts QarStreamingPanel::outgoingFacts(const ArToolPanel & tool) const
+{
+  OutgoingFacts facts;
+  // The clock of RViz's node, so a simulated clock (use_sim_time) is followed.
+  std::int64_t nanoseconds = 0;
+  if (ros_node_) {
+    nanoseconds = ros_node_->get_clock()->now().nanoseconds();
+  } else {
+    nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  }
+  facts.stamp_sec = static_cast<std::int32_t>(nanoseconds / 1000000000);
+  facts.stamp_nanosec = static_cast<std::uint32_t>(nanoseconds % 1000000000);
+  // The frame of a header that was left empty: the one the person picked, else the default of the
+  // tool (base_link for a velocity command when TF has it, otherwise the fixed frame).
+  for (const std::string & binding : tool.frame_bindings) {
+    qar_ui_model::FieldPath path;
+    std::string error;
+    if (!qar_ui_model::FieldPath::parse(binding, path, error)) {
+      continue;
+    }
+    const qar_ui_model::UiValue * value = qar_ui_model::get_path(tool.router->document(), path);
+    if (value != nullptr && value->is_string() && !value->as_string().empty()) {
+      facts.default_frame = value->as_string();
+      return facts;
+    }
+  }
+  // TF decides the default only for a velocity command whose message has a header; any other
+  // tool takes the fixed frame, and the copy of the tree is skipped.
+  bool header_to_fill = false;
+  if (tool.velocity_command && tool.outgoing_description) {
+    for (const qar_ui_model::FieldDescription & field : tool.outgoing_description->fields) {
+      if (field.is_message() && !field.is_array() &&
+        qar_ui_model::normalize_type_name(field.type_name) == "std_msgs/msg/Header")
+      {
+        header_to_fill = true;
+        break;
+      }
+    }
+  }
+  const TfTreeModel model = header_to_fill && topics_.tf_bridge
+    ? topics_.tf_bridge->snapshot(kTfMaxFrames).model : TfTreeModel{};
+  facts.default_frame = default_draft_frame(tool.velocity_command, model, fixed_frame_seen_);
+  return facts;
+}
+
+void QarStreamingPanel::prepareOutgoing(ArToolPanel & tool, qar_ui_model::UiValue & payload)
+{
+  if (!tool.outgoing_description) {
+    return;
+  }
+  fixedFrameName();  // refreshes the name that outgoingFacts() reads
+  const std::vector<std::string> changes =
+    prepare_outgoing(payload, *tool.outgoing_description, outgoingFacts(tool));
+  if (changes.empty()) {
+    return;
+  }
+  QStringList lines;
+  for (const std::string & change : changes) {
+    lines << QString::fromStdString(change);
+  }
+  appendLog(QString("AR OUTGOING: %1 filled %2")
+    .arg(QString::fromStdString(tool.entity.name), lines.join(QStringLiteral("; "))));
+}
+
+std::string QarStreamingPanel::ensureToolPublisher(ArToolPanel & tool)
+{
+  if (tool.publisher) {
+    return {};
+  }
+  qar_ros_ui::TopicPublisherOptions options;
+  const qar_ros_ui::Result advertised = topic_bridge_->advertise(
+    tool.entity.name, tool.entity.type_name, options, tool.publisher);
+  return advertised.ok() ? std::string() : advertised.message;
+}
+
+std::string QarStreamingPanel::sendVelocityZero(ArToolPanel & tool)
+{
+  if (!tool.publisher || !tool.outgoing_description) {
+    return "no publisher";
+  }
+  qar_ui_model::UiValue zero = qar_ui_model::make_default_value(*tool.outgoing_description);
+  OutgoingFacts facts = outgoingFacts(tool);
+  if (!tool.drive_frame.empty()) {
+    facts.default_frame = tool.drive_frame;
+  }
+  prepare_outgoing(zero, *tool.outgoing_description, facts);
+  // One message, written by the thread that asks: nothing here waits for a page or for QarOS.
+  std::string failure;
+  try {
+    const qar_ros_ui::Result published = tool.publisher->publish(zero);
+    if (!published.ok()) {
+      failure = published.message;
+    }
+  } catch (const std::exception & error) {
+    failure = error.what();
+  } catch (...) {
+    failure = "unknown error";
+  }
+  if (failure.empty()) {
+    tool.velocity_guard.on_sent(false, std::string(), 0);
+    tool.jog.zero_sent();
+    disarmJogDeadline(tool);
+  }
+  return failure;
+}
+
+void QarStreamingPanel::disarmJogDeadline(ArToolPanel & tool)
+{
+  if (tool.jog_deadline) {
+    tool.jog_deadline->disarm();
+  }
+}
+
+JogDeadline::Action QarStreamingPanel::jogZeroAction(const ArToolPanel & tool) const
+{
+  if (!tool.publisher || !tool.outgoing_description) {
+    return {};
+  }
+  // Everything the worker thread touches is a copy or a shared pointer to something that is only
+  // read: no member of the panel, no Qt object. The publisher serialises its own publishes.
+  OutgoingFacts facts = outgoingFacts(tool);
+  if (!tool.drive_frame.empty()) {
+    facts.default_frame = tool.drive_frame;
+  }
+  const std::shared_ptr<rclcpp::Clock> clock = ros_node_ ? ros_node_->get_clock() : nullptr;
+  return [publisher = tool.publisher, description = tool.outgoing_description,
+      zero = qar_ui_model::make_default_value(*tool.outgoing_description), facts, clock]()
+    {
+      OutgoingFacts at_fire = facts;
+      const std::int64_t nanoseconds = clock ? clock->now().nanoseconds() :
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+      at_fire.stamp_sec = static_cast<std::int32_t>(nanoseconds / 1000000000);
+      at_fire.stamp_nanosec = static_cast<std::uint32_t>(nanoseconds % 1000000000);
+      qar_ui_model::UiValue message = zero;
+      prepare_outgoing(message, *description, at_fire);
+      const qar_ros_ui::Result published = publisher->publish(message);
+      return published.ok() ? std::string() : published.message;
+    };
+}
+
+void QarStreamingPanel::armJogDeadline(ArToolPanel & tool, bool rebuild)
+{
+  if (!tool.publisher || !tool.outgoing_description) {
+    return;
+  }
+  if (!tool.jog_deadline) {
+    tool.jog_deadline = std::make_unique<JogDeadline>();
+  }
+  tool.jog_deadline->arm(
+    tool.jog.deadline(), rebuild ? jogZeroAction(tool) : JogDeadline::Action());
+}
+
+void QarStreamingPanel::noteVelocitySent(
+  ArToolPanel & tool, const qar_ui_model::UiValue & payload, const std::string & page,
+  std::uint64_t client)
+{
+  const bool nonzero = !is_zero_command(payload);
+  tool.velocity_guard.on_sent(nonzero, page, client);
+  if (nonzero) {
+    const qar_ui_model::UiValue * header = payload.find("header");
+    const qar_ui_model::UiValue * frame = header != nullptr ? header->find("frame_id") : nullptr;
+    tool.drive_frame = frame != nullptr && frame->is_string() ? frame->as_string() : std::string();
+  }
+}
+
+void QarStreamingPanel::watchVelocityPanel(ArToolPanel & tool, SteadyTime now)
+{
+  // The panel that shows the page: the panel of the tab's ring slot while that slot is on show,
+  // or the panel of the Topics panel that is on show while the tab is the active one of the
+  // strip. A slot that is loading, spare or returning, a Topics panel that is switched off, being
+  // placed again or changing its page (one panel hidden by the plugin itself, the other not yet
+  // shown), another tab on show and a tab that is gone watch nothing.
+  int key = kVelocityPlaceNone;
+  const char * where = "pop-out";
+  std::shared_ptr<ObservedUrlPanel> panel;
+  const TopicsTab * tab = topicsTabOf(tool);
+  if (tab != nullptr && !tab->hidden && tab->ring_slot >= 0 && topics_.ring &&
+    topics_.observed_factory)
+  {
+    const RingSlotState slot_state = topics_.ring->state(tab->ring_slot);
+    if (slot_state == RingSlotState::Showing || slot_state == RingSlotState::Shown) {
+      key = tab->ring_slot;
+      panel = topics_.observed_factory->find(
+        panelCommonName("topics-ring:" + std::to_string(tab->ring_slot + 1)));
+    }
+  } else if (tab != nullptr && !tab->hidden && tab->ring_slot < 0 && topics_.shown &&
+    !topics_.replace_pending && topics_.buffer && topics_.observed_factory &&
+    !topics_.buffer->swapping() && topics_.state.active() == tool.content_id)
+  {
+    const char current = topics_.buffer->current_buffer();
+    const std::size_t index = current == 'b' ? 1 : 0;
+    if ((current == 'a' || current == 'b') && topics_.buffer->visible(index)) {
+      key = kPanelWatchTopicsKey + static_cast<int>(index);
+      where = "Topics";
+      panel = topics_.observed_factory->find(panelCommonName(index == 0 ? "topics:a" : "topics:b"));
+    }
+  }
+  PanelSeen reported = PanelSeen::Unknown;
+  QarGuiPanelState state = QAR_GUI_PANEL_STATE_VISIBLE;
+  if (panel && panel->reported_state(state)) {
+    switch (state) {
+      case QAR_GUI_PANEL_STATE_VISIBLE:
+        reported = PanelSeen::Visible;
+        break;
+      case QAR_GUI_PANEL_STATE_MINIMIZED:
+        reported = PanelSeen::Minimized;
+        break;
+      case QAR_GUI_PANEL_STATE_HIDDEN:
+        reported = PanelSeen::Hidden;
+        break;
+      case QAR_GUI_PANEL_STATE_CLOSED:
+        reported = PanelSeen::Closed;
+        break;
+    }
+  }
+  const std::optional<PanelWatch::Change> change = tool.panel_watch.update(key, reported, now);
+  if (change) {
+    appendLog(QString::fromStdString(panel_watch_line(tool.entity.name, where, *change)));
+  }
+}
+
+VelocityPlace QarStreamingPanel::velocityPlace(const ArToolPanel & tool, SteadyTime now) const
+{
+  // The page is its tab: in the strip of the Topics panel (shown while the panel is shown and the
+  // tab is the active one) or popped out into a panel of its own.
+  VelocityPlaceFacts facts;
+  const TopicsTab * tab = topicsTabOf(tool);
+  if (tab != nullptr) {
+    facts.tab_found = true;
+    facts.tab_hidden = tab->hidden;
+    facts.ring_slot = tab->ring_slot;
+    facts.topics_shown = topics_.shown;
+    // The watch follows one panel: the pop-out panel of a popped-out tab, else the Topics panel.
+    (tab->ring_slot >= 0 ? facts.panel_seen : facts.topics_panel_seen) =
+      tool.panel_watch.effective(now);
+    facts.tab_active = topics_.state.active() == tool.content_id;
+    const TopicsTab * shown = topics_.state.find(topics_.state.active());
+    if (shown != nullptr) {
+      facts.active_name = shown->name;
+    }
+  }
+  return velocity_place(facts);
+}
+
+VelocityContext QarStreamingPanel::velocityContext(const ArToolPanel & tool) const
+{
+  VelocityContext context;
+  context.switch_on = tool.auto_send;
+  context.has_publisher = tool.publisher && tool.outgoing_description;
+  context.jog_running = tool.jog.running();
+  return context;
+}
+
+void QarStreamingPanel::settleVelocityLeave(ArToolPanel & tool, const VelocityLeave & leave)
+{
+  JogFacts jog_facts;
+  tool.jog.cancel(std::chrono::steady_clock::now(), &jog_facts);
+  disarmJogDeadline(tool);  // this decision owns the zero; the worker would only repeat it
+  const std::string failure =
+    leave.owed == VelocityOwed::SendZero ? sendVelocityZero(tool) : std::string();
+  if (!failure.empty() && (leave.jog_running || tool.velocity_guard.jog_zero_owed())) {
+    // The zero of a jog is always owed: it is tried again from the tick, then left to the next
+    // page leave.
+    tool.velocity_guard.set_jog_zero_owed(true);
+    tool.jog.owe_zero(std::chrono::steady_clock::now());
+  }
+  appendLog(QString::fromStdString(velocity_leave_line(tool.entity.name, leave, failure)));
+}
+
+void QarStreamingPanel::pageLeft(ArToolPanel & tool, const std::string & why)
+{
+  settleVelocityLeave(tool, tool.velocity_guard.on_event(why, velocityContext(tool)));
+}
+
+void QarStreamingPanel::pageLeftAll(const std::string & why)
+{
+  for (const std::unique_ptr<ArToolPanel> & tool : ar_tools_) {
+    if (tool && tool->velocity_command) {
+      pageLeft(*tool, why);
+    }
+  }
+}
+
+void QarStreamingPanel::tickVelocityJog(ArToolPanel & tool, SteadyTime now)
+{
+  JogFacts facts;
+  const QString name = QString::fromStdString(tool.entity.name);
+  if (tool.jog_deadline) {
+    // The worker thread may have sent the zero while this thread was away: a stalled GUI thread
+    // is the case it exists for. Taking the result never waits.
+    const JogDeadline::Fired fired = tool.jog_deadline->take_fired();
+    if (fired.fired && fired.failure.empty()) {
+      tool.velocity_guard.on_sent(false, std::string(), 0);
+      tool.jog.cancel(now, &facts);
+      tool.jog.zero_sent();
+      appendLog(QString("AR VELOCITY: %1 jog deadline passed without the GUI thread - sent one "
+        "zero velocity from the ROS thread").arg(name));
+    } else if (fired.fired) {
+      appendLog(QString("AR VELOCITY: %1 jog deadline passed without the GUI thread - could not "
+        "send the zero velocity from the ROS thread (%2)")
+        .arg(name, QString::fromStdString(fired.failure)));
+    }
+  }
+  switch (tool.jog.tick(now, &facts)) {
+    case JogStep::None:
+      return;
+    case JogStep::Resend: {
+      // The same message with a fresh stamp, at 10 Hz: a base controller that stops on a command
+      // timeout keeps moving, and a lost event can only stop the motion early.
+      qar_ui_model::UiValue payload = tool.jog_payload;
+      std::string failure;
+      if (!tool.publisher || !tool.outgoing_description) {
+        failure = "no publisher";
+      } else {
+        OutgoingFacts out = outgoingFacts(tool);
+        if (!tool.drive_frame.empty()) {
+          out.default_frame = tool.drive_frame;
+        }
+        prepare_outgoing(payload, *tool.outgoing_description, out);
+        try {
+          const qar_ros_ui::Result published = tool.publisher->publish(payload);
+          if (!published.ok()) {
+            failure = published.message;
+          }
+        } catch (const std::exception & error) {
+          failure = error.what();
+        } catch (...) {
+          failure = "unknown error";
+        }
+      }
+      if (!failure.empty()) {
+        // The motion ends here and its own zero is still owed: it is tried again from the tick (and
+        // by the worker thread at the deadline), then left to the next page leave.
+        tool.jog.cancel(now, &facts);
+        tool.jog.owe_zero(now);
+        tool.velocity_guard.set_jog_zero_owed(true);
+        appendLog(QString("AR VELOCITY: %1 jog %2 stopped - could not re-send (%3)")
+          .arg(name, QString::fromStdString(facts.direction), QString::fromStdString(failure)));
+      }
+      return;
+    }
+    case JogStep::End: {
+      // A jog is a bounded motion: its own zero goes out whatever the page switch says.
+      const std::string failure = sendVelocityZero(tool);
+      const QString seconds = QString::number(facts.elapsed.count() / 1000.0, 'f', 1);
+      if (failure.empty()) {
+        appendLog(QString("AR VELOCITY: %1 jog %2 ended after %3 s (%4 messages) - "
+          "sent one zero velocity").arg(name, QString::fromStdString(facts.direction), seconds)
+          .arg(facts.messages));
+      } else {
+        tool.jog.owe_zero(now);
+        tool.velocity_guard.set_jog_zero_owed(true);
+        appendLog(QString("AR VELOCITY: %1 jog %2 ended after %3 s (%4 messages) - "
+          "could not send the zero velocity (%5)")
+          .arg(name, QString::fromStdString(facts.direction), seconds)
+          .arg(facts.messages).arg(QString::fromStdString(failure)));
+      }
+      return;
+    }
+    case JogStep::RetryZero: {
+      const std::string failure = sendVelocityZero(tool);
+      if (failure.empty()) {
+        appendLog(QString("AR VELOCITY: %1 jog zero velocity sent at try %2")
+          .arg(name).arg(facts.tries));
+      } else if (facts.tries >= kJogZeroTries) {
+        // The guard keeps the debt: the next page leave sends the zero whatever the switch says.
+        appendLog(QString("AR VELOCITY: %1 jog zero velocity could not be sent in %2 tries (%3)")
+          .arg(name).arg(facts.tries).arg(QString::fromStdString(failure)));
+      }
+      return;
+    }
+  }
+}
+
+void QarStreamingPanel::setToolAutoSend(ArToolPanel & tool, bool on)
+{
+  if (tool.auto_send == on) {
+    return;
+  }
+  tool.auto_send = on;
+  appendLog(QString("AR TOOL: %1 page switch '%2' turned %3")
+    .arg(QString::fromStdString(tool.entity.name), QString::fromStdString(tool.auto_send_label),
+      on ? QStringLiteral("on") : QStringLiteral("off")));
+}
+
+void QarStreamingPanel::tickVelocityGuard(SteadyTime now)
+{
+  for (const std::unique_ptr<ArToolPanel> & tool : ar_tools_) {
+    if (!tool || !tool->velocity_command) {
+      continue;
+    }
+    // The browser that sent the last not-zero message: gone (a crash of the viewer, a closed page)
+    // while the session stays, also when another viewer of the page is still connected. Looking
+    // it up never waits for the page.
+    bool browser_present = true;
+    if (tool->velocity_guard.wants_browser_check() && web_panel_server_ &&
+      !tool->velocity_guard.last_page().empty())
+    {
+      const std::shared_ptr<qar_web_panels::PanelSession> page =
+        web_panel_server_->find_panel(tool->velocity_guard.last_page());
+      browser_present = page && page->has_client(tool->velocity_guard.last_client());
+    }
+    watchVelocityPanel(*tool, now);
+    const std::optional<VelocityLeave> leave = tool->velocity_guard.on_tick(
+      velocityPlace(*tool, now), browser_present, velocityContext(*tool));
+    if (leave) {
+      settleVelocityLeave(*tool, *leave);
+    }
+    tickVelocityJog(*tool, now);
+  }
+}
+
+qar_ar_core::IQarUrlPanelFactory & QarStreamingPanel::topicsPanelFactory()
+{
+  if (!topics_.observed_factory) {
+    topics_.observed_factory = std::make_unique<ObservedUrlPanelFactory>(*url_panel_factory_);
+  }
+  return *topics_.observed_factory;
+}
+
+std::shared_ptr<ObservedUrlPanel> QarStreamingPanel::observedTopicsPanel()
+{
+  return topics_.observed_factory ? topics_.observed_factory->find(panelCommonName("topics:a"))
+                                  : nullptr;
+}
+
+void QarStreamingPanel::feedTopicsFrames(SteadyTime now)
+{
+  if (!topicsFramesMode() || !web_panel_server_) {
+    return;
+  }
+  const auto words_of = [](double ms) {
+      return ms < 0.0 ? QStringLiteral("none") : QString::number(ms, 'f', 0);
+    };
+  const double now_s = std::chrono::duration<double>(now.time_since_epoch()).count();
+  for (const std::unique_ptr<ArToolPanel> & tool : ar_tools_) {
+    const TopicsTab * tab = topicsTabOf(*tool);
+    if (tab == nullptr || tab->is_tf || !tool->session) {
+      continue;
+    }
+    const std::string & cid = tool->content_id;
+    const std::size_t viewers = tool->session->client_count();
+    // The frame loads the page of the tool's own session; a tool that is made again (another
+    // publish flag) has another page, and its frame restarts with it.
+    const std::string path =
+      ar_topics::frame_path_of_url(web_panel_server_->page_url(*tool->session));
+    const std::string attempt = cid + " " + path;
+    if (topics_.state.frame_source(cid) != path && topics_.frame_given.insert(attempt).second) {
+      if (topics_.state.set_frame_source(cid, path, viewers, now_s)) {
+        topics_.frame_ready_logged.erase(cid);
+        appendLog(
+          QString("AR TOPICS: tab %1 (%2) in frame %3")
+          .arg(
+            QString::fromStdString(cid), QString::fromStdString(printableText(tab->name, 80)))
+          .arg(tab->frame_slot));
+      } else {
+        appendLog(
+          QString("AR TOPICS: tab %1 (%2) got no frame: the address of its page is not "
+            "acceptable").arg(
+            QString::fromStdString(cid), QString::fromStdString(printableText(tab->name, 80))));
+      }
+    }
+    // A service or an action sends no stream of messages: its page is ready once it is loaded.
+    std::optional<double> last_data;
+    if (tool->entity.kind != RosEntityKind::Topic) {
+      last_data = now_s;
+    } else if (tool->last_data_at.time_since_epoch().count() != 0) {
+      last_data = std::chrono::duration<double>(tool->last_data_at.time_since_epoch()).count();
+    }
+    topics_.state.observe_frame(cid, viewers, last_data, now_s);
+    const FrameReadiness * readiness = topics_.state.frame_readiness(cid);
+    if (readiness != nullptr && readiness->phase() == FramePhase::Ready &&
+      topics_.frame_ready_logged.insert(cid).second)
+    {
+      appendLog(
+        QString("AR TOPICS: frame %1 %2 ready after %3 ms (viewer %4 ms, first data %5 ms)")
+        .arg(tab->frame_slot)
+        .arg(
+          QString::fromStdString(printableText(tab->name, 80)), words_of(readiness->ready_ms()),
+          words_of(readiness->viewer_ms()), words_of(readiness->data_ms())));
+    }
+  }
+  // What the log remembers of a tab that is gone goes with it.
+  const auto gone = [this](const std::string & cid) {return topics_.state.find(cid) == nullptr;};
+  for (auto it = topics_.frame_given.begin(); it != topics_.frame_given.end();) {
+    it = gone(it->substr(0, it->find(' '))) ? topics_.frame_given.erase(it) : std::next(it);
+  }
+  for (auto it = topics_.frame_ready_logged.begin(); it != topics_.frame_ready_logged.end();) {
+    it = gone(*it) ? topics_.frame_ready_logged.erase(it) : std::next(it);
+  }
+}
+
+void QarStreamingPanel::drainTopicsGestures()
+{
+  if (!topics_.observed_factory) {
+    return;
+  }
+  const std::shared_ptr<ObservedUrlPanel> panel = observedTopicsPanel();
+  if (!panel) {
+    return;
+  }
+  // One mutex and a copy: no QarOS call.
+  if (!topics_.gestures_subscribed) {
+    topics_.gestures_subscribed = panel->subscribe_gestures();
+  }
+  std::vector<qar_ar_core::UrlPanelGesture> fresh;
+  panel->drain_gestures(fresh);
+  for (const qar_ar_core::UrlPanelGesture & gesture : fresh) {
+    if (gesture.kind != qar_ar_core::UrlPanelGestureKind::Hover) {
+      topics_.gestures.push_back(gesture);
+    }
+  }
+  // Only the last seconds count: a press looks for a gesture within 600 ms before it.
+  const double clock = qar_ar_core::url_panel_gesture_clock_seconds();
+  topics_.gestures.erase(
+    std::remove_if(
+      topics_.gestures.begin(), topics_.gestures.end(),
+      [clock](const qar_ar_core::UrlPanelGesture & gesture) {
+        return clock - gesture.arrival_seconds > 5.0;
+      }),
+    topics_.gestures.end());
+}
+
+void QarStreamingPanel::collectTopicsPoseReads(SteadyTime now)
+{
+  if (!topics_.observed_factory) {
+    return;
+  }
+  drainTopicsGestures();
+  if (const std::shared_ptr<ObservedUrlPanel> panel = observedTopicsPanel()) {
+    qar_ar_core::PanelOpResult read;
+    while (panel->take_pose_read(read)) {
+      if (topics_.pose_reads_open > 0) {
+        --topics_.pose_reads_open;
+      }
+      if (read.ok) {
+        topics_.topics_read_pose = read.pose;
+        topics_.topics_read_at = now;
+        appendLog(
+          QString("AR POP-OUT: the Topics panel reads back its place (%1)")
+          .arg(vector3Words(read.pose.position)));
+      } else {
+        appendLog(
+          QString("AR POP-OUT: the place of the Topics panel could not be read (%1); the place it "
+            "was given stands").arg(QString::fromStdString(printableText(read.error, 120))));
+      }
+    }
+  }
+  for (int slot = 0; slot < kRingPanels; ++slot) {
+    const std::shared_ptr<ObservedUrlPanel> panel = topics_.observed_factory->find(
+      panelCommonName("topics-ring:" + std::to_string(slot + 1)));
+    if (!panel) {
+      continue;
+    }
+    qar_ar_core::PanelOpResult read;
+    while (panel->take_pose_read(read)) {
+      if (topics_.pose_reads_open > 0) {
+        --topics_.pose_reads_open;
+      }
+      if (read.ok && topics_.ring) {
+        topics_.ring_read_pose[static_cast<std::size_t>(slot)] = read.pose;
+        topics_.ring->note_pose_read(slot, read.pose);
+        appendLog(
+          QString("AR POP-OUT: ring panel %1 reads back its place (%2)")
+          .arg(slot + 1).arg(vector3Words(read.pose.position)));
+      }
+    }
+  }
+}
+
+std::size_t QarStreamingPanel::requestPopOutPoseReads()
+{
+  topics_.pose_reads_open = 0;
+  if (!topics_.observed_factory) {
+    return 0;
+  }
+  std::size_t asked = 0;
+  if (const std::shared_ptr<ObservedUrlPanel> panel = observedTopicsPanel()) {
+    asked += panel->request_pose_read() ? 1 : 0;
+  }
+  if (topics_.ring) {
+    // The next pop-out stands left of the left-most panel, which is the newest pop-out unless a
+    // person moved panels: the newest ones are read, not every panel on show (a press must not
+    // make a dozen Hub reads).
+    std::vector<int> on_show;
+    for (int slot = 0; slot < kRingPanels; ++slot) {
+      const RingSlotState state = topics_.ring->state(slot);
+      if (state == RingSlotState::Loading || state == RingSlotState::Showing ||
+        state == RingSlotState::Shown)
+      {
+        on_show.push_back(slot);
+      }
+    }
+    std::stable_sort(
+      on_show.begin(), on_show.end(),
+      [this](int a, int b) {
+        return topics_.ring_started_at[static_cast<std::size_t>(a)] >
+               topics_.ring_started_at[static_cast<std::size_t>(b)];
+      });
+    if (on_show.size() > kPopOutPoseReadsMax) {
+      on_show.resize(kPopOutPoseReadsMax);
+    }
+    for (const int slot : on_show) {
+      const std::shared_ptr<ObservedUrlPanel> panel = topics_.observed_factory->find(
+        panelCommonName("topics-ring:" + std::to_string(slot + 1)));
+      asked += panel && panel->request_pose_read() ? 1 : 0;
+    }
+  }
+  topics_.pose_reads_open = asked;
+  return asked;
+}
+
+bool QarStreamingPanel::choosePopOutPresser()
+{
+  // The tap of the press itself sits in the adapter's queue until the next tick: take it first.
+  drainTopicsGestures();
+  std::vector<PresserCandidate> candidates;
+  for (const QarPeerId & id : live_peers_) {
+    PresserCandidate candidate;
+    candidate.peer = id;
+    QarVector3 gaze{};
+    if (!currentHeadOf(id, candidate.head, gaze)) {
+      continue;
+    }
+    candidate.gaze = gaze;
+    double newest = -1.0;
+    for (const qar_ar_core::UrlPanelGesture & gesture : topics_.gestures) {
+      if (qar_ogre_streaming::peer_id_equal(gesture.source_peer, id) &&
+        gesture.arrival_seconds > newest)
+      {
+        newest = gesture.arrival_seconds;
+      }
+    }
+    if (newest >= 0.0) {
+      candidate.last_gesture_s = newest;
+    }
+    candidates.push_back(candidate);
+  }
+  const PresserChoice choice = choose_presser(
+    candidates, topics_.placement.pose.position, qar_ar_core::url_panel_gesture_clock_seconds());
+  if (choice.index < 0) {
+    topics_.presser.reset();
+    return false;
+  }
+  const PresserCandidate & who = candidates[static_cast<std::size_t>(choice.index)];
+  TopicsHost::Presser presser;
+  presser.head = who.head;
+  presser.who = "peer " + shortPeerWords(who.peer).toStdString() + " (" +
+    to_string(choice.source) + ")";
+  topics_.presser = presser;
+  if (topics_.ring) {
+    topics_.ring->set_presser(presser.head, presser.who);
+  }
+  return true;
+}
+
+void QarStreamingPanel::tickTopicsPanel(SteadyTime now)
+{
+  // A topic with no message for 5 s is stale: its tab says so, and the page keeps the last values.
+  for (const std::unique_ptr<ArToolPanel> & tool : ar_tools_) {
+    const TopicsTab * tab = topicsTabOf(*tool);
+    if (tab == nullptr || tool->entity.kind != RosEntityKind::Topic || !tool->subscription) {
+      continue;
+    }
+    const SteadyTime since = tool->last_data_at.time_since_epoch().count() != 0
+      ? tool->last_data_at : tool->exposed_at;
+    const bool stale = now - since > kTopicStaleAfter;
+    if (tab->stale != stale) {
+      topics_.state.set_stale(tool->content_id, stale);
+    }
+  }
+  if (!topics_.policy_read) {
+    readTopicsPolicy();
+  }
+  tickTfTree(now);
+  tickFrameOptions(now);
+  tickVelocityGuard(now);
+  feedTopicsFrames(now);
+  // What changed in the chrome goes to every page that is served; a page that is made now takes
+  // the whole document.
+  const std::vector<qar_ui_model::PatchEntry> chrome = topics_.state.update();
+
+  const bool ready = live_stream_mode_ && sessionReadyForPanels() && web_panel_server_ &&
+    web_panel_server_->is_running();
+  // The QarOS panels are made in the order they were queued: the AR control panel comes first.
+  bool control_made = ar_control_session_ == nullptr;
+  for (const ArControlInstance & instance : control_instances_) {
+    control_made = control_made || static_cast<bool>(instance.adapter);
+  }
+
+  if (!topics_.buffer) {
+    // A hidden panel is made as well when a tab is popped out: its ring panels need its place.
+    if (ready && control_made && (topics_.shown || topics_.state.popped_count() > 0) &&
+      now >= topics_.compose_retry_at)
+    {
+      // The page of the Frames policy is made once and holds every topic; the composed page is
+      // made again for each change of the tabs.
+      if (!topics_.composed ||
+        (!topicsFramesMode() && topics_.composed_version != topics_.state.composition_version()))
+      {
+        composeTopicsPage(now);
+      }
+      if (topics_.composed && placeTopicsPanel(now)) {
+        ensureUrlPanelFactory();
+        if (url_panel_factory_) {
+          TopicsBufferConfig config;
+          config.policy = topics_.update;
+          config.common_name_a = panelCommonName("topics:a");
+          config.common_name_b = panelCommonName("topics:b");
+          topics_.buffer = std::make_unique<ArTopicsBuffer>(topicsPanelFactory(), config);
+          topics_.buffer->set_shown(topics_.shown, now);
+          topics_.buffer->set_placement(topics_.placement);
+          topics_.noted_version = topics_.state.composition_version();
+          topics_.buffer->show_page(topics_.page, now);
+        }
+      }
+    }
+  } else {
+    const std::uint64_t version = topics_.state.composition_version();
+    if (version != topics_.noted_version) {
+      topics_.noted_version = version;
+      topics_.buffer->note_composition_change(now);
+    }
+    if (topics_.buffer->compose_due(now) && now >= topics_.compose_retry_at) {
+      composeTopicsPage(now);
+      if (topics_.composed_version == version && placeTopicsPanel(now)) {
+        topics_.buffer->set_placement(topics_.placement);
+        topics_.buffer->show_page(topics_.page, now);
+      }
+    }
+    if (topics_.replace_pending) {
+      // The panel was hidden and is switched on: it is placed beside the AR control panel as the
+      // person stands now, and shown there. It is shown where it hangs when that takes 2 s.
+      const bool late = now - topics_.replace_since >= std::chrono::seconds(2);
+      const bool placed_now = placeTopicsPanel(now);
+      if (placed_now || late) {
+        topics_.placed = true;
+        topics_.replace_pending = false;
+        topics_.buffer->set_placement(topics_.placement);
+        topics_.buffer->set_shown(topics_.shown, now);
+      }
+    }
+    topics_.buffer->tick(now);
+    for (const std::string & line : topics_.buffer->take_log()) {
+      appendLog(QString::fromStdString(line));
+    }
+    foldBufferCounters();
+  }
+  tickPopOutRing(now);
+  // The active tab changed without a press on the page (a tab was added, removed or hidden): the
+  // pages get the whole document of the tab that is on show now.
+  std::vector<qar_ui_model::PatchEntry> patch = chrome;
+  if (topics_.state.active() != topics_.active_published) {
+    for (qar_ui_model::PatchEntry & entry : topicsActiveContent()) {
+      patch.push_back(std::move(entry));
+    }
+  }
+  publishTopics(patch);
+}
+
+void QarStreamingPanel::onTopicsEvent(
+  qar_web_panels::PanelSession & session, const qar_web_panels::PanelControlEvent & event)
+{
+  const auto started = std::chrono::steady_clock::now();
+  const std::string & id = event.control.control;
+  const auto refuse = [this, &session, &event](const std::string & text) {
+      session.ack(event, false, text);
+      appendLog(
+        QString("AR TOPICS: refused '%1' - %2")
+        .arg(
+          QString::fromStdString(printableText(event.control.control)),
+          QString::fromStdString(text)));
+    };
+
+  switch (classify_topics_event(id)) {
+    case TopicsEventTarget::Chrome: {
+      const TopicsRouting routing = route_topics_panel_event(event.control);
+      if (!routing.ok) {
+        refuse(routing.error);
+        return;
+      }
+      const TopicsCommand & command = routing.command;
+      switch (command.kind) {
+        case TopicsCommandKind::SelectTab: {
+          const std::string content_id = topics_.state.tab_in_slot(command.slot);
+          if (content_id.empty()) {
+            refuse("no tab in this slot");
+            return;
+          }
+          topics_.state.set_active(content_id);
+          // The tab shows within a blink: the active tab and the whole document of its content go
+          // out in one frame, and no QarOS call is made.
+          publishTopicsChrome(true);
+          session.ack(event, true, "tab " + content_id);
+          const TopicsTab * tab = topics_.state.find(content_id);
+          appendLog(
+            QString("AR TOPICS: tab -> %1 (%2) in %3 ms")
+            .arg(
+              QString::fromStdString(content_id),
+              QString::fromStdString(tab != nullptr ? tab->name : std::string()))
+            .arg(
+              std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - started).count(), 0, 'f', 1));
+          return;
+        }
+        case TopicsCommandKind::Scroll:
+          topics_.state.scroll(command.step);
+          publishTopicsChrome(false);
+          session.ack(event, true, command.step < 0 ? "tabs to the left" : "tabs to the right");
+          return;
+        case TopicsCommandKind::Remove: {
+          const std::string content_id = topics_.state.active();
+          const TopicsTab * tab = topics_.state.find(content_id);
+          if (tab == nullptr) {
+            refuse("no topic is on show");
+            return;
+          }
+          const std::string name = tab->name;
+          if (tab->is_tf) {
+            topics_.state.remove(content_id);
+          } else if (const ArToolPanel * tool = findArToolByContent(content_id)) {
+            retireExposure(tool->entity.kind, QString::fromStdString(tool->entity.name));
+            Q_EMIT configChanged();
+          } else {
+            topics_.state.remove(content_id);
+          }
+          publishTopicsChrome(true);
+          session.ack(event, true, "removed " + name);
+          appendLog(QString("AR TOPICS: removed %1 from the Topics panel")
+            .arg(QString::fromStdString(name)));
+          ar_control_dirty_ = true;
+          return;
+        }
+        case TopicsCommandKind::PopOut:
+          handlePopOutPress(session, event);
+          return;
+        case TopicsCommandKind::Back:
+          // The back bar of the popped-out TF tree; a topic has its own page and its own bar.
+          if (&session == topics_.tf_page.get()) {
+            handlePopOutBack(ar_topics::kTfContentId, session, event);
+          } else {
+            refuse("this topic is not popped out");
+          }
+          return;
+        case TopicsCommandKind::None:
+          break;
+      }
+      refuse("nothing to do");
+      return;
+    }
+
+    case TopicsEventTarget::Tf: {
+      const TfRouting routing = route_tf_event(event.control);
+      if (!routing.ok) {
+        refuse(routing.error);
+        return;
+      }
+      const TfTreeBridge * bridge = topics_.tf_bridge.get();
+      const TfSnapshot snapshot = bridge != nullptr ? bridge->snapshot(kTfMaxFrames)
+        : TfSnapshot{};
+      const TfApplyResult applied = topics_.tf_view.apply(routing.command, snapshot.now_s);
+      if (!applied.ok) {
+        refuse(applied.refusal);
+        return;
+      }
+      session.ack(event, true, "TF");
+      // The press acts on the rows at once: the document goes out without waiting for the tick.
+      const TfLookupFn lookup = [bridge](const std::string & target, const std::string & source) {
+          if (bridge == nullptr) {
+            TfLookupResult none;
+            none.reason = "not connected";
+            return none;
+          }
+          return bridge->lookup(target, source);
+        };
+      publishTopics(topics_.tf_view.document(snapshot, lookup, snapshot.now_s));
+      return;
+    }
+
+    case TopicsEventTarget::Content: {
+      std::string content_id;
+      qar_ui_model::ControlBody inner;
+      if (!split_content_event(event.control, topics_.state.composition(), content_id, inner)) {
+        refuse("unknown control '" + printableText(id) + "'");
+        return;
+      }
+      ArToolPanel * tool = findArToolByContent(content_id);
+      if (tool == nullptr) {
+        refuse("this tool has been removed");
+        return;
+      }
+      qar_web_panels::PanelControlEvent inner_event = event;
+      inner_event.control = inner;
+      const ControlRouting routing = tool->router->route(inner);
+      if (!routing.ok) {
+        refuse(routing.error);
+        return;
+      }
+      executeControlIntent(*tool, routing.intent, inner_event, session);
+      return;
+    }
+
+    case TopicsEventTarget::Unknown:
+      break;
+  }
+  refuse("unknown control '" + printableText(id) + "'");
+}
+
+// ---------------------------------------------------------------------------
+// The pop-out ring
+// ---------------------------------------------------------------------------
+// A tab of the Topics panel can leave the strip and be shown by a web panel of its own, one of
+// twelve (one for every tab). The ring (ar_popout_ring.hpp) makes and moves those panels; this
+// part gives it the topics, their pages and the poses of the circle, and keeps the state of the
+// Topics panel and the back bar of the popped-out page in step with it. A ring panel is made
+// hidden, ahead of its use or at the first pop-out that needs it, and is never closed in a
+// session. Every call on its panels is queued by the ring for the thread that owns the QarOS
+// session; nothing here waits.
+
+qar_ar_core::UrlPanelPlacement QarStreamingPanel::ringTopicsPlacement(SteadyTime now) const
+{
+  qar_ar_core::UrlPanelPlacement placement = topics_.placement;
+  if (topics_.topics_read_pose.has_value() && now - topics_.topics_read_at < kPoseReadFresh) {
+    placement.pose = *topics_.topics_read_pose;
+  }
+  return placement;
+}
+
+void QarStreamingPanel::tickPopOutRing(SteadyTime now)
+{
+  if (!topics_.buffer || !url_panel_factory_ || !web_panel_server_) {
+    return;
+  }
+  if (!topics_.ring) {
+    RingConfig config;
+    config.policy = topics_.update;
+    config.navigate_visible = topics_.ring_nav_visible;
+    for (int slot = 0; slot < kRingPanels; ++slot) {
+      config.common_names[static_cast<std::size_t>(slot)] =
+        panelCommonName("topics-ring:" + std::to_string(slot + 1));
+    }
+    topics_.ring = std::make_unique<ArPopoutRing>(topicsPanelFactory(), config);
+    topics_.ring_made_seen = 0;
+    topics_.ring_reattached_seen = 0;
+    topics_.ring_spare_wanted = false;
+  }
+  // The page that a spare shows until it is given a topic's: served once, for the whole run.
+  if (topics_.update != WebPanelUpdate::InPlace && !topics_.ring_spare_url_given &&
+    now >= topics_.spare_retry_at)
+  {
+    if (!topics_.spare_page) {
+      qar_ui_model::UiModel model;
+      model.root = qar_ui_model::widgets::panel(kRingSparePanelId, "Topic");
+      model.root.add(qar_ui_model::widgets::label("rs_text", "Topic"));
+      std::string error;
+      topics_.spare_page = web_panel_server_->add_panel(model, &error);
+      if (!topics_.spare_page) {
+        topics_.spare_retry_at = now + std::chrono::seconds(5);
+        appendLog(
+          QString("AR PANELS: the page of the spare ring panels could not be served - %1; trying "
+            "again every 5 s").arg(QString::fromStdString(error)));
+      }
+    }
+    if (topics_.spare_page) {
+      topics_.ring->set_spare_url(web_panel_server_->page_url(*topics_.spare_page));
+      topics_.ring_spare_url_given = true;
+    }
+  }
+  // The place the Topics panel was last read at (by a press on `Pop out`) is where it stands; until
+  // then, and again after ten seconds, the place it was given.
+  topics_.ring->set_topics_placement(ringTopicsPlacement(now));
+  collectTopicsPoseReads(now);
+  // The pop-outs lie on the left of the Topics panel as the head of the person who pressed `Pop
+  // out` sees it, and while nobody has pressed (a restore) as the nearest head sees it: the same
+  // head that the window shuffle is pushed away from.
+  if (topics_.presser.has_value()) {
+    topics_.ring->set_presser(topics_.presser->head, topics_.presser->who);
+  } else {
+    const qar_qt_streaming::seam::Vector3 at_topics{
+      topics_.placement.pose.position.x, topics_.placement.pose.position.y,
+      topics_.placement.pose.position.z};
+    qar_qt_streaming::seam::Vector3 head{};
+    double metres = 0.0;
+    std::optional<QarVector3> viewer;
+    if (nearestHead(at_topics, head, metres)) {
+      viewer = QarVector3{head.x, head.y, head.z};
+    }
+    topics_.ring->set_viewer(viewer);
+  }
+  // The first spare is made when the Topics panel has its panel on show; the next right after one
+  // was taken (the ring asks for it itself).
+  if (!topics_.ring_spare_wanted && (topics_.buffer->visible(0) || topics_.buffer->visible(1))) {
+    topics_.ring_spare_wanted = true;
+    topics_.ring->want_spare(now);
+  }
+  servePopOuts(now);
+  topics_.ring->tick(now, topics_.ring_motion);
+  for (const std::string & line : topics_.ring->take_log()) {
+    appendLog(QString::fromStdString(line));
+  }
+  foldRingCounters();
+}
+
+void QarStreamingPanel::foldBufferCounters()
+{
+  if (!topics_.buffer) {
+    return;
+  }
+  const WebPanelCounters & counters = topics_.buffer->counters();
+  if (counters.made == topics_.made_seen && counters.reattached == topics_.reattached_seen) {
+    return;
+  }
+  web_panels_made_.topics += counters.made - topics_.made_seen;
+  web_panels_made_.reattached += counters.reattached - topics_.reattached_seen;
+  topics_.made_seen = counters.made;
+  topics_.reattached_seen = counters.reattached;
+  logWebPanelsMade();
+}
+
+void QarStreamingPanel::foldRingCounters()
+{
+  if (!topics_.ring) {
+    return;
+  }
+  const WebPanelCounters & counters = topics_.ring->counters();
+  if (counters.made == topics_.ring_made_seen &&
+    counters.reattached == topics_.ring_reattached_seen)
+  {
+    return;
+  }
+  web_panels_made_.ring += counters.made - topics_.ring_made_seen;
+  web_panels_made_.reattached += counters.reattached - topics_.ring_reattached_seen;
+  topics_.ring_made_seen = counters.made;
+  topics_.ring_reattached_seen = counters.reattached;
+  logWebPanelsMade();
+}
+
+void QarStreamingPanel::releasePopOutRing()
+{
+  for (const TopicsHost::PendingPopOut & pending : topics_.pending_popouts) {
+    answerPressLater(
+      pending.origin_token, pending.client_id, pending.seq, false, "the QarOS session ended");
+  }
+  topics_.pending_popouts.clear();
+  topics_.presser.reset();
+  topics_.state.set_popout_pending(false);
+  if (!topics_.ring) {
+    return;
+  }
+  // Hidden and let go, so that the Hub keeps the panels by name. A tab that is popped out stays
+  // so in the state: the ring that the next session makes is given it again.
+  foldRingCounters();
+  topics_.ring->detach_all();
+  for (const std::string & line : topics_.ring->take_log()) {
+    appendLog(QString::fromStdString(line));
+  }
+  topics_.ring.reset();
+  topics_.ring_made_seen = 0;
+  topics_.ring_reattached_seen = 0;
+  topics_.ring_spare_wanted = false;
+  topics_.ring_spare_url_given = false;
+}
+
+void QarStreamingPanel::answerPressLater(
+  const std::string & origin_token, std::uint64_t client_id, std::uint64_t seq, bool ok,
+  const std::string & text)
+{
+  if (!web_panel_server_) {
+    return;
+  }
+  // The page is found again by its token: it may have been replaced since the press.
+  if (const auto page = web_panel_server_->find_panel(origin_token)) {
+    page->ack(client_id, seq, ok, text);
+  }
+}
+
+QarPose QarStreamingPanel::ringSlotPose(int slot, bool log_raise)
+{
+  // Only the first slots have a circle slot (topics_.layout holds the Topics panel and those).
+  const int clamped = std::clamp(slot, 0, kArRingPlaces - 1);
+  const GroundedPose grounded = liftAboveGround(
+    topics_.layout[static_cast<std::size_t>(clamped) + 1], topics_.placement.size.height_meters);
+  if (log_raise) {
+    logGroundRaise(QString("ring %1").arg(clamped + 1), grounded);
+  }
+  return grounded.pose;
+}
+
+std::optional<QarPose> QarStreamingPanel::keptPlaceOfSlot(int slot, bool log_raise)
+{
+  if (slot < 0 || slot >= kArRingPlaces ||
+    !saved_places_[static_cast<std::size_t>(slot) + 1].has_value())
+  {
+    return std::nullopt;
+  }
+  return ringSlotPose(slot, log_raise);
+}
+
+bool QarStreamingPanel::popOutIsPending(const std::string & content_id) const
+{
+  return std::any_of(
+    topics_.pending_popouts.begin(), topics_.pending_popouts.end(),
+    [&content_id](const TopicsHost::PendingPopOut & pending) {
+      return pending.content_id == content_id;
+    });
+}
+
+bool QarStreamingPanel::popOutSlotIsPending(int slot) const
+{
+  return std::any_of(
+    topics_.pending_popouts.begin(), topics_.pending_popouts.end(),
+    [slot](const TopicsHost::PendingPopOut & pending) {return pending.slot == slot;});
+}
+
+bool QarStreamingPanel::ensureTfPopOutPage(std::string & url, std::string & why)
+{
+  if (!web_panel_server_ || !web_panel_server_->is_running()) {
+    why = "the page server is not running";
+    return false;
+  }
+  if (!topics_.tf_page) {
+    // The TF section as a page of its own: the back bar, then the section with the paths of the
+    // composed page, so that one document feeds both.
+    qar_ui_model::UiModel model;
+    model.root = qar_ui_model::widgets::panel(kTfPopOutPanelId, ar_topics::kTextTf);
+    model.root.add(make_tf_section());
+    model.initial_data = make_tf_initial_document();
+    std::string error;
+    std::shared_ptr<qar_web_panels::PanelSession> session =
+      web_panel_server_->add_panel(with_popout_back_bar(model), &error);
+    if (!session) {
+      why = "the page of the TF tree could not be served: " + error;
+      return false;
+    }
+    session->set_control_sink(this);
+    connect(
+      session.get(), &qar_web_panels::PanelSession::client_count_changed, this,
+      [this, viewers = ViewerRise{}](std::size_t count) mutable {
+        if (viewers.update(count)) {
+          onPopOutPageConnected(ar_topics::kTfContentId);
+        }
+      });
+    // What the section holds now: the page takes the changes that follow.
+    std::vector<qar_ui_model::PatchEntry> patch;
+    for (const qar_ui_model::UiObjectEntry & entry : topics_.tf_view.full_document().entries()) {
+      patch.push_back({entry.key, entry.value});
+    }
+    if (!patch.empty() && !session->publish(std::move(patch), &error)) {
+      appendLog(
+        QString("AR TOPICS: the page of the popped-out TF tree could not be filled - %1")
+        .arg(QString::fromStdString(error)));
+    }
+    topics_.tf_page = std::move(session);
+  }
+  url = web_panel_server_->page_url(*topics_.tf_page);
+  return true;
+}
+
+void QarStreamingPanel::setPopOutBar(const std::string & content_id, bool shown)
+{
+  // Written to the page of the tab itself, never to the composed page: the bar belongs to the page
+  // that a ring panel shows.
+  std::shared_ptr<qar_web_panels::PanelSession> session;
+  std::string name;
+  if (content_id == ar_topics::kTfContentId) {
+    session = topics_.tf_page;
+    name = ar_topics::kTextTf;
+  } else if (const ArToolPanel * tool = findArToolByContent(content_id)) {
+    session = tool->session;
+    name = tool->entity.name;
+  }
+  if (!session) {
+    return;
+  }
+  if (shown) {
+    session->set_value(
+      ar_topics::kPathPopOutName, qar_ui_model::UiValue(cut_left(name, kPopOutNameChars)));
+  }
+  session->set_value(ar_topics::kPathPopOutShow, qar_ui_model::UiValue(shown));
+}
+
+PopOutResult QarStreamingPanel::startPopOut(
+  const std::string & content_id, int slot, SteadyTime now, bool restore, std::string & why)
+{
+  why.clear();
+  // A refusal before the ring is asked gives the place the press reserved back.
+  const auto refuse = [this, &content_id, &why](const std::string & text) {
+      why = text;
+      if (topics_.ring) {
+        topics_.ring->cancel_reservation(content_id);
+      }
+      return PopOutResult::Refused;
+    };
+  const TopicsTab * tab = topics_.state.find(content_id);
+  if (tab == nullptr) {
+    return refuse("no such topic");
+  }
+  if (!topics_.ring || !web_panel_server_) {
+    return refuse(kRefusalPopOutNotReady);
+  }
+  const std::string name = tab->name;
+  std::string url;
+  if (tab->is_tf) {
+    if (!ensureTfPopOutPage(url, why)) {
+      return refuse(why);
+    }
+  } else {
+    const ArToolPanel * tool = findArToolByContent(content_id);
+    if (tool == nullptr || !tool->session) {
+      return refuse("this tool has been removed");
+    }
+    url = web_panel_server_->page_url(*tool->session);
+  }
+  // A place that the configuration holds for the slot is kept; every other pop-out is placed by
+  // the ring, left of the left-most panel on show and of the places reserved for earlier presses.
+  // (A start that is asked again every tick does not log: the raise is logged once, at the start.)
+  const std::optional<QarPose> kept = keptPlaceOfSlot(slot, false);
+  qar_ar_core::UrlPanelPlacement from = topics_.placement;
+  if (topics_.topics_read_pose.has_value() && now - topics_.topics_read_at < kPoseReadFresh) {
+    from.pose = *topics_.topics_read_pose;  // the panel moves out of where it stands
+  }
+  if (restore && kept.has_value()) {
+    from.pose = *kept;  // the panel appears where it belongs: no motion to see
+  }
+  // A restore (nobody pressed) has no 3 s refusal: the ring waits for its panel up to its own
+  // bound.
+  const PopOutResult result = topics_.ring->pop_out(
+    slot, content_id, url, name, from, kept, now, why, restore);
+  if (result != PopOutResult::Started) {
+    return result;
+  }
+  if (kept.has_value()) {
+    keptPlaceOfSlot(slot, true);  // the same pose again, to log its ground raise once
+  }
+  if (!restore) {
+    std::string state_why;
+    if (topics_.state.pop_out(content_id, state_why, slot) < 0) {
+      topics_.ring->remove(content_id, now);
+      why = state_why;
+      return PopOutResult::Refused;
+    }
+  }
+  topics_.ring_started_at[static_cast<std::size_t>(slot)] = now;
+  setPopOutBar(content_id, true);
+  ar_control_dirty_ = true;
+  refreshExposureList();
+  return PopOutResult::Started;
+}
+
+void QarStreamingPanel::handlePopOutPress(
+  qar_web_panels::PanelSession & session, const qar_web_panels::PanelControlEvent & event)
+{
+  const SteadyTime now = std::chrono::steady_clock::now();
+  const auto refuse = [this, &session, &event](const std::string & text) {
+      session.ack(event, false, text);
+      appendLog(QString("AR TOPICS: refused 'tp_popout' - %1").arg(QString::fromStdString(text)));
+    };
+  const std::string content_id = topics_.state.active();
+  const TopicsTab * tab = topics_.state.find(content_id);
+  if (tab == nullptr) {
+    refuse("no topic is on show");
+    return;
+  }
+  // A burst of presses is allowed: every topic has its own slot and its own reserved place. The
+  // same topic twice is one press too many.
+  if (popOutIsPending(content_id)) {
+    refuse("This topic is opening: wait a moment");
+    return;
+  }
+  if (!topics_.ring) {
+    refuse(kRefusalPopOutNotReady);
+    return;
+  }
+  // A hidden spare first, else the lowest slot that is free (its panel is made by the next tick,
+  // and the press asks again). A slot that neither the state nor the ring holds, and that no
+  // earlier press waits for, is free; a panel that is still on its way back is not.
+  const int slot = topics_.ring->pick_slot(
+    [this](int candidate) {
+      return topics_.state.ring_content(candidate).empty() && !popOutSlotIsPending(candidate);
+    });
+  if (slot < 0) {
+    refuse(
+      topics_.state.popped_count() + topics_.pending_popouts.size() >=
+      static_cast<std::size_t>(kRingPanels)
+      ? std::string(ar_topics::kRefusalRingFull)
+      : std::string("A pop-out panel is still returning: press again"));
+    return;
+  }
+  const std::string name = tab->name;
+  // The pop-out stands left of the left-most panel as the person who pressed sees it, facing that
+  // person: who pressed is found now. Its place is reserved now, before anything is waited for, so
+  // that the next press stands beside it, even before its panel is on show.
+  choosePopOutPresser();
+  topics_.ring->set_topics_placement(ringTopicsPlacement(now));
+  topics_.ring->reserve_place(content_id, keptPlaceOfSlot(slot, false), now);
+  // The places of the panels it is placed by are read back first (up to 500 ms; the places the host
+  // set stand when a read does not come). The reads of an earlier press of a burst are used while
+  // they are open or fresh. When the reads end, servePopOuts() reserves the places of the waiting
+  // presses again from what was read.
+  bool reading = topics_.pose_reads_open > 0 && now < topics_.reads_until;
+  if (!reading && now - topics_.reads_asked_at >= kPoseReadReuse && requestPopOutPoseReads() > 0) {
+    topics_.reads_asked_at = now;
+    topics_.reads_until = now + kPoseReadWait;
+    reading = true;
+  }
+  const auto wait_for_it = [&](bool reads) {
+      TopicsHost::PendingPopOut pending;
+      pending.content_id = content_id;
+      pending.slot = slot;
+      pending.origin_token = session.token();
+      pending.client_id = event.client_id;
+      pending.seq = event.seq;
+      pending.reading = reads;
+      pending.reads_until = topics_.reads_until;
+      topics_.pending_popouts.push_back(pending);
+      topics_.state.set_popout_pending(true);
+      publishTopicsChrome(false);
+    };
+  if (reading) {
+    wait_for_it(true);
+    appendLog(
+      QString("AR POP-OUT: pressed on %1 (%2): slot %3, place reserved (%4 reserved), reading the "
+        "places of the panels first (at most 500 ms)")
+      .arg(QString::fromStdString(content_id), QString::fromStdString(name)).arg(slot + 1)
+      .arg(static_cast<qulonglong>(topics_.ring->reserved_count())));
+    return;
+  }
+  std::string why;
+  const PopOutResult result = startPopOut(content_id, slot, now, false, why);
+  switch (result) {
+    case PopOutResult::Started:
+      if (topics_.pending_popouts.empty()) {
+        topics_.presser.reset();
+      }
+      appendLog(
+        QString("AR POP-OUT: pressed on %1 (%2): slot %3")
+        .arg(QString::fromStdString(content_id), QString::fromStdString(name)).arg(slot + 1));
+      publishTopicsChrome(true);
+      session.ack(event, true, "popped out");
+      return;
+    case PopOutResult::NotReady:
+      // The press is answered when the panel takes the topic, or after 3 s: the button reads
+      // `Opening ...` meanwhile, and the place stays reserved.
+      wait_for_it(false);
+      appendLog(
+        QString("AR POP-OUT: pressed on %1 (%2): the panel of slot %3 is not made yet, asked "
+          "again at every tick")
+        .arg(QString::fromStdString(content_id), QString::fromStdString(name)).arg(slot + 1));
+      return;
+    case PopOutResult::Refused:
+      break;
+  }
+  topics_.ring->cancel_reservation(content_id);
+  if (topics_.pending_popouts.empty()) {
+    topics_.presser.reset();
+  }
+  refuse(why);
+}
+
+void QarStreamingPanel::handlePopOutBack(
+  const std::string & content_id, qar_web_panels::PanelSession & session,
+  const qar_web_panels::PanelControlEvent & event)
+{
+  const TopicsTab * tab = content_id.empty() ? nullptr : topics_.state.find(content_id);
+  if (tab == nullptr || tab->ring_slot < 0) {
+    session.ack(event, false, "this topic is not popped out");
+    appendLog(QString("AR TOPICS: refused 'tp_back' - this topic is not popped out"));
+    return;
+  }
+  returnPopOut(content_id, std::chrono::steady_clock::now());
+  publishTopicsChrome(true);
+  session.ack(event, true, "back");
+}
+
+void QarStreamingPanel::returnPopOut(const std::string & content_id, SteadyTime now)
+{
+  const TopicsTab * tab = content_id.empty() ? nullptr : topics_.state.find(content_id);
+  if (tab == nullptr || tab->ring_slot < 0) {
+    return;
+  }
+  // The tab is in the strip at once, as the active tab; the panel moves back to the Topics panel
+  // and is hidden. The Topics panel is shown if it was hidden.
+  topics_.state.back(content_id);
+  if (topics_.ring) {
+    topics_.ring->back(content_id, topics_.placement.pose, now);
+  }
+  setPopOutBar(content_id, false);
+  if (!topics_.shown) {
+    wantTopicsPanel(true);
+  }
+  ar_control_dirty_ = true;
+  refreshExposureList();
+}
+
+void QarStreamingPanel::dropPopOut(const std::string & content_id, SteadyTime now)
+{
+  if (content_id.empty()) {
+    return;
+  }
+  if (topics_.ring) {
+    topics_.ring->remove(content_id, now);  // nothing when the ring does not hold the tab
+  }
+  const TopicsTab * tab = topics_.state.find(content_id);
+  if (tab != nullptr && tab->ring_slot >= 0) {
+    setPopOutBar(content_id, false);
+  }
+}
+
+void QarStreamingPanel::onPopOutPageConnected(const std::string & content_id)
+{
+  if (topics_.ring && !content_id.empty()) {
+    topics_.ring->on_page_connected(content_id, std::chrono::steady_clock::now());
+  }
+}
+
+void QarStreamingPanel::servePopOuts(SteadyTime now)
+{
+  // 1. The presses that wait: for the pose reads, or for their panel. They start in the order of
+  //    the presses; each has its place reserved and its slot, so none depends on another.
+  if (!topics_.pending_popouts.empty()) {
+    const bool reads_open = topics_.pose_reads_open > 0 && now < topics_.reads_until;
+    // The first tick after the reads that the presses asked for are over: the places that were
+    // reserved at the presses were worked out from the poses known then. A Topics panel or a
+    // pop-out that the person moved is read back by now (collectTopicsPoseReads() ran earlier in
+    // this tick), so every waiting press gives its place up and reserves it again, in the order of
+    // the presses, from the poses that were read.
+    const bool reads_ended = !reads_open && std::any_of(
+      topics_.pending_popouts.begin(), topics_.pending_popouts.end(),
+      [](const TopicsHost::PendingPopOut & pending) {return pending.reading;});
+    if (reads_ended) {
+      topics_.ring->set_topics_placement(ringTopicsPlacement(now));
+      for (const TopicsHost::PendingPopOut & pending : topics_.pending_popouts) {
+        topics_.ring->cancel_reservation(pending.content_id);
+      }
+      std::size_t reserved_again = 0;
+      for (const TopicsHost::PendingPopOut & pending : topics_.pending_popouts) {
+        const TopicsTab * tab = topics_.state.find(pending.content_id);
+        if (tab != nullptr && !tab->hidden && tab->ring_slot < 0 &&
+          topics_.ring->reserve_place(
+            pending.content_id, keptPlaceOfSlot(pending.slot, false), now))
+        {
+          ++reserved_again;
+        }
+      }
+      appendLog(
+        QString("AR POP-OUT: the places of the panels were read: %1 waiting press(es) reserved "
+          "their places again").arg(static_cast<qulonglong>(reserved_again)));
+    }
+    std::vector<TopicsHost::PendingPopOut> waiting;
+    for (TopicsHost::PendingPopOut pending : topics_.pending_popouts) {
+      const TopicsTab * tab = topics_.state.find(pending.content_id);
+      bool done = false;
+      bool ok = false;
+      std::string text;
+      if (tab == nullptr || tab->hidden || tab->ring_slot >= 0) {
+        done = true;
+        text = "the topic has left the Topics panel";
+        topics_.ring->cancel_reservation(pending.content_id);
+      } else if (pending.reading && reads_open) {
+        // The places of the panels are being read back: the press waits for them, 500 ms at most.
+      } else {
+        pending.reading = false;
+        const PopOutResult result = startPopOut(pending.content_id, pending.slot, now, false, text);
+        done = result != PopOutResult::NotReady;
+        ok = result == PopOutResult::Started;
+        if (ok) {
+          text = "popped out";
+        }
+      }
+      if (!done) {
+        waiting.push_back(pending);
+        continue;
+      }
+      answerPressLater(pending.origin_token, pending.client_id, pending.seq, ok, text);
+      if (!ok) {
+        appendLog(QString("AR TOPICS: refused 'tp_popout' - %1").arg(QString::fromStdString(text)));
+      }
+    }
+    topics_.pending_popouts = std::move(waiting);
+    if (topics_.pending_popouts.empty()) {
+      topics_.presser.reset();
+      topics_.state.set_popout_pending(false);
+    }
+  }
+  // 2. A tab that is popped out in the state and that the ring does not hold: a restore, or a ring
+  //    that was made again after the session was joined again. It is placed at its slot; its panel
+  //    may take long (the ring makes one at a time), so it waits up to kRestoreWait, not 3 s.
+  for (int slot = 0; slot < kRingPanels; ++slot) {
+    const std::string content_id = topics_.state.ring_content(slot);
+    if (content_id.empty() || topics_.ring->slot_of(content_id) >= 0) {
+      continue;
+    }
+    // The pop-outs of a restore come one a second, a calm pace on purpose.
+    if (restore_popouts_open_ && now < restore_popout_at_) {
+      break;
+    }
+    std::string why;
+    const PopOutResult result = startPopOut(content_id, slot, now, true, why);
+    if (result == PopOutResult::Started && restore_popouts_open_) {
+      restore_popout_at_ = now + kRestorePopOutSpacing;
+    }
+    if (result == PopOutResult::Refused) {
+      appendLog(
+        QString("AR POP-OUT: %1 could not be popped out into slot %2 - %3; its tab is back in the "
+          "strip")
+        .arg(QString::fromStdString(content_id)).arg(slot + 1).arg(QString::fromStdString(why)));
+      returnPopOut(content_id, now);
+    } else if (result == PopOutResult::NotReady) {
+      break;  // the panels are made one at a time: the next tab waits for this one
+    }
+  }
+  // 3. A panel that was to be made at the press, or that a restore waited for, and could not be.
+  for (const std::string & content_id : topics_.ring->take_failed()) {
+    appendLog(
+      QString("AR POP-OUT: %1 got no panel; its tab is back in the strip")
+      .arg(QString::fromStdString(content_id)));
+    returnPopOut(content_id, now);
   }
 }
 
@@ -12703,7 +16569,7 @@ void QarStreamingPanel::checkVisibilityOutcomes()
     if (!done) {
       // The page may still show the switch the way the operator turned it.
       for (PendingToggle & toggle : control_toggles_) {
-        if (!toggle.tool && toggle.key == failure.key) {
+        if (toggle.key == failure.key) {
           toggle.failed = true;
         }
       }
@@ -12726,9 +16592,18 @@ void QarStreamingPanel::refuseArControl(
     .arg(
       QString::fromStdString(printableText(event.control.control)),
       QString::fromStdString(error)));
+  ArControlPage * const page = controlPageOf(session, nullptr);
+  if (page == nullptr) {
+    return;
+  }
+  // The page that sent the event says why, as its notice, for a few seconds.
+  constexpr std::chrono::seconds kRefusalShown(6);
+  page->refusal = error;
+  page->refusal_until = std::chrono::steady_clock::now() + kRefusalShown;
+  ar_control_dirty_ = true;
   // The page writes the value it was given into its own copy of the data before it asks, so a
   // refused switch would go on showing the new value. The whole document says what is true.
-  const std::vector<qar_ui_model::PatchEntry> truth = ar_control_state_.resync_patch();
+  const std::vector<qar_ui_model::PatchEntry> truth = page->state.resync_patch();
   if (!truth.empty()) {
     session.publish(truth);
   }
@@ -12736,7 +16611,7 @@ void QarStreamingPanel::refuseArControl(
 
 void QarStreamingPanel::acceptArControl(
   qar_web_panels::PanelSession & session, const qar_web_panels::PanelControlEvent & event,
-  const std::string & text)
+  const std::string & text, bool as_answer)
 {
   session.ack(event, true, text);
   appendLog(
@@ -12744,17 +16619,22 @@ void QarStreamingPanel::acceptArControl(
     .arg(
       QString::fromStdString(printableText(event.control.control)),
       QString::fromStdString(text)));
+  if (as_answer) {
+    // Only the page that sent the command is answered.
+    constexpr std::chrono::seconds kAnswerShown(6);
+    if (ArControlPage * const page = controlPageOf(session, nullptr)) {
+      page->answer = text;
+      page->answer_until = std::chrono::steady_clock::now() + kAnswerShown;
+    }
+  }
   ar_control_dirty_ = true;
 }
 
 bool QarStreamingPanel::setPickModeFromControl(ArPickMode mode)
 {
-  SpatialMode wanted = SpatialMode::Off;
-  if (mode == ArPickMode::Point) {
-    wanted = SpatialMode::Point;
-  } else if (mode == ArPickMode::NavGoal) {
-    wanted = SpatialMode::NavGoal;
-  }
+  // InitialPose publishes to /initialpose the way RViz's 2D Pose Estimate does: the controller
+  // builds the PoseWithCovarianceStamped of the pick and the topic choice holds the options.
+  const SpatialMode wanted = spatialModeOf(mode);
   const int index = spatial_mode_combo_->findData(static_cast<int>(wanted));
   if (index < 0) {
     return false;
@@ -12777,6 +16657,70 @@ void QarStreamingPanel::onArControlEvent(
   }
   const ControlPanelCommand & command = routing.command;
   const bool has_session = qar_factory_ && qar_factory_->ready();
+  ArControlPage * const page_of_event = controlPageOf(session, nullptr);
+  if (page_of_event == nullptr) {
+    session.ack(event, false, "this page is not served");
+    return;
+  }
+  ArControlPage & page = *page_of_event;
+  std::string page_key;
+  controlPageOf(session, &page_key);
+  const SteadyTime now = std::chrono::steady_clock::now();
+  const ConnectionState connection = controlConnectionState();
+
+  // The words of a pick mode in an answer.
+  const auto pick_words = [](ArPickMode mode) {
+      return mode == ArPickMode::Point ? "Point armed"
+             : mode == ArPickMode::NavGoal ? "Nav goal armed"
+             : mode == ArPickMode::InitialPose ? "Pose estimate armed" : "picking off";
+    };
+  // A press on a slot whose content changed in the last half second was aimed at the old content.
+  const auto list_changed = [&](ControlList list, std::size_t slot) {
+      return page.state.slot_changed_within(list, slot, now);
+    };
+  // Why the commands that need a QarOS session cannot run now; empty = they can.
+  const auto session_refusal = [&]() -> std::string {
+      if (connection == ConnectionState::Connecting) {
+        return ar_control::kRefusalNotConnectedYet;
+      }
+      if (connection == ConnectionState::HubLost) {
+        return ar_control::kRefusalHubLost;
+      }
+      return std::string();
+    };
+
+  // A command that only moves the view of this page: the plugin holds the view, and the next
+  // publish writes it into the document of this page alone.
+  if (is_view_command(command)) {
+    if (command.kind == ControlPanelCommandKind::OpenTool &&
+      list_changed(ControlList::Tools, command.slot))
+    {
+      refuseArControl(session, event, ar_control::kRefusalListChanged);
+      return;
+    }
+    if (command.kind == ControlPanelCommandKind::OpenGroup &&
+      list_changed(command.from_list ? ControlList::Entries : ControlList::Groups, command.slot))
+    {
+      refuseArControl(session, event, ar_control::kRefusalListChanged);
+      return;
+    }
+    // The lists are judged as the snapshot of the last publish and the topics of this view held.
+    ControlPanelSnapshot snapshot = ar_control_base_valid_ ? ar_control_base_ :
+      controlPanelSnapshot();
+    fillViewEntries(snapshot, page.view);
+    const bool topics_were_shown = page.view.tab == ControlTab::Topics;
+    std::string why;
+    if (!apply_view_command(command, snapshot, page.view, why)) {
+      refuseArControl(session, event, why.empty() ? std::string("nothing to do") : why);
+      return;
+    }
+    if (!topics_were_shown && page.view.tab == ControlTab::Topics) {
+      topic_census_due_ = true;
+    }
+    noteControlViewSeeds(page.view);
+    acceptArControl(session, event, viewCommandWords(command, page.view), false);
+    return;
+  }
 
   switch (command.kind) {
     case ControlPanelCommandKind::SetPickMode: {
@@ -12784,16 +16728,68 @@ void QarStreamingPanel::onArControlEvent(
         refuseArControl(session, event, "the pick mode is not in the desktop's list");
         return;
       }
-      acceptArControl(
-        session, event,
-        command.pick_mode == ArPickMode::Off ? "picking off"
-        : command.pick_mode == ArPickMode::Point ? "Point armed" : "Nav goal armed");
+      acceptArControl(session, event, pick_words(command.pick_mode));
+      return;
+    }
+
+    case ControlPanelCommandKind::ArmTool: {
+      // The pick mode of the tool that is open on this page.
+      ArPickMode mode = ArPickMode::Off;
+      if (!pick_mode_for_tool(page.view.open_tool, mode)) {
+        refuseArControl(session, event, "no tool with controls is open");
+        return;
+      }
+      if (!command.on) {
+        // Off disarms this tool's mode; a mode that another tool armed is left as it is.
+        SpatialMode armed = SpatialMode::Off;
+        if (mode == ArPickMode::Point) {
+          armed = SpatialMode::Point;
+        } else if (mode == ArPickMode::NavGoal) {
+          armed = SpatialMode::NavGoal;
+        } else if (mode == ArPickMode::InitialPose) {
+          armed = SpatialMode::InitialPose;
+        }
+        if (spatial_.mode() == armed && !setPickModeFromControl(ArPickMode::Off)) {
+          refuseArControl(session, event, "the pick mode is not in the desktop's list");
+          return;
+        }
+        acceptArControl(session, event, "picking off");
+        return;
+      }
+      // Arming another tool ends the armed mode and drops a pick that waits: refused first, as the
+      // topic switches of the page refuse it.
+      PickTopicSwitchFacts arm_facts;
+      arm_facts.tool_mode = mode;
+      const SpatialInteractionStatus arm_live = spatial_.status();
+      arm_facts.armed_mode = arPickModeOf(arm_live.mode);
+      arm_facts.armed_other = arm_live.mode == SpatialMode::Area;
+      arm_facts.pick_pending = arm_live.has_pending;
+      const std::string waiting = pick_arm_refusal(arm_facts);
+      if (!waiting.empty()) {
+        refuseArControl(session, event, waiting);
+        return;
+      }
+      // Arming needs the 3D picture: gestures come from QarOS.
+      if (connection == ConnectionState::Paused) {
+        refuseArControl(session, event, ar_control::kRefusalPaused);
+        return;
+      }
+      const std::string reason = session_refusal();
+      if (!reason.empty()) {
+        refuseArControl(session, event, reason);
+        return;
+      }
+      if (!setPickModeFromControl(mode)) {
+        refuseArControl(session, event, "the pick mode is not in the desktop's list");
+        return;
+      }
+      acceptArControl(session, event, pick_words(mode));
       return;
     }
 
     case ControlPanelCommandKind::ConfirmPick: {
       if (!spatial_.has_pending()) {
-        refuseArControl(session, event, "no pick is waiting for confirmation");
+        refuseArControl(session, event, ar_control::kRefusalNoPickWaiting);
         return;
       }
       std::string topic;
@@ -12818,12 +16814,16 @@ void QarStreamingPanel::onArControlEvent(
     }
 
     case ControlPanelCommandKind::SetPanelOn: {
-      const std::string key = ar_control_state_.panel_key(command.slot);
+      if (list_changed(ControlList::Panels, command.slot)) {
+        refuseArControl(session, event, ar_control::kRefusalListChanged);
+        return;
+      }
+      const std::string key = page.state.panel_key(command.slot);
       if (key.empty()) {
         refuseArControl(session, event, "no panel in this slot");
         return;
       }
-      const std::string title = ar_control_state_.panel_title(command.slot);
+      const std::string title = page.state.panel_title(command.slot);
       PanelArState state = PanelArState::Off;
       if (panel_manager_) {
         const seam::PanelDiagnosticsSnapshot snapshot = panel_manager_->diagnostics();
@@ -12832,6 +16832,11 @@ void QarStreamingPanel::onArControlEvent(
       if (command.on) {
         if (panel_state_is_on(state)) {
           acceptArControl(session, event, title + " is already on");
+          return;
+        }
+        const std::string reason = session_refusal();
+        if (!reason.empty()) {
+          refuseArControl(session, event, reason);
           return;
         }
         if (!has_session) {
@@ -12860,72 +16865,270 @@ void QarStreamingPanel::onArControlEvent(
       return;
     }
 
-    case ControlPanelCommandKind::SetToolOn: {
-      const std::string panel_id = ar_control_state_.tool_panel_id(command.slot);
-      const ArToolPanel * tool = panel_id.empty() ? nullptr : findArTool(panel_id);
-      if (tool == nullptr) {
-        refuseArControl(session, event, "no tool in this slot");
+    case ControlPanelCommandKind::SetTfOn: {
+      const std::string reason = session_refusal();
+      if (!reason.empty()) {
+        refuseArControl(session, event, reason);
         return;
       }
-      if (!has_session) {
-        refuseArControl(session, event, "connect to QarOS first");
+      const bool on_now = topics_.state.find(ar_topics::kTfContentId) != nullptr;
+      if (command.on == on_now) {
+        acceptArControl(
+          session, event, command.on ? "The TF tree is already in Topics" : "The TF tree is off");
         return;
       }
-      const std::string title = ar_control_state_.tool_title(command.slot);
-      // On means the tool's QarOS panel exists and is shown. A tool whose panel is not made yet
-      // reads off, and the render tick makes the panel without being asked.
-      const bool shown = tool->ar_panel && !tool->ar_hidden;
-      if (command.on && shown) {
-        acceptArControl(session, event, title + " is already on");
+      if (command.on && topics_.state.count() >= ar_topics::kMaxTopics) {
+        refuseArControl(session, event, ar_topics::kRefusalFull);
         return;
       }
-      if (!command.on && !shown) {
-        acceptArControl(session, event, title + " is already off");
-        return;
-      }
-      // The change is carried out by the next render tick; the outcome reaches the page as its
-      // state, and a failure as its last error.
       QueuedControlCommand queued;
-      queued.kind = ControlPanelCommandKind::SetToolOn;
-      queued.key = panel_id;
-      queued.title = title;
+      queued.kind = ControlPanelCommandKind::SetTfOn;
       queued.on = command.on;
+      queued.page_key = page_key;
       control_commands_.push_back(queued);
-      acceptArControl(session, event, (command.on ? "showing " : "hiding ") + title);
+      acceptArControl(
+        session, event, command.on ? "adding the TF tree" : "removing the TF tree", false);
       return;
     }
 
-    case ControlPanelCommandKind::SetPickTopic: {
-      // The slots stand for the options that the last snapshot held, for the mode it held them for.
-      const SpatialMode mode = spatial_.mode();
-      if (mode == SpatialMode::Off) {
-        refuseArControl(session, event, "arm Point or Nav goal first");
+    case ControlPanelCommandKind::SetTopicsPanelShown: {
+      const std::string reason = session_refusal();
+      if (!reason.empty()) {
+        refuseArControl(session, event, reason);
         return;
       }
-      if (command.slot >= pick_page_options_.size() || command.slot >= kPickTopicSlots) {
+      QueuedControlCommand queued;
+      queued.kind = ControlPanelCommandKind::SetTopicsPanelShown;
+      queued.on = command.on;
+      queued.page_key = page_key;
+      control_commands_.push_back(queued);
+      acceptArControl(
+        session, event, command.on ? "showing the Topics panel" : "hiding the Topics panel",
+        false);
+      return;
+    }
+
+    case ControlPanelCommandKind::SetTopicOn: {
+      if (list_changed(ControlList::Entries, command.slot)) {
+        refuseArControl(session, event, ar_control::kRefusalListChanged);
+        return;
+      }
+      const std::string name = page.state.entry_key(command.slot);
+      if (name.empty()) {
         refuseArControl(session, event, "no topic in this slot");
         return;
       }
-      if (mode != pick_page_mode_) {
-        refuseArControl(session, event, "the pick mode changed: choose the topic again");
+      const std::string reason = session_refusal();
+      if (!reason.empty()) {
+        refuseArControl(session, event, reason);
         return;
       }
-      const PickTopicOption option = pick_page_options_[command.slot];
-      if (!command.on) {
-        // Off is not a choice: the switch of the topic in force stays on, and the page is told.
-        if (option.topic == spatial_.publish_config(mode).topic) {
-          ar_control_resync_ = true;
-          ar_control_dirty_ = true;
+      const RosEntityKind kinds[] = {RosEntityKind::Topic, RosEntityKind::Service,
+        RosEntityKind::Action};
+      const ExposedEntity * chosen = nullptr;
+      for (const RosEntityKind kind : kinds) {
+        chosen = chosen != nullptr ? chosen : exposures_.find(kind, name);
+      }
+      QueuedControlCommand queued;
+      queued.kind = ControlPanelCommandKind::SetTopicOn;
+      queued.key = name;
+      queued.title = name;
+      queued.on = command.on;
+      queued.page_key = page_key;
+      if (command.on) {
+        if (chosen != nullptr) {
+          acceptArControl(session, event, name + " is already in Topics");
+          return;
         }
+        const auto census = std::find_if(
+          topic_census_.begin(), topic_census_.end(),
+          [&name](const ChooserTopicRow & row) {return row.name == name;});
+        if (census == topic_census_.end()) {
+          refuseArControl(session, event, name + " has left the ROS graph");
+          return;
+        }
+        if (topics_.state.count() >= ar_topics::kMaxTopics) {
+          refuseArControl(session, event, ar_topics::kRefusalFull);
+          return;
+        }
+        queued.type = census->type;
+      } else if (chosen == nullptr) {
+        acceptArControl(session, event, name + " is not in Topics");
+        return;
+      }
+      control_commands_.push_back(queued);
+      acceptArControl(
+        session, event, (command.on ? "adding " : "removing ") + name, false);
+      return;
+    }
+
+    case ControlPanelCommandKind::SetTopicWritable: {
+      // The `Writable` switch of a topic of the list: the topic is added with its writable view, or
+      // its view in the Topics panel is changed. The plan is made from what the page showed.
+      if (list_changed(ControlList::Entries, command.slot)) {
+        refuseArControl(session, event, ar_control::kRefusalListChanged);
+        return;
+      }
+      const std::string name = page.state.entry_key(command.slot);
+      const TopicWritablePlan plan =
+        plan_topic_writable(page.state.topic_writable_facts(command.slot), command.on);
+      if (!plan.ok) {
+        refuseArControl(session, event, plan.error);
+        return;
+      }
+      if (plan.resync) {
+        // Nothing changes: the page is told what is true.
+        ar_control_resync_ = true;
+        ar_control_dirty_ = true;
+        acceptArControl(session, event, name + " stays as it is");
+        return;
+      }
+      const std::string reason = session_refusal();
+      if (!reason.empty()) {
+        refuseArControl(session, event, reason);
+        return;
+      }
+      QueuedControlCommand queued;
+      queued.kind = ControlPanelCommandKind::SetTopicWritable;
+      queued.key = name;
+      queued.title = name;
+      queued.on = command.on;
+      queued.page_key = page_key;
+      if (plan.action == TopicWritableAction::AddWritable) {
+        const auto census = std::find_if(
+          topic_census_.begin(), topic_census_.end(),
+          [&name](const ChooserTopicRow & row) {return row.name == name;});
+        if (census == topic_census_.end()) {
+          refuseArControl(session, event, name + " has left the ROS graph");
+          return;
+        }
+        if (topics_.state.count() >= ar_topics::kMaxTopics) {
+          refuseArControl(session, event, ar_topics::kRefusalFull);
+          return;
+        }
+        queued.type = census->type;
+      } else if (exposures_.find(RosEntityKind::Topic, name) == nullptr) {
+        refuseArControl(session, event, name + " is not in Topics");
+        return;
+      }
+      control_commands_.push_back(queued);
+      acceptArControl(
+        session, event,
+        (plan.action == TopicWritableAction::AddWritable ? "adding " + name + " (writable)"
+         : plan.action == TopicWritableAction::MakeWritable ? "making " + name + " writable"
+         : "making " + name + " read-only"),
+        false);
+      return;
+    }
+
+    case ControlPanelCommandKind::SetAutoConfirm: {
+      // One setting for the AR switch and the desktop's box: the controller follows at once, and a
+      // variable that decides the setting refuses the press.
+      AutoConfirmFacts facts;
+      facts.pick_pending = spatial_.has_pending();
+      facts.environment_decides =
+        !setting_edit_is_kept(effective_settings_, settings_key::kPickAutoConfirm);
+      const std::string why = auto_confirm_refusal(facts, command.on);
+      if (!why.empty()) {
+        refuseArControl(session, event, why);
+        return;
+      }
+      if (spatial_auto_confirm_ != nullptr) {
+        const QSignalBlocker blocker(spatial_auto_confirm_);
+        spatial_auto_confirm_->setChecked(command.on);
+      }
+      spatial_.set_auto_confirm(command.on);
+      onSettingEdited(settings_key::kPickAutoConfirm, boolWord(command.on));
+      refreshSpatialUi();
+      acceptArControl(
+        session, event, command.on ? "auto-confirm on: a pick is published at once"
+        : "auto-confirm off: a pick waits for Confirm");
+      return;
+    }
+
+    case ControlPanelCommandKind::SetToolOn:
+      break;  // no widget of the page sends it any more
+
+    case ControlPanelCommandKind::SetPickTopic: {
+      // The switches of a pick tool's page are the topics of that tool's own mode; the slots stand
+      // for the options the last snapshot held for it. Turning one on in the page of a tool that
+      // is not armed arms that tool and ends the mode that was armed (the desktop's combo holds
+      // one mode), so the switch of the other tool goes off with the next publish.
+      const ControlPanelSnapshot judged = ar_control_base_valid_ ? ar_control_base_ :
+        controlPanelSnapshot();
+      PickTopicSwitchFacts facts = pick_topic_switch_facts(judged, page.view.open_tool);
+      // The armed mode is read from the controller: the snapshot can be a tick old.
+      const SpatialInteractionStatus live = spatial_.status();
+      facts.armed_mode = arPickModeOf(live.mode);
+      facts.armed_other = live.mode == SpatialMode::Area;
+      facts.pick_pending = live.has_pending;
+      const PickTopicSwitchPlan plan = plan_pick_topic_switch(facts, command.slot, command.on);
+      if (!plan.ok) {
+        refuseArControl(session, event, plan.error);
+        return;
+      }
+      const SpatialMode mode = spatialModeOf(plan.mode);
+      // The slot stands for the topic the page showed (the snapshot of its last publish); the
+      // options of the host can have changed since, so the topic is found again by its name.
+      ControlPanelPickTopics shown;
+      if (mode == SpatialMode::Off || !pick_topics_of(judged, plan.mode, shown) ||
+        plan.option >= shown.options.size())
+      {
+        refuseArControl(session, event, ar_control::kRefusalNoTopicInSlot);
+        return;
+      }
+      const std::vector<PickTopicOption> & options =
+        pick_page_options_[pick_mode_slot(plan.mode)];
+      const std::string & shown_topic = shown.options[plan.option];
+      const auto found = std::find_if(
+        options.begin(), options.end(),
+        [&shown_topic](const PickTopicOption & candidate) {
+          return candidate.topic == shown_topic;
+        });
+      if (found == options.end()) {
+        refuseArControl(session, event, ar_control::kRefusalListChanged);
+        return;
+      }
+      const PickTopicOption option = *found;
+      if (plan.resync) {
+        // Off is not a choice: the switch of the topic in force stays on, and the page is told.
+        ar_control_resync_ = true;
+        ar_control_dirty_ = true;
         acceptArControl(session, event, "publishes to " + spatial_.publish_config(mode).topic);
         return;
       }
+      if (plan.arm) {
+        // Arming needs the 3D picture, like the Armed button.
+        if (connection == ConnectionState::Paused) {
+          refuseArControl(session, event, ar_control::kRefusalPaused);
+          return;
+        }
+        const std::string reason = session_refusal();
+        if (!reason.empty()) {
+          refuseArControl(session, event, reason);
+          return;
+        }
+      }
+      // The topic is made the mode's own first (nothing changes when it is in force already), then
+      // the mode is armed.
       std::string reason;
       if (!setPickTopic(mode, option.topic, option.source, true, &reason)) {
         refuseArControl(session, event, reason);
         return;
       }
-      acceptArControl(session, event, "publishes to " + option.topic);
+      if (!plan.arm) {
+        acceptArControl(session, event, "publishes to " + option.topic);
+        return;
+      }
+      if (!setPickModeFromControl(plan.mode)) {
+        refuseArControl(session, event, "the pick mode is not in the desktop's list");
+        return;
+      }
+      const std::string armed_tool = pickToolNameOf(judged, plan.mode);
+      const std::string was = plan.disarm != ArPickMode::Off ? pickToolNameOf(judged, plan.disarm) :
+        plan.disarm_desktop_mode ? "the desktop mode" : "none";
+      acceptArControl(
+        session, event, "topic " + option.topic + " -> armed " + armed_tool + " (was " + was + ")");
       return;
     }
 
@@ -12947,6 +17150,14 @@ void QarStreamingPanel::onArControlEvent(
       return;
     }
 
+    case ControlPanelCommandKind::SetTab:
+    case ControlPanelCommandKind::PageStep:
+    case ControlPanelCommandKind::OpenTool:
+    case ControlPanelCommandKind::ToolBack:
+    case ControlPanelCommandKind::SetToolView:
+    case ControlPanelCommandKind::SetTopicsFilter:
+    case ControlPanelCommandKind::OpenGroup:
+    case ControlPanelCommandKind::GroupBack:  // the view commands were handled above
     case ControlPanelCommandKind::None:
       break;
   }
@@ -12981,59 +17192,42 @@ void QarStreamingPanel::runArControlCommands(SteadyTime now)
   for (const QueuedControlCommand & command : commands) {
     if (command.kind == ControlPanelCommandKind::SetPanelOn) {
       runPanelSwitch(command, now);
-    } else if (command.kind == ControlPanelCommandKind::SetToolOn) {
-      runToolSwitch(command, now);
+    } else if (command.kind == ControlPanelCommandKind::SetTopicOn) {
+      runTopicSwitch(command);
+    } else if (command.kind == ControlPanelCommandKind::SetTopicWritable) {
+      runTopicWritableSwitch(command);
+    } else if (command.kind == ControlPanelCommandKind::SetTfOn) {
+      runTfSwitch(command);
+    } else if (command.kind == ControlPanelCommandKind::SetTopicsPanelShown) {
+      runTopicsPanelSwitch(command, now);
     }
   }
   ar_control_dirty_ = true;
 }
 
-void QarStreamingPanel::runToolSwitch(
-  const QueuedControlCommand & command, SteadyTime now, bool from_page)
+void QarStreamingPanel::runToolSwitch(const QueuedControlCommand & command)
 {
   ArToolPanel * tool = findArTool(command.key);
-  ExposedEntity * row = exposures_.find_by_panel_id(command.key);
-  if (tool == nullptr || row == nullptr) {
+  if (tool == nullptr) {
     return;  // the tool has been retired since the command was queued
   }
-  // Switching a tool on shows its QarOS panel and switching it off hides it; the exposure, the
-  // page and the ROS entity stay either way, and nothing is closed. The QarOS call is made by
-  // the render tick that follows (tickArToolPanels()). A tool whose panel is not made yet needs
-  // no request: the tick makes it. A panel the operator closed in AR is asked to be shown like a
-  // hidden one; if QarOS refuses, the refusal is reported the way a refused show always is.
+  // Switching a tool on shows its tab again and switching it off keeps it out of the strip; the
+  // exposure, the page and the ROS entity stay either way. Nothing here makes a QarOS call.
   if (command.on) {
-    tool->restore_hidden = false;  // the person's switch wins over the RViz config
-    if (tool->ar_panel && (tool->ar_hidden || tool->ar_panel->closed_in_ar())) {
-      tool->pending_show = true;
-      tool->pending_hide = false;
-      appendLog(QString("AR TOOL: %1 will be shown again on the next tick.")
-        .arg(QString::fromStdString(row->entity.name)));
-    }
-  } else if (tool->ar_panel && !tool->ar_hidden) {
-    tool->pending_hide = true;
-    tool->pending_show = false;
-    appendLog(QString("AR TOOL: %1 will be hidden on the next tick.")
-      .arg(QString::fromStdString(row->entity.name)));
-  }
-
-  if (!from_page) {
+    reopenArTool(*tool);
     return;
   }
-  // The page has already drawn the switch the way the operator turned it: remember it, and tell
-  // the page the truth if the tool does not end up that way.
-  control_toggles_.erase(
-    std::remove_if(
-      control_toggles_.begin(), control_toggles_.end(),
-      [&command](const PendingToggle & toggle) {
-        return toggle.tool && toggle.key == command.key;
-      }),
-    control_toggles_.end());
-  PendingToggle toggle;
-  toggle.key = command.key;
-  toggle.tool = true;
-  toggle.on = command.on;
-  toggle.at = now;
-  control_toggles_.push_back(toggle);
+  const TopicsTab * tab = topicsTabOf(*tool);
+  if (tab != nullptr && !tab->hidden) {
+    // A popped-out tab is returned first: its ring panel is hidden, then the tab is kept out of
+    // the strip.
+    const std::string content_id = tab->content_id;
+    dropPopOut(content_id, std::chrono::steady_clock::now());
+    topics_.state.set_hidden(content_id, true);
+    appendLog(QString("AR TOOL: %1 is hidden in the Topics panel; its tab is kept.")
+      .arg(QString::fromStdString(tool->entity.name)));
+    refreshExposureList();
+  }
 }
 
 void QarStreamingPanel::runPanelSwitch(const QueuedControlCommand & command, SteadyTime now)
@@ -13096,7 +17290,7 @@ void QarStreamingPanel::runPanelSwitch(const QueuedControlCommand & command, Ste
   control_toggles_.erase(
     std::remove_if(
       control_toggles_.begin(), control_toggles_.end(),
-      [&key](const PendingToggle & toggle) {return !toggle.tool && toggle.key == key;}),
+      [&key](const PendingToggle & toggle) {return toggle.key == key;}),
     control_toggles_.end());
   PendingToggle toggle;
   toggle.key = key;
@@ -13332,10 +17526,23 @@ bool QarStreamingPanel::createArControlInstance(ArControlInstance & instance, St
     instance.next_attempt = now + std::chrono::milliseconds(200);
     return false;  // the copy of the Displays panel is queued first
   }
+  // The page of the instance is served before its QarOS panel is described: the panel shows that
+  // URL, and nobody else's view or state is behind it.
+  if (!ensureControlInstanceSession(instance)) {
+    instance.next_attempt = now + std::chrono::seconds(5);
+    if (instance.last_error != instance.logged_error) {
+      instance.logged_error = instance.last_error;
+      appendLog(
+        QString("AR CONTROL PANEL: could not serve the page of instance '%1' - %2; trying again "
+          "every 5 s")
+        .arg(QString::fromStdString(instance.key), QString::fromStdString(instance.last_error)));
+    }
+    return false;
+  }
   ensureUrlPanelFactory();
 
   qar_ar_core::UrlPanelDesc desc;
-  desc.url = ar_control_page_url_;
+  desc.url = instance.page_url;
   desc.display_name = ar_control::kPageTitle;
   // One name for each instance: "everybody", or the peer's id, which stays the same for the same
   // receiver.
@@ -13344,8 +17551,9 @@ bool QarStreamingPanel::createArControlInstance(ArControlInstance & instance, St
   // The pose in front of the viewer (or the fixed spot) is lifted above the RViz ground; the yaw
   // rule is not touched, only the height. The request keeps the pose it was given, so that a
   // resize of the panel can lift it again for the new height.
-  const GroundedPose grounded =
-    liftAboveGround(instance.request.pose, desc.placement.size.height_meters);
+  // A panel that replaces another one takes the place that one was read at (B2.2).
+  const QarPose base = instance.replace_pose.value_or(instance.request.pose);
+  const GroundedPose grounded = liftAboveGround(base, desc.placement.size.height_meters);
   desc.placement.pose = grounded.pose;
   instance.raised_m = grounded.raised_m;
   instance.ground_room_y = grounded.ground_room_y;
@@ -13368,6 +17576,10 @@ bool QarStreamingPanel::createArControlInstance(ArControlInstance & instance, St
   }
   instance.adapter = std::move(adapter);
   instance.placement = desc.placement;
+  if (instance.replace_pose.has_value()) {
+    instance.request.pose = base;  // a later resize lifts it again from the place it stands at
+    instance.replace_pose.reset();
+  }
   instance.last_error.clear();
   instance.logged_error.clear();
   logArControlInstance(instance);
@@ -13421,6 +17633,24 @@ void QarStreamingPanel::drainArControlResults(ArControlInstance & instance, Stea
     if (!instance.adapter) {
       break;  // an earlier result let the panel go; the rest was about it
     }
+    if (result.op == qar_ar_core::PanelOpResult::Op::PoseRead) {
+      // Where the runtime holds the panel now (the person may have moved it): the place the Topics
+      // panel stands beside, and the place a replacement of the panel takes.
+      instance.read_open = false;
+      if (result.ok) {
+        instance.read_pose = result.pose;
+        instance.read_at = now;
+      } else {
+        instance.read_pose.reset();
+        appendLog(
+          QString("AR CONTROL PANEL: the place of instance '%1' could not be read - %2; the place "
+            "it was given stands")
+          .arg(
+            QString::fromStdString(instance.key),
+            QString::fromStdString(printableText(result.error, 120))));
+      }
+      continue;
+    }
     const bool show_outcome = result.op == qar_ar_core::PanelOpResult::Op::State &&
       result.state == QAR_GUI_PANEL_STATE_VISIBLE && instance.show_asked;
     if (show_outcome) {
@@ -13428,6 +17658,9 @@ void QarStreamingPanel::drainArControlResults(ArControlInstance & instance, Stea
     }
     if (result.ok) {
       if (result.op == qar_ar_core::PanelOpResult::Op::Create) {
+        ++web_panels_made_.main;
+        web_panels_made_.reattached += result.reattached ? 1 : 0;
+        logWebPanelsMade();
         // A panel found again: its record in the runtime is what the next session of the
         // Visualizer starts from. A new panel is not read: it has no earlier record, and the read
         // is a QarOS query that delays the panels queued after it.
@@ -13484,6 +17717,7 @@ void QarStreamingPanel::drainArControlResults(ArControlInstance & instance, Stea
       case qar_ar_core::PanelOpResult::Op::VisibleTo:
       case qar_ar_core::PanelOpResult::Op::Close:
       case qar_ar_core::PanelOpResult::Op::Detach:
+      case qar_ar_core::PanelOpResult::Op::PoseRead:  // taken above
         break;
     }
   }
@@ -13554,8 +17788,37 @@ void QarStreamingPanel::onCopyArControlUrl()
     QString("AR CONTROL PANEL: copied %1").arg(QString::fromStdString(ar_control_page_url_)));
 }
 
+void QarStreamingPanel::recreateArControlInstance(ArControlInstance & instance, SteadyTime now)
+{
+  // The new panel takes the place where the old one stands now, when it could be read; else the
+  // place the instance was first given.
+  instance.recreate_waits = false;
+  instance.replace_pose = instance.read_pose;
+  appendLog(
+    QString("AR CONTROL PANEL: re-creating instance '%1' (%2)")
+    .arg(
+      QString::fromStdString(instance.key),
+      instance.replace_pose.has_value()
+      ? QString("at the place it was read at, (%1)")
+        .arg(vector3Words(instance.replace_pose->position))
+      : QStringLiteral("at the place it was first given")));
+  instance.adapter.reset();  // closes its QarOS panel
+  instance.show_failed = false;
+  instance.wanted_visible = true;
+  instance.next_attempt = SteadyTime{};
+  createArControlInstance(instance, now);
+  ar_control_status_dirty_ = true;
+}
+
 void QarStreamingPanel::applyArControlShow(SteadyTime now)
 {
+  // A panel that is replaced first has its place read back: the replacement is made when the
+  // answer is in, or after 500 ms with the place the instance was given.
+  for (ArControlInstance & instance : control_instances_) {
+    if (instance.recreate_waits && (!instance.read_open || now >= instance.recreate_due)) {
+      recreateArControlInstance(instance, now);
+    }
+  }
   if (control_recreate_requested_ && arVisibilityHides()) {
     // The setting changed to hiding between the press and this tick: nothing is made again, the
     // press asks QarOS to show the panels once more.
@@ -13567,17 +17830,20 @@ void QarStreamingPanel::applyArControlShow(SteadyTime now)
     control_recreate_requested_ = false;
     control_show_failed_ = false;
     for (ArControlInstance & instance : control_instances_) {
-      if (!instance.show_failed) {
+      if (!instance.show_failed || instance.recreate_waits) {
         continue;
       }
-      appendLog(
-        QString("AR CONTROL PANEL: re-creating instance '%1'")
-        .arg(QString::fromStdString(instance.key)));
-      instance.adapter.reset();  // closes its QarOS panel
-      instance.show_failed = false;
-      instance.wanted_visible = true;
-      instance.next_attempt = SteadyTime{};
-      createArControlInstance(instance, now);
+      if (instance.adapter && instance.adapter->request_pose_read()) {
+        instance.read_pose.reset();
+        instance.read_open = true;
+        instance.recreate_waits = true;
+        instance.recreate_due = now + kPoseReadWait;
+        appendLog(
+          QString("AR CONTROL PANEL: instance '%1' reads back its place before it is re-created "
+            "(at most 500 ms)").arg(QString::fromStdString(instance.key)));
+        continue;
+      }
+      recreateArControlInstance(instance, now);
     }
     ar_control_status_dirty_ = true;
     return;
@@ -13729,24 +17995,12 @@ void QarStreamingPanel::applyArControlResize()
 ControlPanelSnapshot QarStreamingPanel::controlPanelSnapshot()
 {
   ControlPanelSnapshot snapshot;
-  if (live_stream_mode_) {
-    const bool joining = connection_phase_ == ConnectionPhase::Loading ||
-      connection_phase_ == ConnectionPhase::Lost ||
-      connection_phase_ == ConnectionPhase::WaitingForApproval;
-    if (joining) {
-      snapshot.connection = ConnectionState::Connecting;
-    } else if (live_connected_) {
-      snapshot.connection = ConnectionState::Live;
-    } else {
-      snapshot.connection = ConnectionState::Offline;
-    }
-  } else {
-    snapshot.connection = qar_running_ ? ConnectionState::Preview : ConnectionState::Offline;
-  }
+  snapshot.connection = controlConnectionState();
   snapshot.peers = manager_ ? static_cast<std::uint32_t>(manager_->stream_count()) : 0;
   snapshot.last_error = last_error_text_.toStdString();
 
-  // The pick: the page offers Off, Point and Nav goal; any other mode the desktop armed is named.
+  // The pick: the page offers Off, Point, Nav goal and Pose estimate; the area mode that only the
+  // desktop arms is named.
   const SpatialInteractionStatus pick = spatial_.status();
   switch (pick.mode) {
     case SpatialMode::Off:
@@ -13759,8 +18013,7 @@ ControlPanelSnapshot QarStreamingPanel::controlPanelSnapshot()
       snapshot.pick_mode = ArPickMode::NavGoal;
       break;
     case SpatialMode::InitialPose:
-      snapshot.pick_mode_other = true;
-      snapshot.pick_mode_other_name = "initial pose";
+      snapshot.pick_mode = ArPickMode::InitialPose;
       break;
     case SpatialMode::Area:
       snapshot.pick_mode_other = true;
@@ -13772,21 +18025,41 @@ ControlPanelSnapshot QarStreamingPanel::controlPanelSnapshot()
   snapshot.pick_auto_confirm = pick.auto_confirm;
   snapshot.pick_summary = pick.summary;
   snapshot.pick_error = pick.error;
-  // The topic block: the topic in force of the armed mode and the options the switches stand for.
-  pick_page_mode_ = pick.mode;
-  pick_page_options_.clear();
-  if (pick.mode != SpatialMode::Off) {
-    const SpatialPublishConfig config = spatial_.publish_config(pick.mode);
-    snapshot.pick_topic = config.topic;
-    snapshot.pick_type = short_type(config.type_name);
-    pick_page_options_ = pickTopicOptionsFor(pick.mode);
-    snapshot.pick_topic_index = pick_page_options_.size();
-    for (std::size_t i = 0; i < pick_page_options_.size(); ++i) {
-      snapshot.pick_topic_options.push_back(pick_page_options_[i].topic);
-      if (pick_page_options_[i].topic == config.topic) {
-        snapshot.pick_topic_index = i;
+  // The topic blocks: for each mode that has a tool with controls, the topic in force and the
+  // options its switches stand for (armed or not: a tool's page shows its own topics).
+  const auto fill_topics = [this](
+    SpatialMode mode, std::vector<PickTopicOption> & options, ControlPanelPickTopics & out) {
+      const SpatialPublishConfig config = spatial_.publish_config(mode);
+      options = pickTopicOptionsFor(mode);
+      out = ControlPanelPickTopics();
+      out.topic = config.topic;
+      out.type = short_type(config.type_name);
+      out.index = options.size();
+      for (std::size_t i = 0; i < options.size(); ++i) {
+        out.options.push_back(options[i].topic);
+        if (options[i].topic == config.topic) {
+          out.index = i;
+        }
       }
+    };
+  for (const ArPickMode page_mode : kPageModes) {
+    const std::size_t slot = pick_mode_slot(page_mode);
+    fill_topics(spatialModeOf(page_mode), pick_page_options_[slot], snapshot.pick_modes[slot]);
+  }
+  // The flat fields keep naming the armed mode's topics (a page with no pick tool open shows
+  // them), the area mode included.
+  if (pick.mode != SpatialMode::Off) {
+    ControlPanelPickTopics armed;
+    if (arPickModeOf(pick.mode) != ArPickMode::Off) {
+      armed = snapshot.pick_modes[pick_mode_slot(arPickModeOf(pick.mode))];
+    } else {
+      std::vector<PickTopicOption> area_options;
+      fill_topics(pick.mode, area_options, armed);
     }
+    snapshot.pick_topic = armed.topic;
+    snapshot.pick_type = armed.type;
+    snapshot.pick_topic_options = armed.options;
+    snapshot.pick_topic_index = armed.index;
     snapshot.pick_topic_dropped = pick_topic_dropped_;
   }
 
@@ -13804,16 +18077,22 @@ ControlPanelSnapshot QarStreamingPanel::controlPanelSnapshot()
     snapshot.panels.push_back(std::move(panel));
   }
   snapshot.ar_copy_size = to_string(globalArCopySize());
-  for (const ExposedEntity & row : exposures_.entries()) {
-    ControlPanelToolEntry tool;
-    tool.panel_id = row.panel_id;
-    tool.name = row.entity.name;
-    tool.in_ar = row.ar_panel_open;
-    // The tool's switch reads on while its QarOS panel exists and is shown, not closed in AR.
-    const ArToolPanel * running = findArTool(row.panel_id);
-    tool.on = row.ar_panel_open && running != nullptr && running->ar_panel &&
-      !running->ar_hidden && !running->ar_panel->closed_in_ar();
-    snapshot.tools.push_back(std::move(tool));
+  fillRvizTools(snapshot);
+
+  // The Topics panel: how many topics are in its strip and how many are popped out. The TF tree
+  // is a tab of its own and counts in neither.
+  snapshot.topics_panel_shown = topics_.shown;
+  snapshot.tf_on = topics_.state.find(ar_topics::kTfContentId) != nullptr;
+  for (const std::string & content_id : topics_.state.composition()) {
+    const TopicsTab * tab = topics_.state.find(content_id);
+    if (tab == nullptr || tab->is_tf || tab->hidden) {
+      continue;
+    }
+    if (tab->ring_slot >= 0) {
+      ++snapshot.topics_popped;
+    } else {
+      ++snapshot.topics_tab_count;
+    }
   }
   return snapshot;
 }
@@ -13837,37 +18116,30 @@ void QarStreamingPanel::publishArControlState(SteadyTime now)
   pollDockCensus(now, /*force=*/true);
   ar_control_dirty_ = false;
 
-  const ControlPanelSnapshot snapshot = controlPanelSnapshot();
-  std::vector<qar_ui_model::PatchEntry> patch = ar_control_state_.update(snapshot);
+  // One snapshot for every page: what is the same for everybody. A view command is judged against
+  // it as well.
+  refreshTopicCensus(now);
+  ControlPanelSnapshot snapshot = controlPanelSnapshot();
+  ar_control_base_ = snapshot;
+  ar_control_base_valid_ = true;
 
   // A switch the page has drawn ahead of the panel: when the panel does not end up that way,
-  // the page is sent the whole truth. A hide or a show waits for the manager's tick, and a
+  // every page is sent the whole truth. A hide or a show waits for the manager's tick, and a
   // close for the manager to let go of the stream, so a mismatch counts only after a moment.
   for (auto it = control_toggles_.begin(); it != control_toggles_.end();) {
-    // The switch of a streamed panel, or of an AR tool: is it listed, and does it read on?
     bool listed = false;
     bool reads_on = false;
-    if (it->tool) {
-      for (const ControlPanelToolEntry & tool : snapshot.tools) {
-        if (tool.panel_id == it->key) {
-          listed = true;
-          reads_on = tool.on;
-          break;
-        }
-      }
-    } else {
-      for (const ControlPanelPanelEntry & panel : snapshot.panels) {
-        if (panel.key == it->key) {
-          listed = true;
-          reads_on = panel_state_is_on(panel.state);
-          break;
-        }
+    for (const ControlPanelPanelEntry & panel : snapshot.panels) {
+      if (panel.key == it->key) {
+        listed = true;
+        reads_on = panel_state_is_on(panel.state);
+        break;
       }
     }
     bool settled = !listed || reads_on == it->on;
     if (!settled) {
       const double age = std::chrono::duration<double>(now - it->at).count();
-      const bool waiting = !it->tool && age < 10.0 && panelSwitchWaits(it->key);
+      const bool waiting = age < 10.0 && panelSwitchWaits(it->key);
       if (it->failed || (!waiting && age > 1.5) || age >= 10.0) {
         ar_control_resync_ = true;
         settled = true;
@@ -13875,23 +18147,41 @@ void QarStreamingPanel::publishArControlState(SteadyTime now)
     }
     it = settled ? control_toggles_.erase(it) : it + 1;
   }
-  if (ar_control_resync_) {
-    ar_control_resync_ = false;
-    patch = ar_control_state_.resync_patch();
-  }
-  if (patch.empty()) {
-    return;
-  }
-  std::string error;
-  if (!ar_control_session_->publish(std::move(patch), &error)) {
-    if (!ar_control_publish_failed_logged_) {
-      ar_control_publish_failed_logged_ = true;
-      appendLog(
-        QString("AR CONTROL PANEL: the page's state could not be published - %1")
-        .arg(QString::fromStdString(error)));
+
+  // Each page gets its own view, answer and refusal on top of the shared snapshot, and its own
+  // patch: the paths of that page's document that changed.
+  const auto publish_page = [&](qar_web_panels::PanelSession & session, ArControlPage & page) {
+      snapshot.answer = now < page.answer_until ? page.answer : std::string();
+      snapshot.refusal = now < page.refusal_until ? page.refusal : std::string();
+      fillViewEntries(snapshot, page.view);
+      std::vector<qar_ui_model::PatchEntry> patch = page.state.update(snapshot, page.view, now);
+      if (page.resync || ar_control_resync_) {
+        page.resync = false;
+        patch = page.state.resync_patch();
+      }
+      if (patch.empty()) {
+        return;
+      }
+      std::string error;
+      if (!session.publish(std::move(patch), &error)) {
+        if (!ar_control_publish_failed_logged_) {
+          ar_control_publish_failed_logged_ = true;
+          appendLog(
+            QString("AR CONTROL PANEL: the page's state could not be published - %1")
+            .arg(QString::fromStdString(error)));
+        }
+        page.resync = true;  // try the whole document next time
+      }
+    };
+  for (ArControlInstance & instance : control_instances_) {
+    if (instance.session) {
+      publish_page(*instance.session, instance.page);
     }
-    ar_control_resync_ = true;  // try the whole document next time
   }
+  if (ar_control_session_) {
+    publish_page(*ar_control_session_, ar_control_preview_);
+  }
+  ar_control_resync_ = false;
 }
 
 QString QarStreamingPanel::arControlStatusText(SteadyTime now) const

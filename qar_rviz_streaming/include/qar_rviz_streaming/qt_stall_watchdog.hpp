@@ -26,6 +26,13 @@
 ///    lock that the Qt thread may hold, no allocation on the way to the file.
 ///  * Optionally (a dump writer is given) one minidump of the process is written, once, after a
 ///    longer stall.
+///  * Every gap between two ticks is attributed to a step: the step the Qt thread spent the
+///    longest single stretch in between the two ticks (set_step() closes a stretch, tick() closes
+///    the last one). The Qt thread asks for the longest gap since its last question with
+///    @ref QtStallWatchdog::take_window_gap (the heartbeat line names the step), and a gap of at
+///    least 250 ms that stays below the stall limit makes the watchdog thread write one
+///    `[qar-stall] <time> short stall <ms> ms in '<step>'` line (at most one a second). The Qt
+///    thread only stores atomics for it; the watchdog thread formats and writes.
 ///
 /// The clock, the sink and the dump writer are interfaces so that the unit tests need none of
 /// the platform: they drive @ref QtStallWatchdog::poll with a fake clock.
@@ -89,6 +96,26 @@ struct StallWatchdogConfig
   std::int64_t poll_every_ns = 250'000'000;
   /// With a dump writer: no tick for this long writes the dump (once per run).
   std::int64_t dump_after_ns = 5'000'000'000;
+  /// A gap between two ticks of at least this length (and below the stall limit) is a short stall.
+  /// Never below 2.5 tick periods, so that the slow tick of the idle tier is not one.
+  std::int64_t short_stall_ns = 250'000'000;
+  /// At most one short-stall line per this time.
+  std::int64_t short_line_every_ns = 1'000'000'000;
+};
+
+/// @brief The longest gap between two ticks since the last
+/// @ref QtStallWatchdog::take_window_gap, with the step it is attributed to.
+struct StallWindowGap
+{
+  /// The length of the gap in milliseconds.
+  double gap_ms = 0.0;
+  /// The step the Qt thread spent the longest single stretch in during the gap; a string literal,
+  /// never null. kStallStepOutsideTick when the longest stretch was outside the plugin's steps.
+  const char * step = "";
+  /// The length of that stretch in milliseconds.
+  double step_ms = 0.0;
+  /// Local time of day (ms since midnight) at which the gap began.
+  std::int64_t began_ms_of_day = 0;
 };
 
 /// @brief What the watchdog saw of the stall that ended last (see
@@ -132,8 +159,14 @@ public:
   void tick();
 
   /// @brief The step that follows. @p step must be a string literal (or any text that lives
-  /// as long as the watchdog); it is stored as a pointer.
+  /// as long as the watchdog); it is stored as a pointer. The stretch of the step that ends here
+  /// counts for the gap that is open (see take_window_gap()).
   void set_step(const char * step);
+
+  /// @brief The longest gap between two ticks since the previous call (or since the first tick)
+  /// and the step it is attributed to; the gap is forgotten. False when no gap was measured since.
+  /// Qt thread.
+  bool take_window_gap(StallWindowGap * gap);
 
   /// @brief The step that is current.
   const char * step() const { return step_.load(std::memory_order_relaxed); }
@@ -173,6 +206,7 @@ public:
   std::uint64_t stall_lines() const { return stall_lines_.load(std::memory_order_relaxed); }
   std::uint64_t resume_lines() const { return resume_lines_.load(std::memory_order_relaxed); }
   std::uint64_t dumps_written() const { return dumps_.load(std::memory_order_relaxed); }
+  std::uint64_t short_stall_lines() const { return short_lines_.load(std::memory_order_relaxed); }
   /// @}
 
 private:
@@ -182,6 +216,13 @@ private:
   bool poll_thread(const std::atomic<bool> & abandoned);
   void write_text(const char * text, std::size_t length);
   std::int64_t effective_stall_ns() const;
+  /// The gap from which two ticks make a short stall: the configured length, and never less than
+  /// 2.5 tick periods.
+  std::int64_t short_stall_threshold_ns() const;
+  /// The Qt thread: closes the stretch of the current step at @p now_ns for the gap that is open.
+  void close_stretch(std::int64_t now_ns);
+  /// The watchdog thread: writes the line of the last short stall that it has not written yet.
+  void write_short_stall(std::int64_t now_ns);
 
   StallWatchdogConfig config_;
   const StallClock * clock_;
@@ -200,6 +241,29 @@ private:
   std::atomic<std::uint64_t> long_gaps_{0};
   std::atomic<std::int64_t> long_gap_ns_{0};
   std::atomic<std::int64_t> long_gap_began_ns_{0};
+  std::atomic<std::int64_t> tick_period_ns_{0};
+
+  // The gap that is open: the longest single stretch of one step since the last tick. Written
+  // by set_step() and tick(), which run on the Qt thread; atomics so that a call from another
+  // thread cannot do more harm than a wrong name.
+  std::atomic<std::int64_t> stretch_ns_{0};
+  std::atomic<const char *> stretch_step_;
+  // The longest gap since take_window_gap(). Qt thread only.
+  bool window_valid_ = false;
+  std::int64_t window_gap_ns_ = 0;
+  std::int64_t window_began_ns_ = 0;
+  std::int64_t window_step_ns_ = 0;
+  const char * window_step_ = "";
+
+  // A short stall, handed to the watchdog thread: an odd sequence number marks a write in
+  // progress.
+  std::atomic<std::uint64_t> short_seq_{0};
+  std::atomic<std::int64_t> short_gap_ns_{0};
+  std::atomic<std::int64_t> short_end_ns_{0};
+  std::atomic<const char *> short_step_;
+  std::uint64_t short_seen_ = 0;       // watchdog thread only
+  bool short_written_ = false;         // watchdog thread only
+  std::int64_t short_written_ns_ = 0;  // watchdog thread only
 
   // The watchdog thread writes these; the Qt thread reads them in take_report().
   std::atomic<std::uint64_t> report_seq_{0};
@@ -221,6 +285,7 @@ private:
   std::atomic<std::uint64_t> stall_lines_{0};
   std::atomic<std::uint64_t> resume_lines_{0};
   std::atomic<std::uint64_t> dumps_{0};
+  std::atomic<std::uint64_t> short_lines_{0};
 
   std::atomic<bool> dump_active_{false};
 

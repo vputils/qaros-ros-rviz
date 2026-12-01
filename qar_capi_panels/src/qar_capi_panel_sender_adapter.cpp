@@ -1087,6 +1087,7 @@ QarCApiPanelSenderAdapter::run_place(QarSession * session, const std::shared_ptr
 {
   seam::PanelPlacement placement;
   QarGuiPanelId panel_id{};
+  bool size_unchanged = false;
   {
     std::lock_guard<std::mutex> lock(core->mutex);
     core->place_queued = false;
@@ -1096,6 +1097,11 @@ QarCApiPanelSenderAdapter::run_place(QarSession * session, const std::shared_ptr
     core->has_wanted = false;
     placement = core->wanted;
     panel_id = core->panel_id;
+    // The panel has the size of the description since the create (a new panel is made with it, a
+    // found one is resized to it), and later placements keep it up to date. A size that equals the
+    // last applied one is not sent again, so the pose steps of a motion make no resize; the
+    // runtime is not known to change the size of a panel by itself.
+    size_unchanged = same_panel_size(to_c(core->desc.placement.size), to_c(placement.size));
     if (!core->has_panel || core->phase.load() == Core::Phase::kFailed) {
       return;
     }
@@ -1108,7 +1114,8 @@ QarCApiPanelSenderAdapter::run_place(QarSession * session, const std::shared_ptr
   if (qar_result_is_error(posed)) {
     result.ok = false;
     result.error = panel_result_error("qar_gui_panels_update_pose", posed);
-  } else {
+  } else if (!size_unchanged) {
+    // A pose-only move (the steps of a motion) makes no resize.
     const QarResult sized = QAR_CALL(
         qar_gui_panels_change_size, session, &panel_id, &size);
     if (qar_result_is_error(sized)) {

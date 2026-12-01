@@ -273,7 +273,9 @@ TEST(ArPanelGeneratorTest, PrimitiveKindsChooseTheMatchingInput)
 
   const Widget * voltage = result.model.find("topic._battery.draft.voltage");
   ASSERT_NE(voltage, nullptr);
-  EXPECT_EQ(voltage->type, WidgetType::NumberInput);
+  // A number is a slider with - and + buttons and no typed field.
+  EXPECT_EQ(voltage->type, WidgetType::Slider);
+  EXPECT_FALSE(voltage->typed_entry);
   EXPECT_FALSE(voltage->integer);
   EXPECT_EQ(voltage->unit, "V");
 
@@ -281,11 +283,8 @@ TEST(ArPanelGeneratorTest, PrimitiveKindsChooseTheMatchingInput)
   ASSERT_NE(present, nullptr);
   EXPECT_EQ(present->type, WidgetType::Toggle);
 
-  const Widget * location = result.model.find("topic._battery.draft.location");
-  ASSERT_NE(location, nullptr);
-  EXPECT_EQ(location->type, WidgetType::TextInput);
-  ASSERT_TRUE(location->max_length.has_value());
-  EXPECT_EQ(*location->max_length, 64u);
+  // A string that is not a frame name has no control: it is not on the page.
+  EXPECT_EQ(result.model.find("topic._battery.draft.location"), nullptr);
 
   // An array is shown whole and never edited: which array is a chart and which
   // is a table is the semantic judgement the semantic templates own.
@@ -445,10 +444,9 @@ TEST(ArPanelGeneratorTest, AnEmptyMessageProducesNoPanel)
 }
 
 // std_msgs/msg/Empty as the ROS 2 introspection reports it: the one placeholder member that
-// rosidl adds to a message without fields. The generic form lays that member out as an input,
-// so the writable page is NOT a lone Publish button; this is why Empty is not writable by
-// default (ar_tool_writability.hpp).
-TEST(ArPanelGeneratorTest, EmptyMessageKeepsItsPlaceholderInputBesidePublish)
+// rosidl adds to a message without fields. The generic form never shows that member: the page
+// is the Publish button and a line that says the message itself is the event.
+TEST(ArPanelGeneratorTest, AnEmptyTopicPageIsAPublishButtonAndALabel)
 {
   PanelGenerationRequest request;
   request.entity = RosEntityRef{RosEntityKind::Topic, "/trigger_empty", "std_msgs/msg/Empty"};
@@ -463,10 +461,15 @@ TEST(ArPanelGeneratorTest, EmptyMessageKeepsItsPlaceholderInputBesidePublish)
   ASSERT_NE(publish, nullptr);
   EXPECT_EQ(publish->type, WidgetType::Button);
   EXPECT_TRUE(publish->confirm);
-  const Widget * placeholder = find_by_action(result.model.root, kSetField);
-  ASSERT_NE(placeholder, nullptr);
-  EXPECT_EQ(placeholder->type, WidgetType::NumberInput);
-  EXPECT_TRUE(placeholder->editable);
+  EXPECT_EQ(find_by_action(result.model.root, kSetField), nullptr);
+  EXPECT_EQ(result.model.find("topic._trigger_empty.draft.structure_needs_at_least_one_member"),
+    nullptr);
+  const Widget * note = result.model.find("topic._trigger_empty.draft.none");
+  ASSERT_NE(note, nullptr);
+  EXPECT_EQ(note->type, WidgetType::Label);
+  EXPECT_EQ(note->label, "No fields: the message itself is the event.");
+  // The live side says the same instead of being "nothing to show".
+  EXPECT_NE(result.model.find("topic._trigger_empty.msg.none"), nullptr);
 }
 
 // --- The semantic-template seam ---------------------------------------------
@@ -550,4 +553,307 @@ public:
   const PanelGenerationResult result = registry.generate(topic_request(false));
   EXPECT_FALSE(result.ok);
   EXPECT_NE(result.error.find("broken.x"), std::string::npos) << result.error;
+}
+
+// --- Keyboard-free generic form ----------------------------------------------
+
+namespace
+{
+
+MessageDescriptionPtr stamped_command_type()
+{
+  MessageDescriptionPtr time = MessageDescriptionBuilder("builtin_interfaces/msg/Time")
+    .field(FieldDescription::primitive("sec", FieldKind::Int32))
+    .field(FieldDescription::primitive("nanosec", FieldKind::UInt32))
+    .build();
+  MessageDescriptionPtr header = MessageDescriptionBuilder("std_msgs/msg/Header")
+    .field(FieldDescription::nested("stamp", time))
+    .field(FieldDescription::primitive("frame_id", FieldKind::String))
+    .build();
+  return MessageDescriptionBuilder("my_pkg/msg/Command")
+         .field(FieldDescription::nested("header", header))
+         .field(FieldDescription::primitive("child_frame_id", FieldKind::String))
+         .field(FieldDescription::primitive("label", FieldKind::String))
+         .field(FieldDescription::primitive("level", FieldKind::UInt8))
+         .field(FieldDescription::primitive("gain", FieldKind::Float32))
+         .field(FieldDescription::primitive("on", FieldKind::Bool))
+         .field(FieldDescription::nested("offset", vector3_type()))
+         .build();
+}
+
+PanelGenerationRequest command_request(bool writable)
+{
+  PanelGenerationRequest request;
+  request.entity = RosEntityRef{RosEntityKind::Topic, "/command", "my_pkg/msg/Command"};
+  request.message = stamped_command_type();
+  request.writable = writable;
+  return request;
+}
+
+}  // namespace
+
+TEST(ArPanelGeneratorKeyboardFreeTest, TheGenericFormHasNoTextOrTypedNumberInAWritableSection)
+{
+  const PanelGenerationResult result = PanelTemplateRegistry().generate(command_request(true));
+  ASSERT_TRUE(result.ok) << result.error;
+  qar_ui_model::walk_widgets(
+    result.model.root, [](const Widget & widget, const Widget *, std::size_t) {
+      EXPECT_NE(widget.type, WidgetType::TextInput) << widget.id;
+      EXPECT_NE(widget.type, WidgetType::NumberInput) << widget.id;
+      return qar_ui_model::WalkControl::Continue;
+    });
+
+  const Widget * level = result.model.find("topic._command.draft.level");
+  ASSERT_NE(level, nullptr);
+  EXPECT_EQ(level->type, WidgetType::Slider);
+  EXPECT_TRUE(level->integer);
+  EXPECT_DOUBLE_EQ(*level->min, 0.0);
+  EXPECT_DOUBLE_EQ(*level->max, 255.0);
+  const Widget * gain = result.model.find("topic._command.draft.gain");
+  ASSERT_NE(gain, nullptr);
+  EXPECT_DOUBLE_EQ(*gain->step, 0.1);
+  EXPECT_EQ(result.model.find("topic._command.draft.on")->type, WidgetType::Toggle);
+  // A string that is not a frame has no control and is not on the page.
+  EXPECT_EQ(result.model.find("topic._command.draft.label"), nullptr);
+
+  const Widget * offset = result.model.find("topic._command.draft.offset");
+  ASSERT_NE(offset, nullptr);
+  EXPECT_EQ(offset->type, WidgetType::Vector3);
+  EXPECT_TRUE(offset->slider_components);
+  EXPECT_FALSE(offset->typed_entry);
+}
+
+TEST(ArPanelGeneratorKeyboardFreeTest, AFrameIdBecomesAListPickerAndTheStampIsNotShown)
+{
+  const PanelGenerationResult result = PanelTemplateRegistry().generate(command_request(true));
+  ASSERT_TRUE(result.ok) << result.error;
+  const Widget * frame = result.model.find("topic._command.draft.header.frame_id");
+  ASSERT_NE(frame, nullptr);
+  EXPECT_EQ(frame->type, WidgetType::ListPicker);
+  EXPECT_EQ(frame->binding, "draft.header.frame_id");
+  EXPECT_EQ(frame->options_binding, "options.frames");
+  EXPECT_EQ(frame->action, kSetField);
+  const Widget * child = result.model.find("topic._command.draft.child_frame_id");
+  ASSERT_NE(child, nullptr);
+  EXPECT_EQ(child->type, WidgetType::ListPicker);
+  EXPECT_EQ(result.model.find("topic._command.draft.header.stamp.sec"), nullptr);
+  // What arrived keeps its stamp and its frame as values.
+  EXPECT_NE(result.model.find("topic._command.msg.header.stamp.sec"), nullptr);
+  EXPECT_EQ(
+    result.model.find("topic._command.msg.header.frame_id")->type, WidgetType::ValueDisplay);
+}
+
+TEST(ArPanelGeneratorKeyboardFreeTest, TheOptionsSectionIsAddedForAFrameFieldAndIsNotWritable)
+{
+  const PanelGenerationRequest writable = command_request(true);
+  const qar_ui_model::MessageDescriptionPtr schema = make_document_schema(writable);
+  const FieldDescription * options = schema->find_field(qar_rviz_streaming::ar_doc::kOptions);
+  ASSERT_NE(options, nullptr);
+  ASSERT_TRUE(options->message);
+  const FieldDescription * frames = options->message->find_field("frames");
+  ASSERT_NE(frames, nullptr);
+  EXPECT_TRUE(frames->is_array());
+  EXPECT_EQ(frames->kind, FieldKind::String);
+  EXPECT_FALSE(qar_rviz_streaming::is_writable_document_section(
+      qar_rviz_streaming::ar_doc::kOptions));
+
+  // A read-only page and a message without a frame have no such section.
+  EXPECT_EQ(make_document_schema(command_request(false))->find_field("options"), nullptr);
+  PanelGenerationRequest twist;
+  twist.entity = RosEntityRef{RosEntityKind::Topic, "/cmd_vel", "geometry_msgs/msg/Twist"};
+  twist.message = twist_type();
+  twist.writable = true;
+  EXPECT_EQ(make_document_schema(twist)->find_field("options"), nullptr);
+}
+
+TEST(ArPanelGeneratorKeyboardFreeTest, ThePlaceholderMemberIsNeverShown)
+{
+  MessageDescriptionPtr empty = MessageDescriptionBuilder("std_srvs/srv/Empty_Request")
+    .field(FieldDescription::primitive("structure_needs_at_least_one_member", FieldKind::UInt8))
+    .build();
+  EXPECT_TRUE(qar_rviz_streaming::is_placeholder_message(*empty));
+  EXPECT_FALSE(qar_rviz_streaming::is_placeholder_message(*twist_type()));
+
+  PanelGenerationRequest request;
+  request.entity = RosEntityRef{RosEntityKind::Service, "/clear", "std_srvs/srv/Empty"};
+  request.service.type_name = "std_srvs/srv/Empty";
+  request.service.request = empty;
+  request.service.response = empty;
+  const PanelGenerationResult result = PanelTemplateRegistry().generate(request);
+  ASSERT_TRUE(result.ok) << result.error;
+  qar_ui_model::walk_widgets(
+    result.model.root, [](const Widget & widget, const Widget *, std::size_t) {
+      EXPECT_EQ(widget.binding.find("structure_needs_at_least_one_member"), std::string::npos)
+        << widget.id;
+      return qar_ui_model::WalkControl::Continue;
+    });
+  EXPECT_NE(find_by_action(result.model.root, kCall), nullptr);
+}
+
+TEST(ArPanelGeneratorKeyboardFreeTest, TheNumberSpecFollowsTheKindAndAnOwnRange)
+{
+  using qar_rviz_streaming::keyboard_free_number_spec;
+  EXPECT_DOUBLE_EQ(keyboard_free_number_spec(FieldKind::Int8).min, -128.0);
+  EXPECT_DOUBLE_EQ(keyboard_free_number_spec(FieldKind::Int8).max, 127.0);
+  EXPECT_DOUBLE_EQ(keyboard_free_number_spec(FieldKind::Byte).max, 255.0);
+  EXPECT_DOUBLE_EQ(keyboard_free_number_spec(FieldKind::Int16).min, -1000.0);
+  EXPECT_DOUBLE_EQ(keyboard_free_number_spec(FieldKind::UInt32).min, 0.0);
+  EXPECT_TRUE(keyboard_free_number_spec(FieldKind::Int64).integer);
+  const auto floating = keyboard_free_number_spec(FieldKind::Float64);
+  EXPECT_FALSE(floating.integer);
+  EXPECT_DOUBLE_EQ(floating.min, -100.0);
+  EXPECT_DOUBLE_EQ(floating.step, 0.1);
+  EXPECT_EQ(floating.precision, 2);
+
+  // The field's own documented range wins; a small range gets a finer step, a huge one a
+  // coarser step so that a slider has at most 4000 stops.
+  const auto small = keyboard_free_number_spec(
+    FieldDescription::primitive("ratio", FieldKind::Float64).with_range(0.0, 1.0));
+  EXPECT_DOUBLE_EQ(small.max, 1.0);
+  EXPECT_DOUBLE_EQ(small.step, 0.01);
+  const auto wide = keyboard_free_number_spec(
+    FieldDescription::primitive("count", FieldKind::UInt32).with_range(0.0, 100000.0));
+  EXPECT_LE((wide.max - wide.min) / wide.step, qar_rviz_streaming::kMaxSliderSteps);
+  const auto stepped = keyboard_free_number_spec(
+    FieldDescription::primitive("x", FieldKind::Float64).with_range(-2.5, 2.5).with_step(0.5));
+  EXPECT_DOUBLE_EQ(stepped.step, 0.5);
+
+  EXPECT_TRUE(qar_rviz_streaming::is_frame_field_name("frame_id"));
+  EXPECT_TRUE(qar_rviz_streaming::is_frame_field_name("child_frame_id"));
+  EXPECT_TRUE(qar_rviz_streaming::is_frame_field_name("body_frame_id"));
+  EXPECT_FALSE(qar_rviz_streaming::is_frame_field_name("xframe_id"));
+  EXPECT_FALSE(qar_rviz_streaming::is_frame_field_name("frame"));
+}
+
+namespace
+{
+
+PanelGenerationRequest
+row_request(
+  RosEntityKind kind, const char * name, const char * type, MessageDescriptionPtr description,
+  bool writable = true)
+{
+  PanelGenerationRequest request;
+  request.entity = RosEntityRef{kind, name, type};
+  request.writable = writable;
+  switch (kind) {
+    case RosEntityKind::Topic:
+      request.message = description;
+      break;
+    case RosEntityKind::Service:
+      request.service.type_name = type;
+      request.service.request = description;
+      request.service.response = MessageDescriptionBuilder("test/srv/S_Response")
+        .field(FieldDescription::primitive("success", FieldKind::Bool))
+        .build();
+      break;
+    case RosEntityKind::Action:
+      request.action.type_name = type;
+      request.action.goal = description;
+      break;
+  }
+  return request;
+}
+
+}  // namespace
+
+TEST(ArPanelGeneratorHintsTest, TheJoyFeedbackPageHasChipsAnIdAndAnIntensityFromZeroToOne)
+{
+  const auto joy = MessageDescriptionBuilder("sensor_msgs/msg/JoyFeedback")
+    .field(FieldDescription::primitive("type", FieldKind::UInt8))
+    .field(FieldDescription::primitive("id", FieldKind::UInt8))
+    .field(FieldDescription::primitive("intensity", FieldKind::Float32))
+    .build();
+  const PanelGenerationResult result = PanelTemplateRegistry().generate(
+    row_request(RosEntityKind::Topic, "/joy/set_feedback", "sensor_msgs/msg/JoyFeedback", joy));
+  ASSERT_TRUE(result.ok) << result.error;
+
+  const Widget * type = result.model.find("topic._joy_set_feedback.draft.type");
+  ASSERT_NE(type, nullptr);
+  EXPECT_EQ(type->type, WidgetType::Choice);
+  ASSERT_EQ(type->choices.size(), 3u);
+  EXPECT_EQ(type->choices[0].label, "LED");
+  EXPECT_EQ(type->choices[0].value, qar_ui_model::UiValue(0));
+  EXPECT_EQ(type->choices[1].label, "Rumble");
+  EXPECT_EQ(type->choices[2].label, "Buzzer");
+  EXPECT_EQ(type->choices[2].value, qar_ui_model::UiValue(2));
+  EXPECT_TRUE(type->editable);
+  EXPECT_EQ(type->action, kSetField);
+
+  const Widget * id = result.model.find("topic._joy_set_feedback.draft.id");
+  ASSERT_NE(id, nullptr);
+  EXPECT_EQ(id->type, WidgetType::Slider);
+  EXPECT_TRUE(id->integer);
+  EXPECT_DOUBLE_EQ(*id->min, 0.0);
+  EXPECT_DOUBLE_EQ(*id->max, 15.0);
+  EXPECT_DOUBLE_EQ(*id->step, 1.0);
+
+  const Widget * intensity = result.model.find("topic._joy_set_feedback.draft.intensity");
+  ASSERT_NE(intensity, nullptr);
+  EXPECT_EQ(intensity->type, WidgetType::Slider);
+  EXPECT_FALSE(intensity->integer);
+  EXPECT_DOUBLE_EQ(*intensity->min, 0.0);
+  EXPECT_DOUBLE_EQ(*intensity->max, 1.0);
+  EXPECT_DOUBLE_EQ(*intensity->step, 0.05);
+  EXPECT_GE(intensity->precision.value_or(0), 2);
+
+  // The latest message above it stays a read-only readout.
+  EXPECT_EQ(result.model.find("topic._joy_set_feedback.msg.type")->type, WidgetType::ValueDisplay);
+}
+
+TEST(ArPanelGeneratorHintsTest, TheChangeStateTransitionIsADropDownOfTheFiveTransitions)
+{
+  const auto transition = MessageDescriptionBuilder("lifecycle_msgs/msg/Transition")
+    .field(FieldDescription::primitive("id", FieldKind::UInt8))
+    .field(FieldDescription::primitive("label", FieldKind::String))
+    .build();
+  const auto request = MessageDescriptionBuilder("lifecycle_msgs/srv/ChangeState_Request")
+    .field(FieldDescription::nested("transition", transition))
+    .build();
+  const PanelGenerationResult result = PanelTemplateRegistry().generate(
+    row_request(
+      RosEntityKind::Service, "/node/change_state", "lifecycle_msgs/srv/ChangeState", request));
+  ASSERT_TRUE(result.ok) << result.error;
+  const Widget * id = result.model.find("service._node_change_state.request.transition.id");
+  ASSERT_NE(id, nullptr);
+  EXPECT_EQ(id->type, WidgetType::Choice);
+  ASSERT_EQ(id->choices.size(), 5u);
+  EXPECT_EQ(id->choices[0].label, "Configure");
+  EXPECT_EQ(id->choices[0].value, qar_ui_model::UiValue(1));
+  EXPECT_EQ(id->choices[1].label, "Clean up");
+  EXPECT_EQ(id->choices[4].label, "Shut down");
+  EXPECT_EQ(id->choices[4].value, qar_ui_model::UiValue(5));
+  // The label has no control: the id selects the transition.
+  EXPECT_EQ(result.model.find("service._node_change_state.request.transition.label"), nullptr);
+  // A type that no row names has no hint: the same field is a plain slider.
+  const PanelGenerationResult other = PanelTemplateRegistry().generate(
+    row_request(RosEntityKind::Service, "/node/other", "my_robot/srv/Other", request));
+  ASSERT_TRUE(other.ok) << other.error;
+  EXPECT_EQ(
+    other.model.find("service._node_other.request.transition.id")->type, WidgetType::Slider);
+}
+
+TEST(ArPanelGeneratorHintsTest, AGenericVectorIsAPositionAndATwistKeepsTheLimitsOfAGroundRobot)
+{
+  const PanelGenerationResult twist = PanelTemplateRegistry().generate(topic_request(true));
+  ASSERT_TRUE(twist.ok) << twist.error;
+  const Widget * linear = twist.model.find("topic._turtle1_cmd_vel.draft.linear");
+  const Widget * angular = twist.model.find("topic._turtle1_cmd_vel.draft.angular");
+  ASSERT_NE(linear, nullptr);
+  ASSERT_NE(angular, nullptr);
+  EXPECT_DOUBLE_EQ(*linear->max, 0.5);
+  EXPECT_DOUBLE_EQ(*linear->min, -0.5);
+  EXPECT_DOUBLE_EQ(*angular->max, 1.0);
+
+  const auto holder = MessageDescriptionBuilder("my_robot/msg/Offset")
+    .field(FieldDescription::nested("offset", vector3_type()))
+    .build();
+  const PanelGenerationResult offset = PanelTemplateRegistry().generate(
+    row_request(RosEntityKind::Topic, "/offset", "my_robot/msg/Offset", holder));
+  ASSERT_TRUE(offset.ok) << offset.error;
+  const Widget * vector = offset.model.find("topic._offset.draft.offset");
+  ASSERT_NE(vector, nullptr);
+  EXPECT_DOUBLE_EQ(*vector->min, -20.0);
+  EXPECT_DOUBLE_EQ(*vector->max, 20.0);
+  EXPECT_DOUBLE_EQ(*vector->step, 0.05);
 }

@@ -160,11 +160,17 @@ WebPanelServer::port() const
 }
 
 std::shared_ptr<PanelSession>
-WebPanelServer::add_panel(qar_ui_model::UiModel model, std::string * out_error)
+WebPanelServer::add_panel(
+  qar_ui_model::UiModel model, std::string * out_error,
+  std::optional<qar_ui_model::PageChrome> chrome)
 {
+  qar_ui_model::HtmlRenderOptions options = config_.render;
+  if (chrome) {
+    options.chrome = *chrome;
+  }
   std::string html;
   std::vector<qar_ui_model::UiProblem> problems;
-  if (!qar_ui_model::render_html_page(model, config_.render, html, problems)) {
+  if (!qar_ui_model::render_html_page(model, options, html, problems)) {
     if (out_error != nullptr) {
       *out_error = "model does not render";
       for (const auto & p : problems) {
@@ -182,6 +188,9 @@ WebPanelServer::add_panel(qar_ui_model::UiModel model, std::string * out_error)
     token = generate_panel_token();
   }
   auto session = std::make_shared<PanelSession>(std::move(model), token, config_.session);
+  if (chrome) {
+    session->set_chrome(*chrome);
+  }
   sessions_.push_back(session);
   if (out_error != nullptr) {
     out_error->clear();
@@ -257,6 +266,9 @@ WebPanelServer::render_page(const PanelSession & session, const HttpRequest & re
 {
   qar_ui_model::HtmlRenderOptions options = config_.render;
   options.websocket_url = websocket_url(session, host_for_urls(request));
+  if (session.chrome()) {
+    options.chrome = *session.chrome();
+  }
   std::string html;
   std::vector<qar_ui_model::UiProblem> problems;
   if (!qar_ui_model::render_html_page(session.model(), options, html, problems)) {

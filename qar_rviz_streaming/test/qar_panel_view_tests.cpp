@@ -109,6 +109,10 @@ TEST(QarPanelView, TheBuilderMakesEveryControlAndTheSixPages)
   QAR_CONTROL(ar_copy_size_combo);
   QAR_CONTROL(hidden_displays_checkbox);
   QAR_CONTROL(ar_control_checkbox);
+  QAR_CONTROL(ar_motion_combo);
+  QAR_CONTROL(ar_shuffle_checkbox);
+  QAR_CONTROL(ar_auto_send_checkbox);
+  QAR_CONTROL(ar_web_update_combo);
   QAR_CONTROL(show_advanced_checkbox);
   QAR_CONTROL(advanced_group);
   QAR_CONTROL(prime_checkbox);
@@ -129,7 +133,7 @@ TEST(QarPanelView, TheBuilderMakesEveryControlAndTheSixPages)
   QAR_CONTROL(ar_panel_status_label);
   QAR_CONTROL(diagnostics_view);
 #undef QAR_CONTROL
-  EXPECT_EQ(controls.size(), 58u);
+  EXPECT_EQ(controls.size(), 62u);
   for (const auto & control : controls) {
     EXPECT_NE(control.second, nullptr) << control.first;
     if (control.second != nullptr) {
@@ -192,13 +196,40 @@ TEST(QarPanelView, EveryPairIsBoundAndOfAKnownKind)
   qar_qt_streaming::WidgetTwinBinder binder;
   const int bound = qar_rviz_streaming::bind_qar_panel_views(binder, original, twin);
   EXPECT_EQ(bound, qar_rviz_streaming::qar_panel_view_bound_count());
-  EXPECT_EQ(bound, 53);
-  EXPECT_EQ(binder.counters().pairs, 53u);
+  EXPECT_EQ(bound, 57);
+  EXPECT_EQ(binder.counters().pairs, 57u);
   EXPECT_EQ(binder.counters().plain_pairs, 0u);
 
   // A second bind of the same originals is refused: nothing more is bound.
   EXPECT_EQ(qar_rviz_streaming::bind_qar_panel_views(binder, original, twin), 0);
-  EXPECT_EQ(binder.counters().pairs, 53u);
+  EXPECT_EQ(binder.counters().pairs, 57u);
+}
+
+TEST(QarPanelView, TheArLayoutRowsHoldTheWordsOfTheirSettings)
+{
+  QWidget root;
+  const QarPanelView v = build_qar_panel_view(root, make_inputs());
+  const auto words = [](const QComboBox * combo) {
+      std::vector<std::string> out;
+      for (int i = 0; i < combo->count(); ++i) {
+        out.push_back(combo->itemData(i).toString().toStdString());
+      }
+      return out;
+    };
+  // The items are the canonical words of the settings "AR Motion" and "AR Web Panel Update", in
+  // the order of the settings, so that an edit is a value the setting accepts and the first item
+  // is its default.
+  EXPECT_EQ(words(v.ar_motion_combo), (std::vector<std::string>{"animated", "step"}));
+  EXPECT_EQ(
+    words(v.ar_web_update_combo), (std::vector<std::string>{"frames", "buffer", "inplace"}));
+  // They are in the Session group, whose title says they apply at a connect.
+  const QWidget * group = v.ar_motion_combo->parentWidget();
+  ASSERT_NE(group, nullptr);
+  EXPECT_EQ(v.ar_shuffle_checkbox->parentWidget(), group);
+  EXPECT_EQ(v.ar_web_update_combo->parentWidget(), group);
+  EXPECT_NE(v.ar_motion_combo->toolTip().indexOf("connect"), -1);
+  EXPECT_NE(v.ar_shuffle_checkbox->toolTip().indexOf("connect"), -1);
+  EXPECT_NE(v.ar_web_update_combo->toolTip().indexOf("connect"), -1);
 }
 
 TEST(QarPanelView, TheDesktopSizeRulesAreKept)

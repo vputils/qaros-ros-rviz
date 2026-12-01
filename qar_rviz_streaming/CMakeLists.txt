@@ -44,6 +44,10 @@ find_package(Qt5 REQUIRED COMPONENTS Core Gui Widgets)
 # fix to georeference the QarOS app volume (QarGeoAnchorFrame, ECEF WGS84).
 find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
+# The TF tree of the AR panels: its own subscriptions on /tf and /tf_static and the numbers of
+# tf2::BufferCore (no listener or broadcaster, so tf2_ros is not needed).
+find_package(tf2 REQUIRED)
+find_package(tf2_msgs REQUIRED)
 # "Add topic": the RViz Display plugin manifests are discovered through the
 # ament resource index (pluginlib's own ClassLoader header needs tinyxml2, whose
 # headers this distro does not install).
@@ -158,6 +162,10 @@ add_library(qar_rviz_streaming SHARED
   # before the first QAROS load, a clock/sink/terminator interface and their Win32 implementations.
   # Pure (standard library and Win32 only); also compiled into qar_rviz_streaming_tests.
   src/exit_guard.cpp
+  # The thread on which the session owner of a deleted panel ends while RViz keeps running, so that
+  # the Qt thread never waits for it (standard library and Win32 only; also compiled into
+  # qar_rviz_streaming_tests and the TF bridge test).
+  src/owner_reaper.cpp
 src/spatial_publish.cpp
 src/spatial_interaction.cpp
   # Floor plane: the pure placement math plus the Ogre/
@@ -176,6 +184,27 @@ src/spatial_interaction.cpp
   src/ar_control_panel_router.cpp
   src/ar_control_panel_model.cpp
   src/ar_control_panel_state.cpp
+  src/ar_control_panel_view.cpp
+  # The help of the Tools tab of the AR control panel: the kinds of tool, the help text and the
+  # frames of the animations (standard library and qar_ui_model). Also compiled into
+  # qar_rviz_streaming_tests.
+  src/ar_tool_help.cpp
+  # The TF tree: the model and its rows, the formats of the readout and the page section of the
+  # Topics panel (standard library and qar_ui_model; also compiled into qar_rviz_streaming_tests)
+  # and the bridge that reads /tf and /tf_static on a thread of its own (needs rclcpp and tf2, so it
+  # builds here only).
+  src/tf_tree_model.cpp
+  src/tf_readout.cpp
+  src/ar_tf_page.cpp
+  src/tf_tree_bridge.cpp
+  # The Topics panel: the chooser lists, the state of the strip and its tabs, the composed page,
+  # the two-buffer web panel and the ring of pop-out panels (standard library, qar_ui_model and
+  # qar_ar_core; also compiled into qar_rviz_streaming_tests).
+  src/ar_topic_chooser.cpp
+  src/ar_topics_panel_state.cpp
+  src/ar_topics_page.cpp
+  src/ar_topics_buffer.cpp
+  src/ar_popout_ring.cpp
   src/ar_control_panel_placement.cpp
   # The rule that keeps an AR panel above the ground (standard library and qar_ar_core only).
   src/panel_ground_rule.cpp
@@ -194,6 +223,13 @@ src/spatial_interaction.cpp
   # Which AR tools publish by default (the table of keyboard-free topic types; standard library
   # only). Also compiled into qar_rviz_streaming_tests and qar_rviz_streaming_widget_tests.
   src/ar_tool_writability.cpp
+  # What the plugin fills in a message that an AR page sends (stamp, default frame, the pose
+  # estimate's covariance) and the frames a picker offers (standard library, qar_ui_model and the
+  # TF tree model). Also compiled into qar_rviz_streaming_tests.
+  src/ar_outgoing.cpp
+  # When a velocity page owes the robot a zero, and the timing of a jog (standard library only).
+  # Also compiled into qar_rviz_streaming_tests.
+  src/ar_velocity_guard.cpp
   # The tabbed layout of the panel: scroll pages, the elided status lines and the constant size
   # hints (Qt Widgets only, no RViz). Also compiled into qar_rviz_streaming_widget_tests.
   src/stable_panel_layout.cpp
@@ -278,6 +314,11 @@ if(WIN32)
   target_link_libraries(qar_rviz_streaming winmm)
 endif()
 
+# The panel's translation unit holds more sections than the default COFF limit allows.
+if(MSVC)
+  target_compile_options(qar_rviz_streaming PRIVATE /bigobj)
+endif()
+
 # rviz_common / rviz_rendering / pluginlib include dirs + link libs via ament.
 ament_target_dependencies(qar_rviz_streaming
   rviz_common
@@ -287,6 +328,8 @@ ament_target_dependencies(qar_rviz_streaming
   ament_index_cpp
   rclcpp
   sensor_msgs
+  tf2
+  tf2_msgs
 )
 
 # Register the plugin description with the rviz_common pluginlib base package so

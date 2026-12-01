@@ -37,6 +37,10 @@ add_executable(qar_rviz_streaming_tests
   # The process exit guard (exit_guard.hpp) against a fake clock, sink and terminator: no test ends
   # its own process.
   exit_guard_tests.cpp
+  # The thread that ends the session owner of a deleted panel (owner_reaper.hpp) against a fake
+  # owner whose destructor waits: handing over returns at once, the owner ends on the reaper
+  # thread.
+  owner_reaper_tests.cpp
   # The display name a new QarOS panel is created under (panel_display_names.hpp):
   # header-only, standard library only, so it needs no source file of its own.
   panel_display_names_tests.cpp
@@ -58,6 +62,11 @@ add_executable(qar_rviz_streaming_tests
   ar_control_panel_router_tests.cpp
   ar_control_panel_model_tests.cpp
   ar_control_panel_state_tests.cpp
+  ar_control_panel_view_tests.cpp
+  ar_control_panel_layout_tests.cpp
+  # The help of the Tools tab: the text and the frames of the animations (standard library and
+  # qar_ui_model).
+  ar_tool_help_tests.cpp
   ar_control_panel_placement_tests.cpp
   # The rule that keeps an AR panel above the ground (standard library and qar_ar_core only).
   panel_ground_rule_tests.cpp
@@ -72,6 +81,24 @@ add_executable(qar_rviz_streaming_tests
   pick_topic_choice_tests.cpp
   # Which AR tools publish by default (standard library; cross-checked against the templates).
   ar_tool_writability_tests.cpp
+  # The stamp, the default frame, the covariance and the frame list of an outgoing message.
+  ar_outgoing_tests.cpp
+  # When a velocity page owes the robot a zero and the timing of a jog (standard library).
+  ar_velocity_guard_tests.cpp
+  # The tree of TF frames, its rows and the formats of the readout (standard library only).
+  tf_tree_model_tests.cpp
+  tf_readout_tests.cpp
+  # The TF section of the Topics panel: its widgets, view state, router and document (standard
+  # library and qar_ui_model).
+  ar_tf_page_tests.cpp
+  # The Topics panel: the chooser lists, the state of the strip and its tabs, the composed page,
+  # the two-buffer web panel and the ring of pop-out panels (standard library, qar_ui_model and
+  # qar_ar_core).
+  ar_topic_chooser_tests.cpp
+  ar_topics_panel_state_tests.cpp
+  ar_topics_page_tests.cpp
+  ar_topics_buffer_tests.cpp
+  ar_popout_ring_tests.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/ros_topic_tree.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/display_class_catalog.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/ros_graph_tree.cpp
@@ -88,6 +115,7 @@ add_executable(qar_rviz_streaming_tests
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/windows_scheduling.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/qt_stall_watchdog.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/exit_guard.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/owner_reaper.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/spatial_publish.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/spatial_interaction.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/grid_floor_plane_geometry.cpp
@@ -97,6 +125,8 @@ add_executable(qar_rviz_streaming_tests
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/ar_control_panel_router.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/ar_control_panel_model.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/ar_control_panel_state.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/ar_control_panel_view.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/ar_tool_help.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/ar_control_panel_placement.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/panel_ground_rule.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/ar_copy_scale.cpp
@@ -105,6 +135,16 @@ add_executable(qar_rviz_streaming_tests
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/ar_panel_list.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/pick_topic_choice.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/ar_tool_writability.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/ar_outgoing.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/ar_velocity_guard.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/tf_tree_model.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/tf_readout.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/ar_tf_page.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/ar_topic_chooser.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/ar_topics_panel_state.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/ar_topics_page.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/ar_topics_buffer.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/ar_popout_ring.cpp
 )
 
 target_include_directories(qar_rviz_streaming_tests PRIVATE
@@ -156,6 +196,7 @@ if(TARGET qar_rviz_plugin::qar_ros_ui)
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/ar_ros_entity.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/ar_panel_generator.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/ar_semantic_templates.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/ar_tool_writability.cpp
   )
 
   target_include_directories(qar_rviz_streaming_ros_tests PRIVATE
@@ -321,6 +362,58 @@ if(TARGET qar_rviz_plugin::qar_ros_ui)
   else()
     message(STATUS
       "sensor_msgs or qar_qt_streaming not found; the RosImageFrameSource timing test is skipped.")
+  endif()
+  # --- The TF bridge (tf_tree_bridge.hpp) --------------------------------------
+  #
+  # Its own executable with its own main(): the suite initialises rclcpp on DDS domain 87 and
+  # publishes in-process on /tf and /tf_static. It compiles the bridge and the pure TF units
+  # directly rather than linking the colcon-only plugin. Skipped when tf2, tf2_msgs or
+  # geometry_msgs is not found.
+  find_package(tf2 QUIET)
+  find_package(tf2_msgs QUIET)
+  find_package(geometry_msgs QUIET)
+  if(tf2_FOUND AND tf2_msgs_FOUND AND geometry_msgs_FOUND)
+    add_executable(qar_rviz_streaming_tf_bridge_tests
+      tf_tree_bridge_ros_tests.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/../src/tf_tree_bridge.cpp
+      # The module pin of the bridge's thread (owner_reaper.hpp) and the clock and sink it uses.
+      ${CMAKE_CURRENT_SOURCE_DIR}/../src/owner_reaper.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/../src/qt_stall_watchdog.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/../src/tf_tree_model.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/../src/tf_readout.cpp
+    )
+
+    target_include_directories(qar_rviz_streaming_tf_bridge_tests PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    )
+
+    target_link_libraries(qar_rviz_streaming_tf_bridge_tests PRIVATE
+      qar_rviz_plugin::qar_ros_ui
+      tf2::tf2
+      tf2_msgs::tf2_msgs__rosidl_typesupport_cpp
+      geometry_msgs::geometry_msgs__rosidl_typesupport_cpp
+      GTest::gtest
+    )
+
+    target_compile_features(qar_rviz_streaming_tf_bridge_tests PRIVATE cxx_std_17)
+
+    qar_apply_warning_flags(qar_rviz_streaming_tf_bridge_tests)
+
+    gtest_discover_tests(qar_rviz_streaming_tf_bridge_tests
+      DISCOVERY_MODE PRE_TEST
+      DISCOVERY_TIMEOUT 120
+      PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_qar_sem_bin_native}"
+        # The tests exercise the bridge, not the transport. Fast DDS's shared-memory transport is
+        # off for
+        # these short-lived processes: participant teardown crashes intermittently and leaves
+        # stale segments.
+        ENVIRONMENT "FASTDDS_BUILTIN_TRANSPORTS=UDPv4"
+        TIMEOUT 180
+        RESOURCE_LOCK qar_ros_dds
+    )
+  else()
+    message(STATUS "tf2, tf2_msgs or geometry_msgs not found; the TF bridge test is skipped.")
   endif()
 else()
   message(STATUS

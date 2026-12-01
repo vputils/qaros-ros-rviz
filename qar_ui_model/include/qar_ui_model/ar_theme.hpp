@@ -167,6 +167,15 @@ std::vector<std::pair<const char *, int>> theme_pixel_variables(const ArTheme & 
 /// followed by the component rules. Deterministic for a given theme.
 std::string render_theme_css(const ArTheme & theme);
 
+/// @brief The rules of the optional widget primitives (second line, active, indent, enabled,
+/// equal columns and weights, scroll host, animation, the Overlay chrome and the dimming of a
+/// page whose socket is down), to be appended to @ref render_theme_css. The page renderer adds
+/// them only for a model that uses one of them, so every other page keeps the bytes it had.
+/// Every length is a `calc()` over the custom properties of the theme, the same rule as for the
+/// base stylesheet; the one exemption is the drawing of an animation, whose strokes and text are
+/// in the units of its view box and scale with it.
+std::string render_primitives_css(const ArTheme & theme);
+
 }  // namespace qar_ui_model
 
 #endif  // QAR_UI_MODEL__AR_THEME_HPP_

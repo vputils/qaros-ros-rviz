@@ -92,9 +92,9 @@ AddTopicDialog::AddTopicDialog(
   publish_check_ = new QCheckBox(tr("Allow publishing from AR"), this);
   publish_check_->setToolTip(
     tr("Ticked: the AR tool has a form and a Publish button that asks for a second press. "
-    "The default comes from the type: a switch or velocity sliders can be used "
-    "without a keyboard, anything else is read-only. Publishing to a topic is a command "
-    "to a robot."));
+    "Only types that can be set without a keyboard (switches, sliders, lists, buttons) can "
+    "publish; anything else is read-only and the box is grey. Of those, a switch, a button "
+    "and velocity commands start ticked. Publishing to a topic is a command to a robot."));
   layout->addWidget(publish_check_);
 
   detail_label_ = new QLabel(this);
@@ -226,7 +226,9 @@ AddTopicDialog::onItemActivated(QTreeWidgetItem * item, int)
   // Double-click / Enter on a real entity is the same as pressing Add.
   if (item != nullptr && !item->data(0, kNameRole).toString().isEmpty()) {
     updateSelectionState();
-    accept();
+    if (buttons_->button(QDialogButtonBox::Ok)->isEnabled()) {
+      accept();
+    }
   }
 }
 
@@ -279,26 +281,31 @@ AddTopicDialog::updateSelectionState()
     !(is_image_message_type(selection_.message_type.toStdString()) &&
     selection_.display_class.isEmpty()));
 
-  // The publish box starts in the state the rule of the type gives, whenever the SELECTION
-  // changes; a rebuild of the same selection keeps what the operator made of it. A service or
-  // an action has its own request or goal form, so the box is off and disabled for it.
-  const ArToolWriteDefault rule =
-    default_write_for(selection_.kind, selection_.message_type.toStdString());
+  // The publish box is enabled only for a topic type that can be set without a keyboard and
+  // starts in the state the rule gives, whenever the SELECTION changes; a rebuild of the same
+  // selection keeps what the operator made of it. A service or an action has its own request
+  // or goal form, so the box is off and disabled for it. A service or an action whose type the
+  // rule names as needing a keyboard cannot be added.
+  const std::string type_name = selection_.message_type.toStdString();
+  const WriteRule rule = write_rule_for(selection_.kind, type_name);
+  const bool may_write = is_topic && rule.may_write;
+  const bool cannot_add = !is_topic && !rule.may_write && !rule.needs_description;
   const QString key = selectionKey(selection_.kind, name);
   const bool selection_changed = key != box_key_;
   box_key_ = key;
   const bool publishable = is_topic && selection_.expose_as_ar_tool;
   {
     QSignalBlocker block_publish(publish_check_);
-    publish_check_->setEnabled(is_topic);
-    if (!is_topic) {
+    publish_check_->setEnabled(may_write);
+    if (!may_write) {
       publish_check_->setChecked(false);
     } else if (selection_changed) {
-      publish_check_->setChecked(rule.writable);
+      publish_check_->setChecked(rule.default_on);
     }
   }
-  selection_.allow_publish = publishable && publish_check_->isChecked();
-  selection_.write_chosen = publishable && publish_check_->isChecked() != rule.writable;
+  selection_.allow_publish = publishable && may_write && publish_check_->isChecked();
+  selection_.write_chosen =
+    publishable && may_write && publish_check_->isChecked() != rule.default_on;
 
   QStringList lines;
   lines << QString("%1 %2  [%3]")
@@ -319,19 +326,27 @@ AddTopicDialog::updateSelectionState()
     }
   }
   if (selection_.expose_as_ar_tool) {
-    const QString reason = QString::fromStdString(rule.reason);
-    if (!is_topic) {
-      lines << tr("Will generate an AR tool with %1.").arg(reason);
+    if (cannot_add) {
+      lines << tr("Cannot be used from AR: %1").arg(QString::fromStdString(rule.reason));
+    } else if (!is_topic) {
+      // An open verdict (the request is not introspected yet) reads as the form it will have.
+      lines << tr("Will generate an AR tool with %1.")
+        .arg(QString::fromStdString(default_write_for(selection_.kind, type_name).reason));
     } else if (selection_.allow_publish) {
+      const QString reason = QString::fromStdString(rule.reason);
       lines << tr("Will generate an AR tool that can publish (Publish asks for a second press): %1")
+        .arg(selection_.write_chosen ? tr("%1 (changed from the default)").arg(reason) : reason);
+    } else if (may_write) {
+      const QString reason = QString::fromStdString(rule.reason);
+      lines << tr("Will generate a read-only AR tool; it can publish with %1")
         .arg(selection_.write_chosen ? tr("%1 (changed from the default)").arg(reason) : reason);
     } else {
       lines << tr("Will generate a read-only AR tool: %1")
-        .arg(selection_.write_chosen ? tr("%1 (changed from the default)").arg(reason) : reason);
+        .arg(QString::fromStdString(rule.reason));
     }
   }
   detail_label_->setText(lines.join('\n'));
-  buttons_->button(QDialogButtonBox::Ok)->setEnabled(true);
+  buttons_->button(QDialogButtonBox::Ok)->setEnabled(!cannot_add);
 }
 
 }  // namespace qar_rviz_streaming

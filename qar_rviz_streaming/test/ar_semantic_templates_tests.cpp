@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "qar_rviz_streaming/ar_semantic_templates.hpp"
+#include "qar_ui_model/html_renderer.hpp"
 
 using qar_rviz_streaming::elide_large_arrays;
 using qar_rviz_streaming::kMaxStreamedArrayElements;
@@ -425,10 +426,17 @@ void expect_contract(const PanelGenerationResult & result, const PanelGeneration
       const bool known = widget->action == ar_actions::kSetField ||
         widget->action == ar_actions::kPublish || widget->action == ar_actions::kCall ||
         widget->action == ar_actions::kSendGoal || widget->action == ar_actions::kCancelGoal ||
-        widget->action == ar_actions::kOpenVideo;
+        widget->action == ar_actions::kOpenVideo || widget->action == ar_actions::kJog;
       EXPECT_TRUE(known) << widget->id << " invented the action '" << widget->action << "'";
-      if (widget->action == ar_actions::kPublish) {
+      if (widget->action == ar_actions::kPublish || widget->action == ar_actions::kJog) {
         EXPECT_EQ(request.entity.kind, RosEntityKind::Topic) << widget->id;
+      }
+      if (widget->action == ar_actions::kJog) {
+        // A jog button carries its own direction word and edits nothing.
+        EXPECT_EQ(widget->type, WidgetType::Button) << widget->id;
+        EXPECT_FALSE(widget->editable) << widget->id;
+        EXPECT_TRUE(widget->payload.is_string() &&
+          qar_rviz_streaming::is_jog_direction(widget->payload.as_string())) << widget->id;
       }
       if (widget->action == ar_actions::kCall) {
         EXPECT_EQ(request.entity.kind, RosEntityKind::Service) << widget->id;
@@ -447,7 +455,9 @@ void expect_contract(const PanelGenerationResult & result, const PanelGeneration
     if (widget->editable) {
       ASSERT_FALSE(widget->binding.empty()) << widget->id << " is editable with no binding";
       const std::string section = widget->binding.substr(0, widget->binding.find('.'));
-      EXPECT_TRUE(qar_rviz_streaming::is_writable_document_section(section))
+      EXPECT_TRUE(
+        qar_rviz_streaming::is_writable_document_section(section) ||
+        qar_rviz_streaming::is_page_option_binding(widget->binding))
         << widget->id << " edits the read-only section '" << section << "'";
       EXPECT_EQ(widget->action, ar_actions::kSetField) << widget->id;
     }
@@ -612,7 +622,7 @@ TEST(ArTwistTemplateTest, AReadOnlyTwistChartsTheSpeedItShows)
   EXPECT_EQ(result.template_name, "velocity-command");
   EXPECT_NE(find_bound(result.model.root, "msg.linear"), nullptr);
   EXPECT_NE(find_bound(result.model.root, "msg.angular"), nullptr);
-  EXPECT_EQ(count_type(result.model.root, WidgetType::TimeSeries), 2u);
+  EXPECT_EQ(count_type(result.model.root, WidgetType::TimeSeries), 3u);
   EXPECT_EQ(count_type(result.model.root, WidgetType::Slider), 0u) << "read-only: no controls";
 }
 
@@ -642,6 +652,112 @@ TEST(ArTwistTemplateTest, TheCommandFormIsSlidersAndAOnePressStop)
   const UiValue * x = linear->find("x");
   ASSERT_NE(x, nullptr);
   EXPECT_DOUBLE_EQ(x->as_double(-1.0), 0.0);
+}
+
+// --- The switch of the message that a page sends by itself -------------------
+
+TEST(ArAutoSendSwitchTest, AWritableTwistPageStartsWithTheSwitch)
+{
+  const PanelGenerationRequest request =
+    topic("/cmd_vel", "geometry_msgs/msg/Twist", twist_type(), true);
+  const PanelGenerationResult result = generate(request);
+  ASSERT_NO_FATAL_FAILURE(expect_contract(result, request));
+  EXPECT_EQ(result.auto_send_label, "Stop when this page goes away");
+
+  // First of the page, above the STOP button and the sliders.
+  ASSERT_FALSE(result.model.root.children.empty());
+  const Widget & first = result.model.root.children.front();
+  EXPECT_EQ(first.type, WidgetType::Toggle);
+  EXPECT_EQ(first.binding, "options.auto_send");
+  EXPECT_EQ(first.label, "Stop when this page goes away");
+  EXPECT_TRUE(first.editable);
+  EXPECT_EQ(first.action, ar_actions::kSetField);
+  EXPECT_NE(result.model.find(make_panel_id(RosEntityKind::Topic, "/cmd_vel") + ".stop"), nullptr);
+
+  // The value lives in the document, a bool that starts off until the host writes it.
+  const qar_ui_model::FieldDescription * options = result.document_schema->find_field("options");
+  ASSERT_NE(options, nullptr);
+  ASSERT_TRUE(options->message);
+  const qar_ui_model::FieldDescription * flag = options->message->find_field("auto_send");
+  ASSERT_NE(flag, nullptr);
+  EXPECT_EQ(flag->kind, FieldKind::Bool);
+  EXPECT_EQ(options->message->find_field("frames"), nullptr) << "a Twist has no frame picker";
+  EXPECT_TRUE(qar_rviz_streaming::is_page_option_binding("options.auto_send"));
+  EXPECT_FALSE(qar_rviz_streaming::is_page_option_binding("options.frames"));
+  EXPECT_FALSE(qar_rviz_streaming::is_writable_document_section("options"));
+}
+
+TEST(ArAutoSendSwitchTest, AStampedTwistPageHasTheSwitchBesideTheFrameList)
+{
+  MessageDescriptionPtr stamped = MessageDescriptionBuilder("geometry_msgs/msg/TwistStamped")
+    .field(FieldDescription::nested("header", header_type()))
+    .field(FieldDescription::nested("twist", twist_type()))
+    .build();
+  const PanelGenerationRequest request =
+    topic("/cmd_vel_stamped", "geometry_msgs/msg/TwistStamped", stamped, true);
+  const PanelGenerationResult result = generate(request);
+  ASSERT_NO_FATAL_FAILURE(expect_contract(result, request));
+  ASSERT_FALSE(result.model.root.children.empty());
+  EXPECT_EQ(result.model.root.children.front().binding, "options.auto_send");
+  const qar_ui_model::FieldDescription * options = result.document_schema->find_field("options");
+  ASSERT_NE(options, nullptr);
+  EXPECT_NE(options->message->find_field("frames"), nullptr);
+  EXPECT_NE(options->message->find_field("auto_send"), nullptr);
+}
+
+TEST(ArAutoSendSwitchTest, AReadOnlyTwistPageHasNoSwitch)
+{
+  const PanelGenerationRequest request =
+    topic("/odom_vel", "geometry_msgs/msg/Twist", twist_type(), false);
+  const PanelGenerationResult result = generate(request);
+  ASSERT_NO_FATAL_FAILURE(expect_contract(result, request));
+  EXPECT_TRUE(result.auto_send_label.empty());
+  EXPECT_EQ(find_bound(result.model.root, "options.auto_send"), nullptr);
+  EXPECT_EQ(result.document_schema->find_field("options"), nullptr);
+}
+
+TEST(ArAutoSendSwitchTest, APageWithoutAMessageOfItsOwnHasNoSwitch)
+{
+  for (const bool writable : {false, true}) {
+    const PanelGenerationRequest flag = topic(
+      "/estop", "std_msgs/msg/Bool",
+      MessageDescriptionBuilder("std_msgs/msg/Bool")
+      .field(FieldDescription::primitive("data", FieldKind::Bool)).build(), writable);
+    const PanelGenerationResult result = generate(flag);
+    ASSERT_NO_FATAL_FAILURE(expect_contract(result, flag));
+    EXPECT_TRUE(result.auto_send_label.empty()) << "writable " << writable;
+    EXPECT_EQ(find_bound(result.model.root, "options.auto_send"), nullptr);
+    EXPECT_EQ(result.document_schema->find_field("options"), nullptr);
+  }
+}
+
+TEST(ArAutoSendSwitchTest, ATemplateThatDeclaresNothingKeepsTheDefaultOfNoSwitch)
+{
+  // The generic form never declares one: a future template opts in by overriding the label.
+  PanelGenerationRequest request =
+    topic("/scan_cmd", "test/msg/Thing", twist_type(), true);
+  const PanelGenerationResult result = PanelTemplateRegistry().generate(request);
+  ASSERT_TRUE(result.ok) << result.error;
+  EXPECT_TRUE(result.auto_send_label.empty());
+  EXPECT_EQ(find_bound(result.model.root, "options.auto_send"), nullptr);
+}
+
+TEST(ArAutoSendSwitchTest, TheRendererShowsTheSwitchFirstAndEnabled)
+{
+  const PanelGenerationRequest request =
+    topic("/cmd_vel", "geometry_msgs/msg/Twist", twist_type(), true);
+  const PanelGenerationResult result = generate(request);
+  ASSERT_TRUE(result.ok) << result.error;
+  std::string html;
+  std::vector<qar_ui_model::UiProblem> problems;
+  ASSERT_TRUE(qar_ui_model::render_html_page(result.model, {}, html, problems));
+  const std::size_t label = html.find("Stop when this page goes away");
+  const std::size_t stop = html.find("STOP");
+  ASSERT_NE(label, std::string::npos);
+  ASSERT_NE(stop, std::string::npos);
+  EXPECT_LT(label, stop) << "the switch is above the STOP button";
+  EXPECT_NE(html.find("data-qar-bind=\"options.auto_send\""), std::string::npos);
+  EXPECT_NE(html.find("role=\"switch\""), std::string::npos);
 }
 
 TEST(ArTwistTemplateTest, ADocumentedIdlRangeBeatsTheTemplateDefault)
@@ -1145,4 +1261,736 @@ TEST(ArElideLargeArraysTest, AnArrayOfMessagesKeepsItsElementsIntact)
   EXPECT_EQ(elide_large_arrays(value, 256), 0u);
   ASSERT_EQ(value.size(), 5u);
   EXPECT_TRUE(value.at(0)->is_object());
+}
+
+// --- Keyboard-free writable pages --------------------------------------------
+
+namespace
+{
+
+/// What every writable page must satisfy: no text field, no typed number, every slider with a
+/// finite range and a step that leaves at most 4000 stops, every frame name a picker over the
+/// document's `options.frames`.
+void expect_keyboard_free(const PanelGenerationResult & result)
+{
+  ASSERT_TRUE(result.ok) << result.error;
+  for (const Widget * widget : flatten(result.model.root)) {
+    EXPECT_NE(widget->type, WidgetType::TextInput) << widget->id;
+    if (widget->type == WidgetType::NumberInput) {
+      EXPECT_FALSE(widget->editable && widget->typed_entry) << widget->id;
+    }
+    const bool numeric_input = widget->editable &&
+      (widget->type == WidgetType::Slider || widget->type == WidgetType::Vector3);
+    if (numeric_input) {
+      EXPECT_FALSE(widget->typed_entry) << widget->id;
+      ASSERT_TRUE(widget->min && widget->max && widget->step) << widget->id;
+      EXPECT_LT(*widget->min, *widget->max) << widget->id;
+      EXPECT_GT(*widget->step, 0.0) << widget->id;
+      EXPECT_LE((*widget->max - *widget->min) / *widget->step, 4000.0 + 1e-6) << widget->id;
+    }
+    if (widget->type == WidgetType::Vector3 && widget->editable) {
+      EXPECT_TRUE(widget->slider_components) << widget->id;
+    }
+    if (widget->type == WidgetType::Quaternion && widget->editable) {
+      EXPECT_TRUE(widget->slider_components) << widget->id;
+      EXPECT_FALSE(widget->typed_entry) << widget->id;
+    }
+    if (widget->type == WidgetType::ListPicker) {
+      EXPECT_EQ(widget->options_binding, "options.frames") << widget->id;
+    }
+  }
+  if (result.document_schema) {
+    // Every picker needs the list in the document, and nothing else may write it.
+    bool picker = false;
+    for (const Widget * widget : flatten(result.model.root)) {
+      picker = picker || widget->type == WidgetType::ListPicker ||
+        widget->binding == "options.auto_send";
+    }
+    EXPECT_EQ(result.document_schema->find_field(ar_doc::kOptions) != nullptr, picker);
+  }
+}
+
+MessageDescriptionPtr twist_stamped_type()
+{
+  return MessageDescriptionBuilder("geometry_msgs/msg/TwistStamped")
+         .field(FieldDescription::nested("header", header_type()))
+         .field(FieldDescription::nested("twist", twist_type()))
+         .build();
+}
+
+}  // namespace
+
+TEST(ArKeyboardFreeTemplateTest, TheWritableTwistStampedHasStopFrameListAndThreeSliders)
+{
+  const PanelGenerationRequest request =
+    topic("/cmd_vel_stamped", "geometry_msgs/msg/TwistStamped", twist_stamped_type(), true);
+  const PanelGenerationResult result = generate(request);
+  ASSERT_NO_FATAL_FAILURE(expect_contract(result, request));
+  ASSERT_NO_FATAL_FAILURE(expect_keyboard_free(result));
+
+  const std::string panel = make_panel_id(RosEntityKind::Topic, "/cmd_vel_stamped");
+  ASSERT_NE(result.model.find(panel + ".stop"), nullptr);
+  const Widget * frame = find_bound(result.model.root, "draft.header.frame_id");
+  ASSERT_NE(frame, nullptr);
+  EXPECT_EQ(frame->type, WidgetType::ListPicker);
+  EXPECT_EQ(frame->action, ar_actions::kSetField);
+  EXPECT_TRUE(frame->editable);
+  for (const char * path :
+    {"draft.twist.linear.x", "draft.twist.linear.y", "draft.twist.angular.z"})
+  {
+    const Widget * slider = find_bound(result.model.root, path);
+    ASSERT_NE(slider, nullptr) << path;
+    EXPECT_EQ(slider->type, WidgetType::Slider) << path;
+    EXPECT_FALSE(slider->typed_entry) << path;
+  }
+  // The stamp is set by the plugin: no control for it, no text.
+  EXPECT_EQ(find_bound(result.model.root, "draft.header.stamp.sec"), nullptr);
+  // The live side keeps showing the stamp of the message that arrived.
+  EXPECT_NE(find_bound(result.model.root, "msg.header.stamp.sec"), nullptr);
+
+  // The frame list is a section of the document that a page can never write.
+  const qar_ui_model::FieldDescription * options = result.document_schema->find_field("options");
+  ASSERT_NE(options, nullptr);
+  ASSERT_TRUE(options->message);
+  const qar_ui_model::FieldDescription * frames = options->message->find_field("frames");
+  ASSERT_NE(frames, nullptr);
+  EXPECT_TRUE(frames->is_array());
+  EXPECT_FALSE(qar_rviz_streaming::is_writable_document_section(ar_doc::kOptions));
+}
+
+TEST(ArKeyboardFreeTemplateTest, AReadOnlyPageHasNoPickerAndNoOptionsSection)
+{
+  const PanelGenerationRequest request =
+    topic("/cmd_vel_stamped", "geometry_msgs/msg/TwistStamped", twist_stamped_type(), false);
+  const PanelGenerationResult result = generate(request);
+  ASSERT_NO_FATAL_FAILURE(expect_contract(result, request));
+  EXPECT_EQ(result.document_schema->find_field("options"), nullptr);
+  for (const Widget * widget : flatten(result.model.root)) {
+    EXPECT_NE(widget->type, WidgetType::ListPicker) << widget->id;
+  }
+  const Widget * frame = find_bound(result.model.root, "msg.header.frame_id");
+  ASSERT_NE(frame, nullptr);
+  EXPECT_EQ(frame->type, WidgetType::ValueDisplay);
+  EXPECT_NE(find_bound(result.model.root, "msg.header.stamp.sec"), nullptr);
+}
+
+TEST(ArKeyboardFreeTemplateTest, TheWritablePoseStampedHasAFrameListAndSliderComponents)
+{
+  const PanelGenerationRequest request =
+    topic("/goal_pose", "geometry_msgs/msg/PoseStamped", pose_stamped_type(), true);
+  const PanelGenerationResult result = generate(request);
+  ASSERT_NO_FATAL_FAILURE(expect_contract(result, request));
+  ASSERT_NO_FATAL_FAILURE(expect_keyboard_free(result));
+
+  const Widget * frame = find_bound(result.model.root, "draft.header.frame_id");
+  ASSERT_NE(frame, nullptr);
+  EXPECT_EQ(frame->type, WidgetType::ListPicker);
+
+  const Widget * position = find_bound(result.model.root, "draft.pose.position");
+  ASSERT_NE(position, nullptr);
+  EXPECT_EQ(position->type, WidgetType::Vector3);
+  EXPECT_TRUE(position->slider_components);
+  EXPECT_FALSE(position->typed_entry);
+  EXPECT_DOUBLE_EQ(*position->min, -20.0);
+  EXPECT_DOUBLE_EQ(*position->max, 20.0);
+  EXPECT_DOUBLE_EQ(*position->step, 0.05);
+
+  const Widget * orientation = find_bound(result.model.root, "draft.pose.orientation");
+  ASSERT_NE(orientation, nullptr);
+  EXPECT_EQ(orientation->type, WidgetType::Quaternion);
+  EXPECT_TRUE(orientation->slider_components);
+  EXPECT_FALSE(orientation->typed_entry);
+  EXPECT_DOUBLE_EQ(*orientation->step, 5.0);
+}
+
+TEST(ArKeyboardFreeTemplateTest, ACommandNeverShowsACovarianceOrAChildFrame)
+{
+  MessageDescriptionPtr stamped = MessageDescriptionBuilder(
+    "geometry_msgs/msg/PoseWithCovarianceStamped")
+    .field(FieldDescription::nested("header", header_type()))
+    .field(FieldDescription::nested("pose", pose_with_covariance_type()))
+    .build();
+  const PanelGenerationRequest request =
+    topic("/initialpose", "geometry_msgs/msg/PoseWithCovarianceStamped", stamped, true);
+  const PanelGenerationResult result = generate(request);
+  ASSERT_NO_FATAL_FAILURE(expect_contract(result, request));
+  ASSERT_NO_FATAL_FAILURE(expect_keyboard_free(result));
+  EXPECT_EQ(find_bound(result.model.root, "draft.pose.covariance"), nullptr);
+  EXPECT_NE(find_bound(result.model.root, "msg.pose.covariance"), nullptr)
+    << "the live side keeps its covariance";
+  EXPECT_NE(find_bound(result.model.root, "draft.pose.pose.position"), nullptr);
+}
+
+TEST(ArKeyboardFreeTemplateTest, ANavigationGoalHidesTheBehaviorTreeAndShowsTheGoalFrame)
+{
+  MessageDescriptionPtr goal = MessageDescriptionBuilder("nav2_msgs/action/NavigateToPose_Goal")
+    .field(FieldDescription::nested("pose", pose_stamped_type()))
+    .field(FieldDescription::primitive("behavior_tree", FieldKind::String))
+    .build();
+  PanelGenerationRequest request;
+  request.entity = RosEntityRef{
+    RosEntityKind::Action, "/navigate_to_pose", "nav2_msgs/action/NavigateToPose"};
+  request.action.type_name = "nav2_msgs/action/NavigateToPose";
+  request.action.goal = goal;
+  const PanelGenerationResult result = generate(request);
+  ASSERT_NO_FATAL_FAILURE(expect_contract(result, request));
+  ASSERT_NO_FATAL_FAILURE(expect_keyboard_free(result));
+  EXPECT_EQ(result.template_name, "navigation-goal");
+
+  EXPECT_EQ(find_bound(result.model.root, "goal.behavior_tree"), nullptr);
+  const Widget * frame = find_bound(result.model.root, "goal.pose.header.frame_id");
+  ASSERT_NE(frame, nullptr);
+  EXPECT_EQ(frame->type, WidgetType::ListPicker);
+  const Widget * position = find_bound(result.model.root, "goal.pose.pose.position");
+  ASSERT_NE(position, nullptr);
+  EXPECT_TRUE(position->slider_components);
+  EXPECT_NE(find_bound(result.model.root, "goal.pose.pose.orientation"), nullptr);
+}
+
+TEST(ArKeyboardFreeTemplateTest, APathRequestShowsItsStartPoseOnlyWhileItIsOn)
+{
+  MessageDescriptionPtr goal = MessageDescriptionBuilder("nav2_msgs/action/ComputePathToPose_Goal")
+    .field(FieldDescription::nested("goal", pose_stamped_type()))
+    .field(FieldDescription::nested("start", pose_stamped_type()))
+    .field(FieldDescription::primitive("planner_id", FieldKind::String))
+    .field(FieldDescription::primitive("use_start", FieldKind::Bool))
+    .build();
+  PanelGenerationRequest request;
+  request.entity = RosEntityRef{
+    RosEntityKind::Action, "/compute_path", "nav2_msgs/action/ComputePathToPose"};
+  request.action.type_name = "nav2_msgs/action/ComputePathToPose";
+  request.action.goal = goal;
+  const PanelGenerationResult result = generate(request);
+  ASSERT_NO_FATAL_FAILURE(expect_contract(result, request));
+  ASSERT_NO_FATAL_FAILURE(expect_keyboard_free(result));
+
+  EXPECT_EQ(find_bound(result.model.root, "goal.planner_id"), nullptr);
+  const Widget * use_start = find_bound(result.model.root, "goal.use_start");
+  ASSERT_NE(use_start, nullptr);
+  EXPECT_EQ(use_start->type, WidgetType::Toggle);
+  ASSERT_NE(find_bound(result.model.root, "goal.goal.pose.position"), nullptr);
+  // The start pose stands in a column that the document shows while "use start" is on.
+  const Widget * start = find_bound(result.model.root, "goal.start.pose.position");
+  ASSERT_NE(start, nullptr);
+  bool in_hidden_column = false;
+  qar_ui_model::walk_widgets(
+    result.model.root, [&](const Widget & widget, const Widget *, std::size_t) {
+      if (widget.visible_binding == "goal.use_start") {
+        in_hidden_column = true;
+      }
+      return qar_ui_model::WalkControl::Continue;
+    });
+  EXPECT_TRUE(in_hidden_column);
+}
+
+TEST(ArKeyboardFreeTemplateTest, ScalarNumbersAreSlidersWithTheKeyboardFreeSpec)
+{
+  struct Case
+  {
+    const char * type;
+    FieldKind kind;
+    double min;
+    double max;
+    double step;
+    bool integer;
+  };
+  const Case cases[] = {
+    {"Int8", FieldKind::Int8, -128, 127, 1, true},
+    {"UInt8", FieldKind::UInt8, 0, 255, 1, true},
+    {"Int32", FieldKind::Int32, -1000, 1000, 1, true},
+    {"UInt64", FieldKind::UInt64, 0, 1000, 1, true},
+    {"Float32", FieldKind::Float32, -100, 100, 0.1, false},
+    {"Float64", FieldKind::Float64, -100, 100, 0.1, false},
+  };
+  for (const Case & c : cases) {
+    SCOPED_TRACE(c.type);
+    const std::string type = std::string("std_msgs/msg/") + c.type;
+    const PanelGenerationRequest request =
+      topic("/value", type, std_msgs_type(c.type, c.kind), true);
+    const PanelGenerationResult result = generate(request);
+    ASSERT_NO_FATAL_FAILURE(expect_contract(result, request));
+    ASSERT_NO_FATAL_FAILURE(expect_keyboard_free(result));
+    const Widget * slider = find_bound(result.model.root, "draft.data");
+    ASSERT_NE(slider, nullptr) << c.type;
+    EXPECT_EQ(slider->type, WidgetType::Slider) << c.type;
+    EXPECT_DOUBLE_EQ(*slider->min, c.min) << c.type;
+    EXPECT_DOUBLE_EQ(*slider->max, c.max) << c.type;
+    EXPECT_DOUBLE_EQ(*slider->step, c.step) << c.type;
+    EXPECT_EQ(slider->integer, c.integer) << c.type;
+  }
+  // A bool stays a switch.
+  const PanelGenerationRequest request =
+    topic("/flag", "std_msgs/msg/Bool", std_msgs_type("Bool", FieldKind::Bool), true);
+  const PanelGenerationResult result = generate(request);
+  ASSERT_TRUE(result.ok) << result.error;
+  EXPECT_EQ(find_bound(result.model.root, "draft.data")->type, WidgetType::Toggle);
+}
+
+TEST(ArKeyboardFreeTemplateTest, StdSrvsEmptyNoLongerFallsBackToTheGenericForm)
+{
+  MessageDescriptionPtr placeholder_request =
+    MessageDescriptionBuilder("std_srvs/srv/Empty_Request")
+    .field(FieldDescription::primitive("structure_needs_at_least_one_member", FieldKind::UInt8))
+    .build();
+  MessageDescriptionPtr placeholder_response =
+    MessageDescriptionBuilder("std_srvs/srv/Empty_Response")
+    .field(FieldDescription::primitive("structure_needs_at_least_one_member", FieldKind::UInt8))
+    .build();
+  PanelGenerationRequest request;
+  request.entity = RosEntityRef{RosEntityKind::Service, "/clear", "std_srvs/srv/Empty"};
+  request.service.type_name = "std_srvs/srv/Empty";
+  request.service.request = placeholder_request;
+  request.service.response = placeholder_response;
+  const PanelGenerationResult result = generate(request);
+  ASSERT_NO_FATAL_FAILURE(expect_contract(result, request));
+  EXPECT_EQ(result.template_name, "robot-service");
+  EXPECT_EQ(result.model.metadata.find("fallback"), nullptr)
+    << "the template stands; it is not the generic form";
+  EXPECT_EQ(find_bound(result.model.root, "request.structure_needs_at_least_one_member"), nullptr);
+  const Widget * call =
+    result.model.find(make_panel_id(RosEntityKind::Service, "/clear") + ".call");
+  ASSERT_NE(call, nullptr);
+  EXPECT_EQ(call->action, ar_actions::kCall);
+}
+
+TEST(ArKeyboardFreeTemplateTest, TheColorTemplateIsFourFractionSliders)
+{
+  MessageDescriptionPtr color = MessageDescriptionBuilder("std_msgs/msg/ColorRGBA")
+    .field(FieldDescription::primitive("r", FieldKind::Float32))
+    .field(FieldDescription::primitive("g", FieldKind::Float32))
+    .field(FieldDescription::primitive("b", FieldKind::Float32))
+    .field(FieldDescription::primitive("a", FieldKind::Float32))
+    .build();
+  const PanelGenerationRequest writable = topic("/led", "std_msgs/msg/ColorRGBA", color, true);
+  const PanelGenerationResult result = generate(writable);
+  ASSERT_NO_FATAL_FAILURE(expect_contract(result, writable));
+  ASSERT_NO_FATAL_FAILURE(expect_keyboard_free(result));
+  EXPECT_EQ(result.template_name, "color");
+  for (const char * channel : {"r", "g", "b", "a"}) {
+    const Widget * slider = find_bound(result.model.root, std::string("draft.") + channel);
+    ASSERT_NE(slider, nullptr) << channel;
+    EXPECT_EQ(slider->type, WidgetType::Slider) << channel;
+    EXPECT_DOUBLE_EQ(*slider->min, 0.0);
+    EXPECT_DOUBLE_EQ(*slider->max, 1.0);
+    EXPECT_DOUBLE_EQ(*slider->step, 0.05);
+    const Widget * live = find_bound(result.model.root, std::string("msg.") + channel);
+    ASSERT_NE(live, nullptr) << channel;
+    EXPECT_EQ(live->type, WidgetType::ValueDisplay) << channel;
+  }
+  const PanelGenerationRequest read_only = topic("/led", "std_msgs/msg/ColorRGBA", color, false);
+  EXPECT_EQ(find_bound(generate(read_only).model.root, "draft.r"), nullptr);
+}
+
+TEST(ArKeyboardFreeTemplateTest, APose2DIsThreeSliders)
+{
+  MessageDescriptionPtr pose2d = MessageDescriptionBuilder("geometry_msgs/msg/Pose2D")
+    .field(FieldDescription::primitive("x", FieldKind::Float64))
+    .field(FieldDescription::primitive("y", FieldKind::Float64))
+    .field(FieldDescription::primitive("theta", FieldKind::Float64))
+    .build();
+  const PanelGenerationRequest request =
+    topic("/pose2d", "geometry_msgs/msg/Pose2D", pose2d, true);
+  const PanelGenerationResult result = generate(request);
+  ASSERT_NO_FATAL_FAILURE(expect_contract(result, request));
+  ASSERT_NO_FATAL_FAILURE(expect_keyboard_free(result));
+  EXPECT_EQ(result.template_name, "pose");
+  const Widget * x = find_bound(result.model.root, "draft.x");
+  ASSERT_NE(x, nullptr);
+  EXPECT_EQ(x->type, WidgetType::Slider);
+  EXPECT_DOUBLE_EQ(*x->max, 20.0);
+  const Widget * theta = find_bound(result.model.root, "draft.theta");
+  ASSERT_NE(theta, nullptr);
+  EXPECT_DOUBLE_EQ(*theta->min, -3.14);
+  EXPECT_DOUBLE_EQ(*theta->step, 0.05);
+  EXPECT_NE(find_bound(result.model.root, "msg.theta"), nullptr);
+}
+
+TEST(ArKeyboardFreeTemplateTest, EveryWritableTemplatePageIsKeyboardFree)
+{
+  struct Case
+  {
+    const char * name;
+    const char * type;
+    MessageDescriptionPtr description;
+  };
+  const Case cases[] = {
+    {"/a", "geometry_msgs/msg/Twist", twist_type()},
+    {"/b", "geometry_msgs/msg/TwistStamped", twist_stamped_type()},
+    {"/c", "geometry_msgs/msg/Pose", pose_type()},
+    {"/d", "geometry_msgs/msg/Point", point_type()},
+    {"/e", "geometry_msgs/msg/Quaternion", quaternion_type()},
+    {"/f", "geometry_msgs/msg/PoseStamped", pose_stamped_type()},
+    {"/g", "std_msgs/msg/Bool", std_msgs_type("Bool", FieldKind::Bool)},
+    {"/h", "std_msgs/msg/Float64", std_msgs_type("Float64", FieldKind::Float64)},
+  };
+  for (const Case & c : cases) {
+    SCOPED_TRACE(c.type);
+    const PanelGenerationResult result = generate(topic(c.name, c.type, c.description, true));
+    ASSERT_NO_FATAL_FAILURE(expect_keyboard_free(result));
+  }
+}
+
+// --- The jog pad and the folding charts ----------------------------------------
+
+namespace
+{
+
+const Widget * find_by_id(const PanelGenerationResult & result, const std::string & suffix)
+{
+  return result.model.find(result.model.root.id + "." + suffix);
+}
+
+/// Every widget of the page together with its parent.
+std::vector<std::pair<const Widget *, const Widget *>> with_parents(const Widget & root)
+{
+  std::vector<std::pair<const Widget *, const Widget *>> out;
+  qar_ui_model::walk_widgets(
+    root, [&](const Widget & widget, const Widget * parent, std::size_t) {
+      out.emplace_back(&widget, parent);
+      return qar_ui_model::WalkControl::Continue;
+    });
+  return out;
+}
+
+std::vector<const Widget *> charts_of(const PanelGenerationResult & result)
+{
+  std::vector<const Widget *> out;
+  for (const Widget * widget : flatten(result.model.root)) {
+    if (widget->type == WidgetType::TimeSeries) {
+      out.push_back(widget);
+    }
+  }
+  return out;
+}
+
+PanelGenerationResult writable_twist(bool stamped)
+{
+  return stamped
+    ? generate(topic("/cmd_vel", "geometry_msgs/msg/TwistStamped", twist_stamped_type(), true))
+    : generate(topic("/cmd_vel", "geometry_msgs/msg/Twist", twist_type(), true));
+}
+
+}  // namespace
+
+TEST(ArJogPadTest, TheWritablePageStandsInTheOrderSwitchDriveLiveCommand)
+{
+  for (const bool stamped : {false, true}) {
+    SCOPED_TRACE(stamped);
+    const PanelGenerationResult result = writable_twist(stamped);
+    ASSERT_TRUE(result.ok) << result.error;
+    const std::vector<Widget> & top = result.model.root.children;
+    ASSERT_EQ(top.size(), 4u);
+    EXPECT_EQ(top[0].binding, "options.auto_send");
+    EXPECT_EQ(top[1].id, result.model.root.id + ".drive");
+    EXPECT_EQ(top[1].type, WidgetType::Section);
+    EXPECT_EQ(top[1].label, "Drive");
+    EXPECT_EQ(top[2].id, result.model.root.id + ".msg");
+    EXPECT_EQ(top[2].label, "Live");
+    EXPECT_EQ(top[3].id, result.model.root.id + ".draft");
+    EXPECT_EQ(top[3].label, "Command");
+    // The Command section keeps its own STOP, the sliders and the Publish button.
+    EXPECT_NE(find_by_id(result, "stop"), nullptr);
+    EXPECT_NE(
+      find_bound(result.model.root, stamped ? "draft.twist.linear.x" : "draft.linear.x"), nullptr);
+  }
+}
+
+TEST(ArJogPadTest, TheDriveSectionHoldsTheSpeedChipsAndTheThreeByThreePad)
+{
+  const PanelGenerationResult result = writable_twist(false);
+  ASSERT_TRUE(result.ok) << result.error;
+  const Widget * drive = find_by_id(result, "drive");
+  ASSERT_NE(drive, nullptr);
+  ASSERT_EQ(drive->children.size(), 2u);
+
+  const Widget & chips = drive->children[0];
+  EXPECT_EQ(chips.type, WidgetType::Choice);
+  EXPECT_EQ(chips.binding, "options.jog_speed");
+  EXPECT_TRUE(chips.editable);
+  EXPECT_EQ(chips.action, ar_actions::kSetField);
+  ASSERT_EQ(chips.choices.size(), 3u);
+  const char * words[] = {"slow", "normal", "fast"};
+  const char * labels[] = {"Slow", "Normal", "Fast"};
+  for (std::size_t i = 0; i < 3; ++i) {
+    EXPECT_EQ(chips.choices[i].label, labels[i]);
+    ASSERT_TRUE(chips.choices[i].value.is_string());
+    EXPECT_EQ(chips.choices[i].value.as_string(), words[i]);
+  }
+
+  const Widget & pad = drive->children[1];
+  EXPECT_EQ(pad.type, WidgetType::Column);
+  EXPECT_EQ(pad.tone, "pad");
+  ASSERT_EQ(pad.children.size(), 3u);
+  for (const Widget & row : pad.children) {
+    EXPECT_EQ(row.type, WidgetType::Row);
+    EXPECT_EQ(row.cols, 3);
+    EXPECT_EQ(row.children.size(), 3u);
+  }
+  // [curve left, forward, curve right] over [turn left, STOP, turn right] over [strafe left, back,
+  // strafe right]: nine cells, no empty one.
+  const auto & top = pad.children[0].children;
+  const auto & middle = pad.children[1].children;
+  const auto & bottom = pad.children[2].children;
+
+  struct Expect
+  {
+    const Widget * widget;
+    const char * word;
+    const char * icon;
+  };
+  const Expect jogs[] = {
+    {&top[0], "curve_left", "curve-left"}, {&top[1], "forward", "up"},
+    {&top[2], "curve_right", "curve-right"}, {&middle[0], "turn_left", "turn-left"},
+    {&middle[2], "turn_right", "turn-right"}, {&bottom[0], "strafe_left", "left"},
+    {&bottom[1], "back", "down"}, {&bottom[2], "strafe_right", "right"}};
+  for (const Expect & expect : jogs) {
+    SCOPED_TRACE(expect.word);
+    EXPECT_EQ(expect.widget->type, WidgetType::Button);
+    EXPECT_EQ(expect.widget->action, ar_actions::kJog);
+    ASSERT_TRUE(expect.widget->payload.is_string());
+    EXPECT_EQ(expect.widget->payload.as_string(), expect.word);
+    EXPECT_EQ(expect.widget->icon, expect.icon);
+    EXPECT_FALSE(expect.widget->editable);
+    EXPECT_FALSE(expect.widget->confirm) << "a jog is bounded in time and needs no second press";
+    EXPECT_FALSE(expect.widget->label.empty());
+  }
+  // The middle button is the zero preset, published at once.
+  const Widget & stop = middle[1];
+  EXPECT_EQ(stop.label, "STOP");
+  EXPECT_EQ(stop.action, ar_actions::kPublish);
+  EXPECT_FALSE(stop.confirm);
+  ASSERT_TRUE(stop.payload.is_object());
+  const UiValue * linear = stop.payload.find("linear");
+  ASSERT_NE(linear, nullptr);
+  EXPECT_DOUBLE_EQ(linear->find("x")->as_double(-1.0), 0.0);
+}
+
+TEST(ArJogPadTest, ThePageStartsOnTheSlowSpeed)
+{
+  const PanelGenerationResult result = writable_twist(false);
+  ASSERT_TRUE(result.ok) << result.error;
+  const UiValue * options = result.model.initial_data.find("options");
+  ASSERT_NE(options, nullptr);
+  const UiValue * speed = options->find("jog_speed");
+  ASSERT_NE(speed, nullptr);
+  EXPECT_EQ(speed->as_string(), "slow");
+  const qar_ui_model::FieldDescription * schema_options =
+    result.document_schema->find_field("options");
+  ASSERT_NE(schema_options, nullptr);
+  const qar_ui_model::FieldDescription * field = schema_options->message->find_field("jog_speed");
+  ASSERT_NE(field, nullptr);
+  EXPECT_EQ(field->kind, FieldKind::String);
+}
+
+TEST(ArJogPadTest, TheSpeedTableLivesInTheResultAndStaysInsideTheSliders)
+{
+  const PanelGenerationResult plain = writable_twist(false);
+  const PanelGenerationResult stamped = writable_twist(true);
+  EXPECT_EQ(plain.jog.prefix, "");
+  EXPECT_EQ(stamped.jog.prefix, "twist");
+  for (const PanelGenerationResult * result : {&plain, &stamped}) {
+    const qar_rviz_streaming::JogTable & table = result->jog;
+    ASSERT_EQ(table.speeds.size(), 3u);
+    EXPECT_EQ(table.default_speed, "slow");
+    EXPECT_EQ(table.speeds[0].name, "slow");
+    EXPECT_DOUBLE_EQ(table.speeds[0].forward, 0.10);
+    EXPECT_DOUBLE_EQ(table.speeds[0].strafe, 0.05);
+    EXPECT_DOUBLE_EQ(table.speeds[0].turn, 0.30);
+    EXPECT_DOUBLE_EQ(table.speeds[1].forward, 0.25);
+    EXPECT_DOUBLE_EQ(table.speeds[1].strafe, 0.15);
+    EXPECT_DOUBLE_EQ(table.speeds[1].turn, 0.60);
+    EXPECT_DOUBLE_EQ(table.speeds[2].forward, 0.50);
+    EXPECT_DOUBLE_EQ(table.speeds[2].strafe, 0.25);
+    EXPECT_DOUBLE_EQ(table.speeds[2].turn, 1.00);
+    // No jog is faster than the slider of its axis in the Command section.
+    const std::string base = result == &plain ? "draft." : "draft.twist.";
+    const Widget * forward = find_bound(result->model.root, base + "linear.x");
+    const Widget * strafe = find_bound(result->model.root, base + "linear.y");
+    const Widget * turn = find_bound(result->model.root, base + "angular.z");
+    ASSERT_TRUE(forward && strafe && turn);
+    for (const qar_rviz_streaming::JogSpeed & speed : table.speeds) {
+      EXPECT_LE(speed.forward, *forward->max) << speed.name;
+      EXPECT_LE(speed.strafe, *strafe->max) << speed.name;
+      EXPECT_LE(speed.turn, *turn->max) << speed.name;
+      // A curve sends the forward speed with half the turn rate: both inside their sliders.
+      EXPECT_LE(0.5 * speed.turn, *turn->max) << speed.name;
+      EXPECT_GT(0.5 * speed.turn, 0.0) << speed.name;
+      EXPECT_GT(speed.forward, 0.0);
+    }
+    // The speeds rise from row to row.
+    EXPECT_LT(table.speeds[0].forward, table.speeds[1].forward);
+    EXPECT_LT(table.speeds[1].forward, table.speeds[2].forward);
+    // The lookup falls back to the default row for a word it does not know.
+    ASSERT_NE(table.find("fast"), nullptr);
+    EXPECT_EQ(table.find("turbo"), nullptr);
+    ASSERT_NE(table.find_or_default("turbo"), nullptr);
+    EXPECT_EQ(table.find_or_default("turbo")->name, "slow");
+    EXPECT_EQ(table.find_or_default("")->name, "slow");
+    EXPECT_EQ(table.find_or_default("normal")->name, "normal");
+  }
+}
+
+TEST(ArJogPadTest, OnlyAWritableTwistOrTwistStampedHasThePad)
+{
+  const auto has_pad = [](const PanelGenerationResult & result) {
+      bool pad = false;
+      for (const Widget * widget : flatten(result.model.root)) {
+        pad = pad || widget->action == ar_actions::kJog || widget->tone == "pad";
+      }
+      return pad;
+    };
+  // Read-only pages and the types that carry a covariance have no pad and no speed option.
+  const PanelGenerationResult read_only =
+    generate(topic("/odom_vel", "geometry_msgs/msg/Twist", twist_type()));
+  EXPECT_FALSE(has_pad(read_only));
+  EXPECT_TRUE(read_only.jog.empty());
+  EXPECT_EQ(read_only.document_schema->find_field("options"), nullptr);
+
+  const PanelGenerationResult covariance = generate(topic(
+      "/cmd_vel_cov", "geometry_msgs/msg/TwistWithCovariance", twist_with_covariance_type(), true));
+  ASSERT_TRUE(covariance.ok) << covariance.error;
+  EXPECT_FALSE(has_pad(covariance));
+  EXPECT_TRUE(covariance.jog.empty());
+  EXPECT_EQ(find_bound(covariance.model.root, "options.jog_speed"), nullptr);
+
+  // Other templates and the generic form never get one.
+  const PanelGenerationResult pose = generate(
+    topic("/goal_pose", "geometry_msgs/msg/PoseStamped", pose_stamped_type(), true));
+  EXPECT_FALSE(has_pad(pose));
+  EXPECT_TRUE(pose.jog.empty());
+  const PanelGenerationResult generic =
+    PanelTemplateRegistry().generate(topic("/cmd", "test/msg/Thing", twist_type(), true));
+  EXPECT_TRUE(generic.jog.empty());
+  EXPECT_FALSE(has_pad(generic));
+
+  // The writable twists have it.
+  EXPECT_TRUE(has_pad(writable_twist(false)));
+  EXPECT_TRUE(has_pad(writable_twist(true)));
+}
+
+TEST(ArJogPadTest, EveryControlOfThePageIsKeyboardFreeAndKnown)
+{
+  for (const bool stamped : {false, true}) {
+    const PanelGenerationRequest request = stamped
+      ? topic("/cmd_vel", "geometry_msgs/msg/TwistStamped", twist_stamped_type(), true)
+      : topic("/cmd_vel", "geometry_msgs/msg/Twist", twist_type(), true);
+    const PanelGenerationResult result = generate(request);
+    ASSERT_NO_FATAL_FAILURE(expect_contract(result, request));
+    ASSERT_NO_FATAL_FAILURE(expect_keyboard_free(result));
+  }
+}
+
+TEST(ArJogPadTest, ThePageRendersWithTheGlyphsThePadTone)
+{
+  const PanelGenerationResult result = writable_twist(false);
+  ASSERT_TRUE(result.ok) << result.error;
+  std::string html;
+  std::vector<qar_ui_model::UiProblem> problems;
+  ASSERT_TRUE(qar_ui_model::render_html_page(result.model, {}, html, problems));
+  EXPECT_NE(html.find("qar-pad"), std::string::npos);
+  EXPECT_NE(html.find("data-qar-action=\"ros.jog\""), std::string::npos);
+  for (const char * glyph : {"&#9650;", "&#9660;", "&#9664;", "&#9654;", "&#8634;", "&#8635;"}) {
+    EXPECT_NE(html.find(glyph), std::string::npos) << glyph;
+  }
+  // The pad stands above the live values and the command form.
+  const std::size_t drive = html.find("Drive");
+  const std::size_t live = html.find("Live");
+  const std::size_t command = html.find("Command");
+  ASSERT_NE(drive, std::string::npos);
+  EXPECT_LT(drive, live);
+  EXPECT_LT(live, command);
+}
+
+TEST(ArFoldingChartTest, TheVelocityChartsAreForwardAndYawOpenAndStrafeClosed)
+{
+  const PanelGenerationResult read_only =
+    generate(topic("/odom_vel", "geometry_msgs/msg/Twist", twist_type()));
+  const PanelGenerationResult writable = writable_twist(false);
+  const PanelGenerationResult stamped = writable_twist(true);
+  for (const PanelGenerationResult * result : {&read_only, &writable, &stamped}) {
+    ASSERT_TRUE(result->ok) << result->error;
+    const auto charts = charts_of(*result);
+    ASSERT_EQ(charts.size(), 3u);
+    const char * bindings[] = {"linear.x", "angular.z", "linear.y"};
+    const char * titles[] = {"Forward speed", "Yaw rate", "Strafe speed"};
+    const char * states[] = {"open", "open", "closed"};
+    const auto parents = with_parents(result->model.root);
+    for (std::size_t i = 0; i < 3; ++i) {
+      SCOPED_TRACE(titles[i]);
+      EXPECT_NE(charts[i]->binding.find(bindings[i]), std::string::npos) << charts[i]->binding;
+      EXPECT_TRUE(charts[i]->compact) << "the header carries the title";
+      const Widget * parent = nullptr;
+      for (const auto & entry : parents) {
+        if (entry.first == charts[i]) {
+          parent = entry.second;
+        }
+      }
+      ASSERT_NE(parent, nullptr);
+      EXPECT_EQ(parent->type, WidgetType::Column);
+      EXPECT_EQ(parent->label, titles[i]);
+      EXPECT_EQ(parent->collapse, states[i]);
+      EXPECT_EQ(charts[i]->unit, i == 1 ? "rad/s" : "m/s");
+    }
+  }
+}
+
+TEST(ArFoldingChartTest, EveryChartOfEveryTemplateStandsUnderAnOpenCaretHeader)
+{
+  struct Page
+  {
+    const char * name;
+    const char * type;
+    MessageDescriptionPtr description;
+  };
+  const Page pages[] = {
+    {"/battery", "sensor_msgs/msg/BatteryState", battery_type()},
+    {"/odom", "nav_msgs/msg/Odometry", odometry_type()},
+    {"/imu", "sensor_msgs/msg/Imu", imu_type()},
+    {"/cpu", "std_msgs/msg/Float64", std_msgs_type("Float64", FieldKind::Float64)}};
+  for (const Page & page : pages) {
+    SCOPED_TRACE(page.type);
+    const PanelGenerationResult result = generate(topic(page.name, page.type, page.description));
+    ASSERT_TRUE(result.ok) << result.error;
+    const auto charts = charts_of(result);
+    ASSERT_FALSE(charts.empty());
+    const auto parents = with_parents(result.model.root);
+    for (const Widget * chart : charts) {
+      const Widget * parent = nullptr;
+      for (const auto & entry : parents) {
+        if (entry.first == chart) {
+          parent = entry.second;
+        }
+      }
+      ASSERT_NE(parent, nullptr);
+      EXPECT_EQ(parent->collapse, "open") << chart->binding;
+      EXPECT_FALSE(parent->label.empty());
+      EXPECT_TRUE(chart->compact);
+    }
+  }
+}
+
+TEST(ArFoldingChartTest, ThePageRendersTheHeadersAndTheClosedStrafeChart)
+{
+  const PanelGenerationResult result =
+    generate(topic("/odom_vel", "geometry_msgs/msg/Twist", twist_type()));
+  ASSERT_TRUE(result.ok) << result.error;
+  std::string html;
+  std::vector<qar_ui_model::UiProblem> problems;
+  ASSERT_TRUE(qar_ui_model::render_html_page(result.model, {}, html, problems));
+  std::size_t headers = 0;
+  for (std::size_t at = html.find("data-qar-role=\"fold\""); at != std::string::npos;
+    at = html.find("data-qar-role=\"fold\"", at + 1))
+  {
+    ++headers;
+  }
+  EXPECT_EQ(headers, 3u);
+  EXPECT_NE(html.find("aria-expanded=\"true\""), std::string::npos);
+  EXPECT_NE(html.find("aria-expanded=\"false\""), std::string::npos);
+  std::size_t folded = 0;
+  for (std::size_t at = html.find(" data-qar-collapsed=\"1\">"); at != std::string::npos;
+    at = html.find(" data-qar-collapsed=\"1\">", at + 1))
+  {
+    ++folded;
+  }
+  EXPECT_EQ(folded, 1u) << "only the strafe chart starts closed";
 }

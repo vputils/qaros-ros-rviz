@@ -60,6 +60,12 @@ struct SemanticTemplateInfo
   std::vector<std::string> types;  ///< Canonical ROS type names it matches.
   int score = 0;                   ///< @ref IPanelTemplate::match() on a hit.
   std::string summary;             ///< One line, for the docs table.
+  /// The label of the page-top switch for a message that the host sends by itself when the page
+  /// of a writable topic goes away (@ref IPanelTemplate::auto_send_label); empty = none.
+  std::string auto_send_label;
+  /// The speeds of the jog pad that the writable page of a Twist or a TwistStamped carries
+  /// (@ref IPanelTemplate::jog_table); empty = none.
+  JogTable jog;
 };
 
 /// @brief Every semantic template, in registration order.

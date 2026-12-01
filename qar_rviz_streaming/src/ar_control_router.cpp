@@ -3,7 +3,11 @@
 
 #include "qar_rviz_streaming/ar_control_router.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <sstream>
 #include <utility>
+#include <vector>
 
 #include "qar_rviz_streaming/ar_panel_generator.hpp"
 
@@ -40,6 +44,10 @@ bool action_kind_from_id(const std::string & action, RosActionKind & out_kind)
     out_kind = RosActionKind::OpenVideoPanel;
     return true;
   }
+  if (action == ar_actions::kJog) {
+    out_kind = RosActionKind::JogTopic;
+    return true;
+  }
   return false;
 }
 
@@ -62,6 +70,8 @@ bool action_applies(RosEntityKind entity_kind, RosActionKind action)
       // (Image / CompressedImage only) happens in route(), which is the only
       // place that can see the entity's type_name.
       return entity_kind == RosEntityKind::Topic;
+    case RosActionKind::JogTopic:
+      return entity_kind == RosEntityKind::Topic;
     case RosActionKind::None:
       return false;
   }
@@ -79,6 +89,228 @@ ControlRouting refuse(std::string error)
   routing.ok = false;
   routing.error = std::move(error);
   return routing;
+}
+
+std::string number_text(double value)
+{
+  std::ostringstream text;
+  text << value;
+  return text.str();
+}
+
+/// Numbers compare by value, so a preset written as `0.0` equals the `0` a page sends back.
+bool same_value(const UiValue & a, const UiValue & b)
+{
+  if (a.is_number() && b.is_number()) {
+    return std::fabs(a.as_double() - b.as_double()) <= 1e-9;
+  }
+  if (a.kind() != b.kind()) {
+    return false;
+  }
+  if (a.is_array()) {
+    if (a.size() != b.size()) {
+      return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+      if (!same_value(*a.at(i), *b.at(i))) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (a.is_object()) {
+    if (a.size() != b.size()) {
+      return false;
+    }
+    for (const qar_ui_model::UiObjectEntry & entry : a.entries()) {
+      const UiValue * other = b.find(entry.key);
+      if (other == nullptr || !same_value(entry.value, *other)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return a == b;
+}
+
+/// One number against the range of its widget; empty when it fits.
+std::string number_problem(
+  const qar_ui_model::Widget & widget, const std::string & path, const UiValue & value,
+  bool integer)
+{
+  if (!value.is_number() || !std::isfinite(value.as_double())) {
+    return path + ": not a finite number";
+  }
+  const double number = value.as_double();
+  if (integer && std::floor(number) != number) {
+    return path + ": " + number_text(number) + " is not a whole number";
+  }
+  // A little slack so that the end of a range written as 0.1 * 5 is still inside.
+  const auto slack = [](double bound) { return 1e-9 * std::max(1.0, std::fabs(bound)); };
+  const bool below = widget.min && number < *widget.min - slack(*widget.min);
+  const bool above = widget.max && number > *widget.max + slack(*widget.max);
+  if (below || above) {
+    return path + ": " + number_text(number) + " is outside " +
+           (widget.min ? number_text(*widget.min) : std::string("-inf")) + ".." +
+           (widget.max ? number_text(*widget.max) : std::string("inf"));
+  }
+  return {};
+}
+
+/// A pick of a list picker must be one of the strings the host offers at the widget's options
+/// binding (the frames of the TF tree), or the value the draft holds already (a restored or an
+/// earlier choice that is not in the list). Empty when it fits.
+std::string list_pick_problem(
+  const qar_ui_model::Widget & widget, const std::string & path, const UiValue & value,
+  const UiValue & document)
+{
+  if (!value.is_string()) {
+    return path + ": not a text value";
+  }
+  const std::string & picked = value.as_string();
+  if (picked.empty()) {
+    return path + ": nothing is picked";
+  }
+  FieldPath options_path;
+  std::string error;
+  if (widget.options_binding.empty() ||
+    !FieldPath::parse(widget.options_binding, options_path, error))
+  {
+    return path + ": the picker has no list of options";
+  }
+  const UiValue * options = qar_ui_model::get_path(document, options_path);
+  if (options != nullptr && options->is_array()) {
+    for (std::size_t i = 0; i < options->size(); ++i) {
+      const UiValue * option = options->at(i);
+      if (option != nullptr && option->is_string() && option->as_string() == picked) {
+        return {};
+      }
+    }
+  }
+  FieldPath current_path;
+  if (FieldPath::parse(widget.binding, current_path, error)) {
+    const UiValue * current = qar_ui_model::get_path(document, current_path);
+    if (current != nullptr && current->is_string() && current->as_string() == picked) {
+      return {};
+    }
+  }
+  return path + ": '" + picked + "' is not in the offered list";
+}
+
+/// What a value must be to come from this widget: the range of a slider or a number, every
+/// component of a vector, a unit quaternion, one of the values of a choice, a bool for a
+/// switch. Empty when the value fits. A text field never edits a topic's draft: an AR page has
+/// no keyboard, so a text edit can only come from a script.
+std::string value_problem(
+  const qar_ui_model::Widget & widget, const std::string & path, const UiValue & value,
+  const qar_ui_model::ResolvedField & resolved, const UiValue & document)
+{
+  using qar_ui_model::WidgetType;
+  switch (widget.type) {
+    case WidgetType::Slider:
+    case WidgetType::NumberInput:
+      {
+        const bool integer = widget.integer ||
+          (resolved.field != nullptr && qar_ui_model::is_integer(resolved.field->kind));
+        return number_problem(widget, path, value, integer);
+      }
+    case WidgetType::Vector3:
+      {
+        if (!value.is_object()) {
+          return {};  // the schema check names a value of the wrong kind
+        }
+        std::vector<std::string> names = widget.components;
+        if (names.empty()) {
+          names = {"x", "y", "z"};
+        }
+        for (const std::string & name : names) {
+          const UiValue * component = value.find(name);
+          if (component == nullptr) {
+            return path + "." + name + ": the component is missing";
+          }
+          // A vector of integer members takes whole numbers.
+          const qar_ui_model::FieldDescription * member =
+            resolved.field != nullptr && resolved.field->message
+            ? resolved.field->message->find_field(name) : nullptr;
+          const bool integer = member != nullptr && qar_ui_model::is_integer(member->kind);
+          const std::string problem =
+            number_problem(widget, path + "." + name, *component, integer);
+          if (!problem.empty()) {
+            return problem;
+          }
+        }
+        return {};
+      }
+    case WidgetType::Quaternion:
+      {
+        if (!value.is_object()) {
+          return {};
+        }
+        double norm_squared = 0.0;
+        for (const char * name : {"x", "y", "z", "w"}) {
+          const UiValue * component = value.find(name);
+          if (component == nullptr || !component->is_number() ||
+            !std::isfinite(component->as_double()))
+          {
+            return path + ": not a finite quaternion";
+          }
+          norm_squared += component->as_double() * component->as_double();
+        }
+        if (std::fabs(std::sqrt(norm_squared) - 1.0) > 1e-3) {
+          return path + ": not a unit quaternion";
+        }
+        return {};
+      }
+    case WidgetType::Choice:
+      for (const qar_ui_model::ChoiceOption & option : widget.choices) {
+        if (same_value(option.value, value)) {
+          return {};
+        }
+      }
+      return path + ": not one of the choices";
+    case WidgetType::Toggle:
+      return value.is_bool() ? std::string() : path + ": not a switch value";
+    case WidgetType::ListPicker:
+      return list_pick_problem(widget, path, value, document);
+    case WidgetType::TextInput:
+      // The write rule offers no type with a text field of its own, so a page of any kind has
+      // none to edit.
+      return path + ": text cannot be typed on an AR page";
+    default:
+      return {};
+  }
+}
+
+/// The first editable choice below the staged section @p key whose value is none of its options
+/// (a transition that nobody has picked yet holds the default of the field, which is not one of
+/// them): the words to refuse a send with. Empty when every choice stands on one of its options.
+std::string unchosen_choice_problem(
+  const qar_ui_model::Widget & root, const UiValue & document, const std::string & key)
+{
+  std::string problem;
+  qar_ui_model::walk_widgets(
+    root,
+    [&](const qar_ui_model::Widget & widget, const qar_ui_model::Widget *, std::size_t) {
+      if (problem.empty() && widget.type == qar_ui_model::WidgetType::Choice && widget.editable &&
+      widget.binding.compare(0, key.size() + 1, key + ".") == 0)
+      {
+        FieldPath path;
+        std::string error;
+        const UiValue * value = FieldPath::parse(widget.binding, path, error) ?
+        qar_ui_model::get_path(document, path) : nullptr;
+        const bool chosen = value == nullptr || std::any_of(
+          widget.choices.begin(), widget.choices.end(),
+          [&](const qar_ui_model::ChoiceOption & option) {
+            return same_value(option.value, *value);
+          });
+        if (!chosen) {
+          problem = "choose " + (widget.label.empty() ? widget.binding : widget.label) +
+          " first";
+        }
+      }
+      return qar_ui_model::WalkControl::Continue;
+    });
+  return problem;
 }
 
 }  // namespace
@@ -100,6 +332,8 @@ const char * to_string(RosActionKind kind)
       return "cancel_goal";
     case RosActionKind::OpenVideoPanel:
       return "open_video_panel";
+    case RosActionKind::JogTopic:
+      return "jog";
   }
   return "none";
 }
@@ -162,8 +396,9 @@ ControlRouting ArControlRouter::route(const qar_ui_model::ControlBody & control)
     return refuse("unknown control '" + control.control + "'");
   }
 
-  // The frame's action wins only when the widget declares none: a page must not
-  // be able to turn a "set this field" widget into a "publish" by relabelling it.
+  // The frame's action is used only when the widget declares none, and then only for an
+  // action that sends nothing (cancel, open video): a page must not be able to turn a
+  // widget into a "publish" by relabelling it.
   std::string action_id = widget->action;
   if (action_id.empty()) {
     action_id = control.action;
@@ -194,12 +429,34 @@ ControlRouting ArControlRouter::route(const qar_ui_model::ControlBody & control)
   routing.intent.entity = entity_;
 
   if (kind == RosActionKind::SetField) {
-    std::string path_text = control.path.empty() ? widget->binding : control.path;
+    // Only an editable input that declares `ros.set` stages a field: a frame cannot turn a
+    // label or a button into one.
+    if (widget->action != ar_actions::kSetField) {
+      return refuse("control '" + control.control + "' does not declare '" +
+             ar_actions::kSetField + "'");
+    }
+    if (!qar_ui_model::is_input(widget->type) || !widget->editable) {
+      return refuse("control '" + control.control + "' is not an editable input");
+    }
+    // The widget's own binding is the path. A frame that names another one is refused; a
+    // frame that names a section ROS owns is told that it is not editable.
+    const std::string & path_text = widget->binding;
     if (path_text.empty()) {
       return refuse("control '" + control.control + "' has no binding");
     }
-    FieldPath path;
     std::string error;
+    if (!control.path.empty() && control.path != path_text) {
+      FieldPath named;
+      if (FieldPath::parse(control.path, named, error) && !named.empty() &&
+        !is_writable_document_section(named.segments.front().name))
+      {
+        return refuse("'" + control.path + "' is not editable");
+      }
+      return refuse(
+        "'" + control.path + "' is not the binding of control '" + control.control + "' ('" +
+        path_text + "')");
+    }
+    FieldPath path;
     if (!FieldPath::parse(path_text, path, error)) {
       return refuse("invalid binding '" + path_text + "': " + error);
     }
@@ -207,14 +464,21 @@ ControlRouting ArControlRouter::route(const qar_ui_model::ControlBody & control)
       return refuse("control '" + control.control + "' binds the whole document");
     }
     // Only the staged sections are writable. `msg`, `response`, `feedback`,
-    // `result` and `status` are what ROS said; a page may not rewrite them.
+    // `result` and `status` are what ROS said; a page may not rewrite them. The one other thing
+    // a page sets is the switch of the message that the host sends by itself.
     const std::string & section = path.segments.front().name;
-    if (!is_writable_document_section(section)) {
+    if (!is_writable_document_section(section) && !is_page_option_binding(path_text)) {
       return refuse("'" + path_text + "' is not editable");
     }
     qar_ui_model::ResolvedField resolved;
     if (!qar_ui_model::resolve_field_path(*schema_, path, resolved, error)) {
       return refuse("'" + path_text + "' does not resolve: " + error);
+    }
+    // The value has to be one the widget can produce.
+    const std::string problem =
+      value_problem(*widget, path_text, control.value, resolved, document_);
+    if (!problem.empty()) {
+      return refuse(problem);
     }
 
     // Validate on a COPY: a rejected value must leave the staged message exactly
@@ -253,20 +517,67 @@ ControlRouting ArControlRouter::route(const qar_ui_model::ControlBody & control)
     return routing;
   }
 
+  if (kind == RosActionKind::JogTopic) {
+    // A jog sends no staged section: the host builds a message from the draft and the speed
+    // row. What the router holds the page to is the button, which names its own direction.
+    if (widget->type != qar_ui_model::WidgetType::Button || widget->action != action_id) {
+      return refuse(
+        "control '" + control.control + "' is not a button that declares '" + action_id + "'");
+    }
+    if (!widget->payload.is_string() || !is_jog_direction(widget->payload.as_string())) {
+      return refuse(
+        "control '" + control.control + "' has no direction of its own; a jog button sends only "
+        "its own direction");
+    }
+    if (!control.value.is_null() && !same_value(control.value, widget->payload)) {
+      return refuse(
+        "control '" + control.control + "' does not carry that direction; a jog button sends only "
+        "its own");
+    }
+    const qar_ui_model::FieldDescription * draft = schema_->find_field(ar_doc::kDraft);
+    if (draft == nullptr || !draft->message) {
+      return refuse(std::string("the panel has no '") + ar_doc::kDraft + "' section");
+    }
+    routing.ok = true;
+    routing.intent.value = widget->payload;
+    return routing;
+  }
+
   const char * key = outbound_key(kind);
   if (key == nullptr) {
     return refuse(std::string("action '") + action_id + "' carries no payload");
   }
 
+  // Only a button that declares the action sends: a frame cannot turn another widget into one.
+  if (widget->type != qar_ui_model::WidgetType::Button || widget->action != action_id) {
+    return refuse(
+      "control '" + control.control + "' is not a button that declares '" + action_id + "'");
+  }
+
   // A button may carry a preset (`{"linear":{"x":0}}` on a Stop button); that
-  // IS the message. Otherwise the staged section is sent as composed.
+  // IS the message, and it is the button's own: a frame cannot bring another one. Otherwise the
+  // staged section is sent as composed.
   UiValue payload;
-  if (control.value.is_object()) {
-    payload = control.value;
+  if (widget->payload.is_object()) {
+    if (!control.value.is_null() && !same_value(control.value, widget->payload)) {
+      return refuse(
+        "control '" + control.control + "' does not carry that payload; a button sends only its "
+        "own preset");
+    }
+    payload = widget->payload;
+  } else if (control.value.is_object()) {
+    return refuse(
+      "control '" + control.control + "' has no preset; a button sends only the staged " + key);
   } else if (const UiValue * staged = document_.find(key)) {
     payload = *staged;
   } else {
     payload = UiValue::object();
+  }
+  if (!widget->payload.is_object()) {
+    const std::string unchosen = unchosen_choice_problem(model_.root, document_, key);
+    if (!unchosen.empty()) {
+      return refuse(unchosen);
+    }
   }
 
   const qar_ui_model::FieldDescription * section = schema_->find_field(key);

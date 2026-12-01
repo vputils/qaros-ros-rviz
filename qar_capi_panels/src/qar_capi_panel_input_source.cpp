@@ -362,7 +362,7 @@ QarCApiPanelInputSource::on_panel_update(QarGuiPanel * handle, void * user_state
   const QarResult r = QAR_CALL(qar_gui_panel_get_state, handle, &state);
 
   // What the runtime says about the panel, whatever its state: read here, because the handle is
-  // valid only during this call, and queued for the render thread to print. Three getters and a
+  // valid only during this call, and queued for the render thread to print. Four getters and a
   // push under the lock the closed-panel path below takes as well; no I/O, no Qt.
   qar_qar_adapter::PanelRuntimeRecord record;
   record.state_known = !qar_result_is_error(r);
@@ -378,6 +378,17 @@ QarCApiPanelInputSource::on_panel_update(QarGuiPanel * handle, void * user_state
   if (record.size_known) {
     record.width_meters = size.width_meters;
     record.height_meters = size.height_meters;
+  }
+  QarPose pose{};
+  record.pose_known = !qar_result_is_error(QAR_CALL(qar_gui_panel_get_pose, handle, &pose));
+  if (record.pose_known) {
+    record.pose_x = pose.position.x;
+    record.pose_y = pose.position.y;
+    record.pose_z = pose.position.z;
+    record.pose_qx = pose.orientation.x;
+    record.pose_qy = pose.orientation.y;
+    record.pose_qz = pose.orientation.z;
+    record.pose_qw = pose.orientation.w;
   }
   {
     const std::lock_guard<std::mutex> record_lock(self->mutex_);

@@ -147,7 +147,7 @@ TEST(QarPanelArCopy, EveryControlIsBound)
   Fixture f;
   EXPECT_TRUE(f.copy->complete());
   EXPECT_EQ(f.copy->bound_count(), qar_rviz_streaming::qar_panel_view_bound_count());
-  EXPECT_EQ(f.copy->bound_count(), 53);
+  EXPECT_EQ(f.copy->bound_count(), 57);
   EXPECT_EQ(f.copy->objectName(), QStringLiteral("qar_panel_ar_copy"));
   EXPECT_EQ(f.copy->windowTitle(), QStringLiteral("Qar Streaming (AR copy)"));
 }

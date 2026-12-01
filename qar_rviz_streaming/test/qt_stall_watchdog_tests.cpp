@@ -307,7 +307,12 @@ TEST(QtStallWatchdog, PausedWritesNothingAndTheResumeIsNotAGap)
   poll_for(dog, clock, 30.0);
   EXPECT_EQ(sink.writes(), 0);
   dog.set_paused(false);
-  poll_for(dog, clock, 2.0);  // two seconds after the resume: still within the limit
+  // Two seconds after the resume, still within the limit; the ticks come every 200 ms.
+  for (int i = 0; i < 10; ++i) {
+    clock.advance(200 * kMs);
+    dog.tick();
+    dog.poll();
+  }
   EXPECT_EQ(sink.writes(), 0);
   dog.tick();
   dog.poll();
@@ -538,6 +543,249 @@ TEST(QtStallWatchdog, TheReportIsPublishedBeforeTheResumeLine)
   dog.poll();
   EXPECT_TRUE(sink.saw_line);
   EXPECT_TRUE(sink.report_ready);
+}
+
+// --- The step of a gap -------------------------------------------------------------------------
+
+TEST(QtStallWatchdog, AGapIsNamedAfterTheLongestSingleStepInIt)
+{
+  FakeClock clock;
+  FixedSink sink;
+  QtStallWatchdog dog(StallWatchdogConfig{}, &clock, &sink);
+  dog.tick();                                      // 1.000 s
+  clock.advance(10 * kMs);
+  dog.set_step("RViz frame: render");
+  clock.advance(2 * kMs);
+  dog.set_step("RViz frame: swap");                // 1.012 s
+  clock.advance(453 * kMs);
+  dog.set_step(qar_rviz_streaming::kStallStepOutsideTick);  // the frame ended
+  clock.advance(5 * kMs);
+  dog.tick();                                      // 1.470 s
+
+  qar_rviz_streaming::StallWindowGap gap;
+  ASSERT_TRUE(dog.take_window_gap(&gap));
+  EXPECT_NEAR(gap.gap_ms, 470.0, 0.001);
+  EXPECT_STREQ(gap.step, "RViz frame: swap");
+  EXPECT_NEAR(gap.step_ms, 453.0, 0.001);
+  EXPECT_EQ(gap.began_ms_of_day, 10LL * 3600 * 1000 + 1000);
+  EXPECT_FALSE(dog.take_window_gap(&gap)) << "a gap is told once";
+}
+
+TEST(QtStallWatchdog, TheStepThatIsStillCurrentAtTheNextTickCountsToo)
+{
+  FakeClock clock;
+  FixedSink sink;
+  QtStallWatchdog dog(StallWatchdogConfig{}, &clock, &sink);
+  dog.tick();
+  dog.set_step("3D render batch");
+  clock.advance(300 * kMs);
+  dog.tick();  // the step was never left inside the gap
+  qar_rviz_streaming::StallWindowGap gap;
+  ASSERT_TRUE(dog.take_window_gap(&gap));
+  EXPECT_STREQ(gap.step, "3D render batch");
+  EXPECT_NEAR(gap.step_ms, 300.0, 0.001);
+}
+
+TEST(QtStallWatchdog, AGapWithoutAStepOfTheWatchdogIsOutsideTheTick)
+{
+  FakeClock clock;
+  FixedSink sink;
+  QtStallWatchdog dog(StallWatchdogConfig{}, &clock, &sink);
+  dog.tick();
+  clock.advance(7 * kMs);
+  dog.set_step("heartbeat");
+  clock.advance(1 * kMs);
+  dog.set_step(qar_rviz_streaming::kStallStepOutsideTick);
+  clock.advance(120 * kMs);  // some work of Qt that the plugin does not name
+  dog.tick();
+  qar_rviz_streaming::StallWindowGap gap;
+  ASSERT_TRUE(dog.take_window_gap(&gap));
+  EXPECT_STREQ(gap.step, qar_rviz_streaming::kStallStepOutsideTick);
+  EXPECT_NEAR(gap.step_ms, 120.0, 0.001);
+}
+
+TEST(QtStallWatchdog, TheWindowKeepsTheLongestGapAndItsStep)
+{
+  FakeClock clock;
+  FixedSink sink;
+  QtStallWatchdog dog(StallWatchdogConfig{}, &clock, &sink);
+  qar_rviz_streaming::StallWindowGap gap;
+  EXPECT_FALSE(dog.take_window_gap(&gap)) << "nothing before the first tick";
+  dog.tick();
+  EXPECT_FALSE(dog.take_window_gap(&gap)) << "the first tick measures no gap";
+  const std::int64_t lengths[] = {100, 400, 200};
+  const char * const steps[] = {"step a", "step b", "step c"};
+  for (int i = 0; i < 3; ++i) {
+    dog.set_step(steps[i]);
+    clock.advance(lengths[i] * kMs);
+    dog.tick();
+  }
+  ASSERT_TRUE(dog.take_window_gap(&gap));
+  EXPECT_NEAR(gap.gap_ms, 400.0, 0.001);
+  EXPECT_STREQ(gap.step, "step b");
+  // The next window starts empty and is filled by the next gaps only.
+  EXPECT_FALSE(dog.take_window_gap(&gap));
+  dog.set_step("step d");
+  clock.advance(50 * kMs);
+  dog.tick();
+  ASSERT_TRUE(dog.take_window_gap(&gap));
+  EXPECT_NEAR(gap.gap_ms, 50.0, 0.001);
+  EXPECT_STREQ(gap.step, "step d");
+}
+
+// --- The short-stall line ----------------------------------------------------------------------
+
+TEST(QtStallWatchdog, AGapOfAQuarterSecondWritesOneShortStallLineThatNamesTheStep)
+{
+  FakeClock clock;
+  FixedSink sink;
+  QtStallWatchdog dog(StallWatchdogConfig{}, &clock, &sink);
+  dog.tick();                                      // 1.000 s
+  clock.advance(10 * kMs);
+  dog.set_step("RViz frame: swap");
+  clock.advance(453 * kMs);
+  dog.set_step(qar_rviz_streaming::kStallStepOutsideTick);
+  clock.advance(7 * kMs);
+  dog.tick();                                      // 1.470 s: a gap of 470 ms
+  EXPECT_EQ(sink.writes(), 0) << "the Qt thread writes nothing";
+  clock.advance(100 * kMs);
+  dog.poll();
+  EXPECT_EQ(sink.text(), "[qar-stall] 10:00:01.470 short stall 470 ms in 'RViz frame: swap'\n");
+  EXPECT_EQ(dog.short_stall_lines(), 1U);
+  EXPECT_EQ(dog.stall_lines(), 0U);
+  dog.poll();
+  dog.poll();
+  EXPECT_EQ(sink.writes(), 1) << "the same gap is written once";
+}
+
+TEST(QtStallWatchdog, TheShortStallBeginsAtTwoHundredFiftyMilliseconds)
+{
+  FakeClock clock;
+  FixedSink sink;
+  QtStallWatchdog dog(StallWatchdogConfig{}, &clock, &sink);
+  dog.tick();
+  clock.advance(249 * kMs + 999'999);
+  dog.tick();
+  dog.poll();
+  EXPECT_EQ(sink.writes(), 0) << "one nanosecond below 250 ms";
+  clock.advance(250 * kMs);
+  dog.tick();
+  dog.poll();
+  EXPECT_EQ(dog.short_stall_lines(), 1U);
+  EXPECT_NE(sink.text().find("short stall 250 ms in 'outside the plugin tick'\n"),
+    std::string::npos) << sink.text();
+}
+
+TEST(QtStallWatchdog, AtMostOneShortStallLineAPerSecond)
+{
+  FakeClock clock;
+  FixedSink sink;
+  QtStallWatchdog dog(StallWatchdogConfig{}, &clock, &sink);
+  dog.tick();
+  for (int i = 0; i < 4; ++i) {  // four gaps of 300 ms; the first line is written at 1.3 s
+    clock.advance(300 * kMs);
+    dog.tick();
+    dog.poll();
+  }
+  EXPECT_EQ(dog.short_stall_lines(), 1U) << "the next three are within one second of it";
+  clock.advance(300 * kMs);
+  dog.tick();
+  dog.poll();
+  EXPECT_EQ(dog.short_stall_lines(), 2U) << "1.2 s after the first line";
+  EXPECT_EQ(count_of(sink.text(), "short stall 300 ms"), 2U) << sink.text();
+}
+
+TEST(QtStallWatchdog, AGapOfTheStallLimitIsAStallAndNotAShortStall)
+{
+  FakeClock clock;
+  FixedSink sink;
+  QtStallWatchdog dog(StallWatchdogConfig{}, &clock, &sink);
+  dog.tick();
+  poll_for(dog, clock, 4.0);
+  dog.tick();
+  dog.poll();
+  EXPECT_EQ(dog.stall_lines(), 1U);
+  EXPECT_EQ(dog.resume_lines(), 1U);
+  EXPECT_EQ(dog.short_stall_lines(), 0U);
+  EXPECT_EQ(sink.text().find("short stall"), std::string::npos) << sink.text();
+  // The window still has the gap and its step.
+  qar_rviz_streaming::StallWindowGap gap;
+  ASSERT_TRUE(dog.take_window_gap(&gap));
+  EXPECT_NEAR(gap.gap_ms, 4000.0, 0.001);
+}
+
+TEST(QtStallWatchdog, ASlowTickIsNotAShortStallAndAPausedGapIsNotOne)
+{
+  FakeClock clock;
+  FixedSink sink;
+  QtStallWatchdog dog(StallWatchdogConfig{}, &clock, &sink);
+  dog.set_tick_period_ms(200.0);  // the threshold is 2.5 periods: 500 ms
+  dog.tick();
+  clock.advance(300 * kMs);
+  dog.tick();
+  dog.poll();
+  EXPECT_EQ(sink.writes(), 0) << "300 ms is 1.5 periods";
+  clock.advance(500 * kMs);
+  dog.tick();
+  dog.poll();
+  EXPECT_EQ(dog.short_stall_lines(), 1U) << "500 ms is 2.5 periods";
+
+  dog.set_tick_period_ms(0.1);
+  dog.set_paused(true);
+  clock.advance(2000 * kMs);
+  dog.tick();
+  dog.poll();
+  EXPECT_EQ(dog.short_stall_lines(), 1U) << "no line while the watching is paused";
+}
+
+TEST(QtStallWatchdog, NeitherSideAllocatesForAShortStall)
+{
+  FakeClock clock;
+  FixedSink sink;
+  QtStallWatchdog dog(StallWatchdogConfig{}, &clock, &sink);
+  dog.tick();
+  g_allocations = 0;
+  g_counting = true;
+  dog.set_step("RViz frame: swap");
+  clock.advance(400 * kMs);
+  dog.set_step(qar_rviz_streaming::kStallStepOutsideTick);
+  dog.tick();
+  qar_rviz_streaming::StallWindowGap gap;
+  const bool had_gap = dog.take_window_gap(&gap);
+  dog.poll();
+  g_counting = false;
+  EXPECT_TRUE(had_gap);
+  EXPECT_EQ(g_allocations, 0);
+  EXPECT_EQ(dog.short_stall_lines(), 1U);
+}
+
+TEST(QtStallWatchdog, TheThreadWritesTheShortStallLine)
+{
+  struct SteadyClock : StallClock
+  {
+    std::int64_t steady_ns() const override
+    {
+      return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    std::int64_t local_ms_of_day(std::int64_t at_ns) const override {return at_ns / kMs;}
+  } clock;
+  LockedSink sink;
+  StallWatchdogConfig config;
+  config.short_stall_ns = 60 * kMs;
+  config.poll_every_ns = 10 * kMs;
+  QtStallWatchdog dog(config, &clock, &sink);
+  dog.start();
+  dog.tick();
+  dog.set_step("drain results");
+  std::this_thread::sleep_for(std::chrono::milliseconds(120));
+  dog.tick();
+  for (int i = 0; i < 100 && sink.text().find("short stall") == std::string::npos; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_NE(sink.text().find(" ms in 'drain results'\n"), std::string::npos) << sink.text();
+  EXPECT_EQ(dog.stall_lines(), 0U);
+  dog.stop();
 }
 
 TEST(QtStallWatchdog, AStopWaitsThreeSecondsForAHangingDumpAndLeavesTheThread)

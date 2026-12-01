@@ -66,6 +66,21 @@ PanelViewportReport::describe() const
   return out;
 }
 
+std::string
+PanelProbeReport::describe() const
+{
+  const auto word = [](bool ok) {return ok ? "ok" : "no";};
+  std::string out = "engine='" + probe.engine + "' svg=" + word(probe.svg) +
+    " svg_anim=" + word(probe.svg_anim) + " inner_scroll=" + word(probe.inner_scroll) +
+    " sticky=" + word(probe.sticky) + " iframe=" + (probe.iframe_present ? "present" : "absent") +
+    " flexgap=" + word(probe.flex_gap);
+  if (probe.frame_load != qar_ui_model::FrameLoad::Untested) {
+    out += std::string(" frame_load=") + word(probe.frame_load == qar_ui_model::FrameLoad::Ok);
+  }
+  out += " boot_ms=" + px(probe.boot_ms);
+  return out;
+}
+
 struct PanelSession::Client
 {
   QWebSocket * socket = nullptr;  ///< Null once disconnected.
@@ -84,6 +99,7 @@ PanelSession::PanelSession(UiModel model, std::string token, PanelSessionLimits 
   // Queued (cross-thread) connections to control_received need the type registered.
   qRegisterMetaType<PanelControlEvent>("qar_web_panels::PanelControlEvent");
   qRegisterMetaType<PanelViewportReport>("qar_web_panels::PanelViewportReport");
+  qRegisterMetaType<PanelProbeReport>("qar_web_panels::PanelProbeReport");
   qRegisterMetaType<std::size_t>("std::size_t");
   document_ = model_.initial_data.is_object() ? model_.initial_data : UiValue::object();
 }
@@ -278,6 +294,17 @@ PanelSession::close_all(QWebSocketProtocol::CloseCode code, const QString & reas
   }
 }
 
+bool
+PanelSession::has_client(std::uint64_t client_id) const
+{
+  for (const ClientPtr & client : clients_) {
+    if (client->id == client_id) {
+      return true;
+    }
+  }
+  return false;
+}
+
 PanelSessionDiagnostics
 PanelSession::diagnostics() const
 {
@@ -425,6 +452,16 @@ PanelSession::on_text_message(const ClientPtr & client_ptr, const QString & text
       ++diagnostics_.viewports;
       last_viewport_ = report;
       emit viewport_reported(report);
+      return;
+    }
+    case MessageType::Probe: {
+      PanelProbeReport report;
+      report.client_id = client.id;
+      report.timestamp = message.timestamp;
+      report.probe = *message.as<qar_ui_model::ProbeBody>();
+      ++diagnostics_.probes;
+      last_probe_ = report;
+      emit probe_reported(report);
       return;
     }
     case MessageType::Ping: {

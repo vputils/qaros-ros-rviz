@@ -29,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -101,8 +102,11 @@ public:
 
   /// @brief Register a panel. The model is validated by rendering it once;
   /// an invalid model is refused here rather than at the first request.
+  /// @p chrome overrides the page chrome of `config().render` for this panel
+  /// alone (the validation render and every served page); empty keeps the option.
   std::shared_ptr<PanelSession> add_panel(
-    qar_ui_model::UiModel model, std::string * out_error = nullptr);
+    qar_ui_model::UiModel model, std::string * out_error = nullptr,
+    std::optional<qar_ui_model::PageChrome> chrome = std::nullopt);
   /// @brief Close the panel's viewers and forget its token.
   bool remove_panel(std::string_view token);
   std::shared_ptr<PanelSession> find_panel(std::string_view token) const;

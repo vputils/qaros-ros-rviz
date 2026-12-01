@@ -45,7 +45,11 @@ enum class RosActionKind : std::uint8_t
   CancelGoal,
   /// HOST-side only: open a new AR panel streaming this Image/CompressedImage
   /// topic's video. No ROS operation, no payload — see `ar_actions::kOpenVideo`.
-  OpenVideoPanel
+  OpenVideoPanel,
+  /// A direction button of a jog pad: `ControlIntent::value` is the direction word (one of
+  /// `ar_jog`), the button's own. The host builds the message from the draft and the speed row
+  /// and sends it for a bounded time; the router stages nothing.
+  JogTopic
 };
 const char * to_string(RosActionKind kind);
 
@@ -55,7 +59,8 @@ struct ControlIntent
   RosEntityRef entity;
 
   /// SetField: the full document path that was written ("draft.linear.x"), and
-  /// the value written there. The host echoes them with `PanelSession::set_value`.
+  /// the value written there. The host echoes them with `PanelSession::set_value`. JogTopic:
+  /// `value` is the direction word and the path stays empty.
   std::string document_path;
   qar_ui_model::UiValue value;
 
@@ -99,7 +104,12 @@ public:
   /// widget whose declared action contradicts the frame's, an unknown action
   /// id, an action that does not exist for this entity kind (publishing to a
   /// service), a write to a read-only section, a binding that does not resolve,
-  /// and any value the schema will not accept.
+  /// and any value the schema will not accept. The router also holds the page to what
+  /// its widgets can produce: a field is staged only by an editable input that declares
+  /// `ros.set`, at the widget's own binding, with a value inside the widget's range or
+  /// choices (a unit quaternion for a quaternion, no typed text on a topic page); only a
+  /// button that declares the action publishes, calls or sends a goal, and an object
+  /// payload in the frame must be that button's own preset.
   ControlRouting route(const qar_ui_model::ControlBody & control);
 
   /// @brief The document key a given action reads its payload from

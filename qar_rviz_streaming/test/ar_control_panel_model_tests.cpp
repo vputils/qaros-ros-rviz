@@ -1,9 +1,8 @@
 // Copyright 2026 QuaternAR
 // SPDX-License-Identifier: MIT
 //
-// The page of the AR control panel: that it is a valid model, that its widgets are the ones the
-// router accepts, that its slots are bound to the paths the state fills, and that the pick
-// block comes first. Pure C++17: no session, no ROS graph, no Qt.
+// The model of the AR control page: every widget, its binding and its action, the slots of the
+// lists, and that the page and its initial document agree about every path.
 
 #include "qar_rviz_streaming/ar_control_panel_model.hpp"
 
@@ -15,11 +14,13 @@
 
 #include <gtest/gtest.h>
 
-#include "qar_rviz_streaming/ar_control_panel_router.hpp"
+#include "qar_ui_model/ar_theme.hpp"
 #include "qar_ui_model/html_renderer.hpp"
 #include "qar_ui_model/page_metrics.hpp"
 #include "qar_ui_model/type_description.hpp"
-#include "qar_ui_model/viewport_fit.hpp"
+
+#include "qar_rviz_streaming/ar_control_panel_router.hpp"
+#include "qar_rviz_streaming/ar_tool_help.hpp"
 
 namespace
 {
@@ -55,31 +56,44 @@ void collect_leaf_paths(
   }
 }
 
-/// The widgets of the page in document order, the root excluded.
-std::vector<const Widget *> page_widgets(const UiModel & model)
+/// Every path of the document that a widget of the page reads.
+std::set<std::string> bound_paths(const UiModel & model)
 {
-  std::vector<const Widget *> widgets;
-  for (const Widget & child : model.root.children) {
-    widgets.push_back(&child);
-  }
-  return widgets;
+  std::set<std::string> paths;
+  qar_ui_model::walk_widgets(
+    model.root, [&paths](const Widget & w, const Widget *, std::size_t) {
+      for (const std::string * path : {&w.binding, &w.label_binding, &w.detail_binding,
+          &w.active_binding, &w.indent_binding, &w.enabled_binding, &w.visible_binding})
+      {
+        if (!path->empty()) {
+          paths.insert(*path);
+        }
+      }
+      return qar_ui_model::WalkControl::Continue;
+    });
+  return paths;
 }
 
-std::size_t index_of(const UiModel & model, const std::string & id)
+const Widget & widget_of(const UiModel & model, const std::string & id)
 {
-  const std::vector<const Widget *> widgets = page_widgets(model);
-  for (std::size_t i = 0; i < widgets.size(); ++i) {
-    if (widgets[i]->id == id) {
-      return i;
-    }
+  const Widget * found = model.find(id);
+  EXPECT_NE(found, nullptr) << "no widget " << id;
+  static const Widget kNone;
+  return found != nullptr ? *found : kNone;
+}
+
+std::vector<std::string> child_ids(const Widget & w)
+{
+  std::vector<std::string> ids;
+  for (const Widget & child : w.children) {
+    ids.push_back(child.id);
   }
-  ADD_FAILURE() << "no widget " << id;
-  return widgets.size();
+  return ids;
 }
 
 }  // namespace
 
-TEST(ArControlPageModel, Validates)
+TEST(ArControlPageModel, ValidatesWithNeitherErrorNorWarning)
 {
   const UiModel model = make_ar_control_page_model();
   const std::vector<qar_ui_model::UiProblem> problems = qar_ui_model::validate(model);
@@ -87,572 +101,576 @@ TEST(ArControlPageModel, Validates)
     ADD_FAILURE() << qar_ui_model::to_string(problem.severity) << " " << problem.widget_id << ": "
                   << problem.message;
   }
-  EXPECT_TRUE(problems.empty()) << "neither an error nor a warning";
-  EXPECT_TRUE(qar_ui_model::is_valid(problems));
+  EXPECT_TRUE(problems.empty());
 
-  // The root is the page, with its title and nothing else.
   EXPECT_EQ(model.root.type, WidgetType::Panel);
   EXPECT_EQ(model.root.id, ac::kPanelId);
   EXPECT_EQ(model.root.id, "qar_control");
   EXPECT_EQ(model.root.label, ac::kPageTitle);
-  EXPECT_EQ(model.root.label, "QAR control");
-  EXPECT_TRUE(model.root.description.empty()) << "no subtitle";
-
-  // A single column of leaves: no section and no row (a row asks for 260 px per child, and the
-  // viewport is 500 px wide).
-  for (const Widget & child : model.root.children) {
-    EXPECT_TRUE(child.children.empty()) << child.id;
-    EXPECT_NE(child.type, WidgetType::Section) << child.id;
-    EXPECT_NE(child.type, WidgetType::Row) << child.id;
-    EXPECT_NE(child.type, WidgetType::Column) << child.id;
-  }
-  // 3 pick widgets, the topic line, its switches and the "more topics" line, the connection,
-  // 2 headings, 16 + 8 slots, 2 "more" lines, the Qt panel size choice, peers and error.
-  EXPECT_EQ(
-    model.root.children.size(),
-    3u + 1u + ac::kPickTopicSlots + 1u + 1u + 2u + ac::kPanelSlots + ac::kToolSlots + 2u + 1u +
-    2u);
+  EXPECT_TRUE(model.root.description.empty()) << "no subtitle: the Overlay chrome has none";
 
   // The model survives its own wire form.
   UiModel parsed;
   std::string error;
   ASSERT_TRUE(qar_ui_model::from_value(qar_ui_model::to_value(model), parsed, error)) << error;
-  EXPECT_EQ(parsed.root.children.size(), model.root.children.size());
+  EXPECT_EQ(qar_ui_model::to_value(parsed), qar_ui_model::to_value(model));
   EXPECT_TRUE(qar_ui_model::is_valid(qar_ui_model::validate(parsed)));
 }
 
-TEST(ArControlPageModel, RendersAsAPage)
+TEST(ArControlPageModel, TheTopLevelIsStatusNoticeTabsThreeTabsAndTheFooter)
 {
   const UiModel model = make_ar_control_page_model();
-  std::string html;
-  std::vector<qar_ui_model::UiProblem> problems;
-  ASSERT_TRUE(qar_ui_model::render_html_page(
-      model, qar_ui_model::HtmlRenderOptions{}, html, problems));
-  EXPECT_TRUE(problems.empty());
-  EXPECT_NE(html.find("QAR control"), std::string::npos) << "the title";
-  for (const Widget & child : model.root.children) {
-    EXPECT_NE(html.find("data-qar-id=\"" + child.id + "\""), std::string::npos) << child.id;
-  }
-  // The page is served with its data, so that it is not blank before the first frame.
-  EXPECT_NE(html.find("offline"), std::string::npos);
+  EXPECT_EQ(
+    child_ids(model.root),
+    (std::vector<std::string>{"cp_status", "cp_notice", "cp_tabs", "cp_tab_panels", "cp_tab_tools",
+      "cp_tab_topics", "cp_footer"}));
 
-  // A widget with a visibility binding starts hidden in the markup, and one without is shown.
-  for (const Widget & child : model.root.children) {
-    const std::string fragment = qar_ui_model::render_widget_fragment(child);
-    EXPECT_EQ(fragment.find("style=\"display:none\"") != std::string::npos,
-      !child.visible_binding.empty()) << child.id;
+  // The tabs are containers that the document shows while the tab choice holds their word.
+  for (const char * tab : {"panels", "tools", "topics"}) {
+    const Widget & column = widget_of(model, std::string("cp_tab_") + tab);
+    EXPECT_EQ(column.type, WidgetType::Column);
+    EXPECT_EQ(column.visible_binding, ac::kPathViewTab);
+    EXPECT_EQ(column.visible_equals, UiValue(tab));
   }
+  const Widget & tabs = widget_of(model, "cp_tabs");
+  EXPECT_EQ(tabs.type, WidgetType::Choice);
+  EXPECT_EQ(tabs.binding, ac::kPathViewTab);
+  EXPECT_EQ(tabs.action, ac::kActionTab);
+  EXPECT_TRUE(tabs.compact);
+  ASSERT_EQ(tabs.choices.size(), 3u);
+  EXPECT_EQ(tabs.choices[0].label, "Panels");
+  EXPECT_EQ(tabs.choices[0].value, UiValue("panels"));
+  EXPECT_EQ(tabs.choices[1].label, "Tools");
+  EXPECT_EQ(tabs.choices[2].label, "Topics");
+  EXPECT_EQ(tabs.choices[2].value, UiValue("topics"));
 }
 
-TEST(ArControlPageModel, IdsAndActionsMatchTheRouter)
+TEST(ArControlPageModel, TheStatusRowHoldsTheConnectionAndTheAnswer)
 {
   const UiModel model = make_ar_control_page_model();
-  std::set<std::string> accepted_ids;
-  for (const Widget * widget : page_widgets(model)) {
-    if (widget->action.empty()) {
-      // Something that only shows: the router knows it and has nothing to run.
-      const auto routing =
-        route_control_panel_event(qar_ui_model::ControlBody{widget->id, "", "", {}});
-      EXPECT_FALSE(routing.ok) << widget->id;
-      EXPECT_EQ(routing.error, "control '" + widget->id + "' has no action") << widget->id;
-      continue;
-    }
-    // The values that this widget sends: the options of a choice, on and off for a switch, the
-    // payload of a button.
-    std::vector<UiValue> values;
-    if (widget->type == WidgetType::Choice) {
-      for (const qar_ui_model::ChoiceOption & option : widget->choices) {
-        values.push_back(option.value);
-      }
-    } else if (widget->type == WidgetType::Toggle) {
-      values = {UiValue(true), UiValue(false)};
-    } else {
-      EXPECT_EQ(widget->type, WidgetType::Button) << widget->id;
-      values = {widget->payload};
-    }
-    ASSERT_FALSE(values.empty()) << widget->id;
-    for (const UiValue & value : values) {
-      const auto routing = route_control_panel_event(
-        qar_ui_model::ControlBody{widget->id, widget->action, widget->binding, value});
-      EXPECT_TRUE(routing.ok) << widget->id << ": " << routing.error;
-      EXPECT_NE(routing.command.kind, ControlPanelCommandKind::None) << widget->id;
-    }
-    // ... and nothing else is accepted with another action.
-    const auto foreign = route_control_panel_event(
-      qar_ui_model::ControlBody{widget->id, "ros.publish", widget->binding, values.front()});
-    EXPECT_FALSE(foreign.ok) << widget->id;
-    accepted_ids.insert(widget->id);
-  }
-
-  // The widgets that send something are exactly the ones the router has a command for.
-  std::set<std::string> expected = {
-    ac::kIdPickMode, ac::kIdPickConfirm, ac::kIdPickCancel, ac::kIdArCopySize};
-  for (std::size_t slot = 0; slot < ac::kPanelSlots; ++slot) {
-    expected.insert(ac::panel_toggle_id(slot));
-  }
-  for (std::size_t slot = 0; slot < ac::kToolSlots; ++slot) {
-    expected.insert(ac::tool_toggle_id(slot));
-  }
-  for (std::size_t slot = 0; slot < ac::kPickTopicSlots; ++slot) {
-    expected.insert(ac::pick_topic_toggle_id(slot));
-  }
-  EXPECT_EQ(accepted_ids, expected);
-
-  // The command each one means.
-  const auto kind_of = [&](const std::string & id) {
-      const Widget * widget = model.find(id);
-      EXPECT_NE(widget, nullptr) << id;
-      if (widget == nullptr) {
-        return ControlPanelCommandKind::None;
-      }
-      const UiValue value = widget->type == WidgetType::Toggle ? UiValue(true) :
-        widget->type == WidgetType::Choice ? widget->choices.front().value : widget->payload;
-      return route_control_panel_event(
-        qar_ui_model::ControlBody{id, widget->action, widget->binding, value}).command.kind;
-    };
-  EXPECT_EQ(kind_of(ac::kIdPickMode), ControlPanelCommandKind::SetPickMode);
-  EXPECT_EQ(kind_of(ac::kIdPickConfirm), ControlPanelCommandKind::ConfirmPick);
-  EXPECT_EQ(kind_of(ac::kIdPickCancel), ControlPanelCommandKind::CancelPick);
-  EXPECT_EQ(kind_of("cp_panel_3"), ControlPanelCommandKind::SetPanelOn);
-  EXPECT_EQ(kind_of("cp_tool_1"), ControlPanelCommandKind::SetToolOn);
-  EXPECT_EQ(kind_of("cp_pick_topic_2"), ControlPanelCommandKind::SetPickTopic);
-  EXPECT_EQ(kind_of("cp_ar_copy_size"), ControlPanelCommandKind::SetArCopySize);
-
-  // The page offers exactly the three pick modes of the router, in the words it expects.
-  const Widget * mode = model.find(ac::kIdPickMode);
-  ASSERT_NE(mode, nullptr);
-  ASSERT_EQ(mode->choices.size(), 3u);
-  EXPECT_EQ(mode->choices[0].label, "Off");
-  EXPECT_EQ(mode->choices[0].value, UiValue("off"));
-  EXPECT_EQ(mode->choices[1].label, "Point");
-  EXPECT_EQ(mode->choices[1].value, UiValue("point"));
-  EXPECT_EQ(mode->choices[2].label, "Nav goal");
-  EXPECT_EQ(mode->choices[2].value, UiValue("nav_goal"));
-  EXPECT_TRUE(mode->editable);
-  EXPECT_EQ(mode->label, "Pick in the scene");
-  EXPECT_EQ(model.find(ac::kIdPickConfirm)->label, "Confirm pick");
-  EXPECT_EQ(model.find(ac::kIdPickCancel)->label, "Cancel pick");
-}
-
-TEST(ArControlPageModel, HasSixteenPanelSwitchesAndEightToolSwitches)
-{
-  EXPECT_EQ(ac::kPanelSlots, 16u);
-  EXPECT_EQ(ac::kToolSlots, 8u);
-  const UiModel model = make_ar_control_page_model();
-  std::size_t panel_switches = 0;
-  std::size_t tool_switches = 0;
-  for (const Widget & child : model.root.children) {
-    if (child.type != WidgetType::Toggle) {
-      continue;
-    }
-    if (child.id.rfind(ac::kPanelIdPrefix, 0) == 0) {
-      ++panel_switches;
-    } else if (child.id.rfind(ac::kToolIdPrefix, 0) == 0) {
-      ++tool_switches;
-    }
-  }
-  EXPECT_EQ(panel_switches, 16u);
-  EXPECT_EQ(tool_switches, 8u);
-  EXPECT_NE(model.find("cp_panel_15"), nullptr);
-  EXPECT_EQ(model.find("cp_panel_16"), nullptr);
-  EXPECT_NE(model.find("cp_tool_7"), nullptr);
-  EXPECT_EQ(model.find("cp_tool_8"), nullptr);
-  // Every switch is a plain toggle: the page keeps the touch target of the theme for each.
-  for (std::size_t slot = 0; slot < ac::kPanelSlots; ++slot) {
-    EXPECT_EQ(model.find(ac::panel_toggle_id(slot))->type, WidgetType::Toggle) << slot;
-  }
-}
-
-TEST(ArControlPageModel, SlotsCarryLabelAndVisibleBindings)
-{
-  const UiModel model = make_ar_control_page_model();
-
-  for (std::size_t slot = 0; slot < ac::kPanelSlots; ++slot) {
-    const Widget * toggle = model.find(ac::panel_toggle_id(slot));
-    ASSERT_NE(toggle, nullptr) << slot;
-    const std::string n = std::to_string(slot);
-    EXPECT_EQ(toggle->type, WidgetType::Toggle);
-    EXPECT_TRUE(toggle->editable);
-    EXPECT_EQ(toggle->label, "Panel " + std::to_string(slot + 1));
-    EXPECT_EQ(toggle->action, "cp.panel.toggle");
-    EXPECT_EQ(toggle->binding, "panels.s" + n + ".on");
-    EXPECT_EQ(toggle->label_binding, "panels.s" + n + ".title");
-    EXPECT_EQ(toggle->visible_binding, "panels.s" + n + ".show");
-  }
-  // A tool row is a switch of the same kind and with the same bindings as a panel row.
-  for (std::size_t slot = 0; slot < ac::kToolSlots; ++slot) {
-    const Widget * toggle = model.find(ac::tool_toggle_id(slot));
-    const Widget * panel_toggle = model.find(ac::panel_toggle_id(slot));
-    ASSERT_NE(toggle, nullptr) << slot;
-    ASSERT_NE(panel_toggle, nullptr) << slot;
-    const std::string n = std::to_string(slot);
-    EXPECT_EQ(toggle->type, WidgetType::Toggle);
-    EXPECT_EQ(toggle->type, panel_toggle->type);
-    EXPECT_TRUE(toggle->editable);
-    EXPECT_EQ(toggle->label, "Tool " + std::to_string(slot + 1));
-    EXPECT_EQ(toggle->action, "cp.tool.toggle");
-    EXPECT_STREQ(ac::kActionToolToggle, "cp.tool.toggle");
-    EXPECT_EQ(toggle->binding, "tools.s" + n + ".on");
-    EXPECT_EQ(toggle->label_binding, "tools.s" + n + ".title");
-    EXPECT_EQ(toggle->visible_binding, "tools.s" + n + ".show");
-    EXPECT_EQ(toggle->editable, panel_toggle->editable);
-    EXPECT_NE(toggle->action, panel_toggle->action) << "a tool switch is not a panel switch";
-    EXPECT_TRUE(toggle->payload.is_null()) << "the value says on or off; no slot number is sent";
-  }
-
-  // The lines that count what did not fit.
-  const Widget * more_panels = model.find(ac::kIdMorePanels);
-  const Widget * more_tools = model.find(ac::kIdMoreTools);
-  ASSERT_NE(more_panels, nullptr);
-  ASSERT_NE(more_tools, nullptr);
-  EXPECT_EQ(more_panels->type, WidgetType::ValueDisplay);
-  EXPECT_EQ(more_panels->label, "More panels");
-  EXPECT_EQ(more_panels->binding, "more.panels");
-  EXPECT_EQ(more_panels->visible_binding, "more.panels_show");
-  EXPECT_EQ(more_tools->label, "More tools");
-  EXPECT_EQ(more_tools->binding, "more.tools");
-  EXPECT_EQ(more_tools->visible_binding, "more.tools_show");
-
-  // The pick mode takes its caption from the document, and the always-shown widgets have no
-  // visibility binding.
-  EXPECT_EQ(model.find(ac::kIdPickMode)->binding, "pick.mode");
-  EXPECT_EQ(model.find(ac::kIdPickMode)->label_binding, "pick.caption");
-  for (const char * id : {ac::kIdPickMode, ac::kIdPickConfirm, ac::kIdPickCancel,
-      ac::kIdConnection, ac::kIdPanelsHeader, ac::kIdToolsHeader, ac::kIdPeers, ac::kIdError})
+  const Widget & row = widget_of(model, "cp_status");
+  EXPECT_EQ(row.type, WidgetType::Row);
+  EXPECT_EQ(row.cols, 2);
+  EXPECT_EQ(child_ids(row), (std::vector<std::string>{"cp_conn", "cp_answer"}));
+  const Widget & light = widget_of(model, ac::kIdConnection);
+  EXPECT_EQ(light.type, WidgetType::StatusLight);
+  EXPECT_EQ(light.binding, ac::kPathConnection);
+  EXPECT_TRUE(light.compact);
+  struct Expected
   {
-    EXPECT_TRUE(model.find(id)->visible_binding.empty()) << id;
+    const char * word;
+    qar_ui_model::StatusLevel level;
+    const char * text;
+  };
+  using qar_ui_model::StatusLevel;
+  const Expected expected[] = {
+    {"live", StatusLevel::Ok, "Connected"},
+    {"connecting", StatusLevel::Warning, "Connecting"},
+    {"paused", StatusLevel::Warning, "Paused on the desktop"},
+    {"offline", StatusLevel::Stale, "Not connected"},
+    {"preview", StatusLevel::Neutral, "Offline preview"},
+    {"hub_lost", StatusLevel::Warning, "QAROS Hub not reachable"}};
+  ASSERT_EQ(light.rules.size(), 6u);
+  for (std::size_t i = 0; i < 6; ++i) {
+    EXPECT_EQ(light.rules[i].equals, UiValue(expected[i].word)) << i;
+    EXPECT_EQ(light.rules[i].level, expected[i].level) << i;
+    EXPECT_EQ(light.rules[i].text, expected[i].text) << i;
   }
-
-  // The state widgets read the paths the document has.
-  const Widget * light = model.find(ac::kIdConnection);
-  ASSERT_NE(light, nullptr);
-  EXPECT_EQ(light->type, WidgetType::StatusLight);
-  EXPECT_EQ(light->label, "QarOS");
-  EXPECT_EQ(light->binding, "status.connection");
-  ASSERT_EQ(light->rules.size(), 5u);
-  EXPECT_EQ(light->rules[0].equals, UiValue("live"));
-  EXPECT_EQ(light->rules[0].level, qar_ui_model::StatusLevel::Ok);
-  EXPECT_EQ(light->rules[0].text, "Connected");
-  EXPECT_EQ(light->rules[1].equals, UiValue("connecting"));
-  EXPECT_EQ(light->rules[1].level, qar_ui_model::StatusLevel::Warning);
-  EXPECT_EQ(light->rules[1].text, "Connecting");
-  EXPECT_EQ(light->rules[2].equals, UiValue("paused"));
-  EXPECT_EQ(light->rules[2].level, qar_ui_model::StatusLevel::Warning);
-  EXPECT_EQ(light->rules[2].text, "Paused on the desktop");
-  EXPECT_EQ(light->rules[3].equals, UiValue("offline"));
-  EXPECT_EQ(light->rules[3].level, qar_ui_model::StatusLevel::Stale);
-  EXPECT_EQ(light->rules[3].text, "Not connected");
-  EXPECT_EQ(light->rules[4].equals, UiValue("preview"));
-  EXPECT_EQ(light->rules[4].level, qar_ui_model::StatusLevel::Neutral);
-  EXPECT_EQ(light->rules[4].text, "Offline preview");
-  EXPECT_EQ(model.find(ac::kIdPeers)->binding, "status.peers");
-  EXPECT_EQ(model.find(ac::kIdPeers)->label, "Peers");
-  EXPECT_EQ(model.find(ac::kIdError)->binding, "status.error");
-  EXPECT_EQ(model.find(ac::kIdError)->label, "Last error");
-  EXPECT_EQ(model.find(ac::kIdPanelsHeader)->label, "Panels in AR");
-  EXPECT_EQ(model.find(ac::kIdToolsHeader)->label, "AR tools");
+  const Widget & answer = widget_of(model, ac::kIdAnswer);
+  EXPECT_EQ(answer.type, WidgetType::Label);
+  EXPECT_EQ(answer.label_binding, ac::kPathAnswer);
 }
 
-TEST(ArControlPageModel, InitialDocumentHidesEverySlot)
+TEST(ArControlPageModel, TheNoticeRowKeepsOneTouchTargetAndHoldsThePickStripOrTheLine)
 {
   const UiModel model = make_ar_control_page_model();
-  const UiValue document = make_ar_control_initial_document();
-  EXPECT_EQ(model.initial_data, document) << "the page starts from this document";
+  const Widget & notice = widget_of(model, "cp_notice");
+  EXPECT_EQ(notice.type, WidgetType::Column);
+  EXPECT_EQ(notice.min_rows, 1);
+  EXPECT_EQ(child_ids(notice), (std::vector<std::string>{"cp_pick_strip", "cp_notice_line"}));
 
-  EXPECT_EQ(*document_value(document, "status.connection"), UiValue("offline"));
-  EXPECT_EQ(*document_value(document, "status.peers"), UiValue(0));
-  EXPECT_EQ(*document_value(document, "status.error"), UiValue("none"));
-  EXPECT_EQ(*document_value(document, "pick.mode"), UiValue("off"));
-  EXPECT_EQ(*document_value(document, "pick.caption"), UiValue(ac::kCaptionPickOff));
+  const Widget & strip = widget_of(model, "cp_pick_strip");
+  EXPECT_EQ(strip.type, WidgetType::Row);
+  EXPECT_EQ(strip.visible_binding, ac::kPathPickArmed);
+  EXPECT_EQ(
+    child_ids(strip),
+    (std::vector<std::string>{"cp_pick_caption", "cp_pick_confirm", "cp_pick_cancel",
+      "cp_pick_off"}));
+  const Widget & caption = widget_of(model, "cp_pick_caption");
+  EXPECT_EQ(caption.label_binding, ac::kPathPickStripCaption);
+  EXPECT_EQ(caption.weight, 7);
+  const Widget & confirm = widget_of(model, ac::kIdPickConfirm);
+  EXPECT_EQ(confirm.label, "Confirm");
+  EXPECT_EQ(confirm.action, ac::kActionPickConfirm);
+  EXPECT_EQ(confirm.enabled_binding, ac::kPathPickPending);
+  EXPECT_EQ(confirm.weight, 4);
+  EXPECT_EQ(widget_of(model, ac::kIdPickCancel).label, "Cancel");
+  EXPECT_EQ(widget_of(model, ac::kIdPickCancel).weight, 3);
+  EXPECT_EQ(widget_of(model, ac::kIdPickOff).label, "Off");
+  EXPECT_EQ(widget_of(model, ac::kIdPickOff).action, ac::kActionPickOff);
+  EXPECT_EQ(widget_of(model, ac::kIdPickOff).weight, 2);
+  for (const Widget & child : strip.children) {
+    EXPECT_TRUE(child.compact) << child.id;
+  }
+
+  const Widget & line = widget_of(model, ac::kIdNoticeLine);
+  EXPECT_EQ(line.type, WidgetType::StatusLight);
+  EXPECT_EQ(line.binding, ac::kPathNoticeLevel);
+  EXPECT_EQ(line.detail_binding, ac::kPathNoticeText);
+  EXPECT_EQ(line.visible_binding, ac::kPathNoticeShow);
+  EXPECT_EQ(line.rules.size(), 3u);
+}
+
+TEST(ArControlPageModel, ThePanelsTabHasTenSwitchesInFiveRowsOfTwoAndTheQtPanelSizeChoice)
+{
+  const UiModel model = make_ar_control_page_model();
+  const Widget & tab = widget_of(model, "cp_tab_panels");
+  ASSERT_EQ(tab.children.size(), 5u + 1u + 1u);
+  for (std::size_t row = 0; row < 5; ++row) {
+    const Widget & pair = tab.children[row];
+    EXPECT_EQ(pair.id, "cp_prow_" + std::to_string(row));
+    EXPECT_EQ(pair.cols, 2);
+    // A row is shown while its first slot is, so an empty row takes no gap.
+    EXPECT_EQ(pair.visible_binding, ac::panel_path(2 * row, "show"));
+    ASSERT_EQ(pair.children.size(), 2u);
+    for (std::size_t k = 0; k < 2; ++k) {
+      const std::size_t slot = 2 * row + k;
+      const Widget & toggle = pair.children[k];
+      EXPECT_EQ(toggle.id, ac::panel_toggle_id(slot));
+      EXPECT_EQ(toggle.type, WidgetType::Toggle);
+      EXPECT_TRUE(toggle.compact);
+      EXPECT_EQ(toggle.binding, ac::panel_path(slot, "on"));
+      EXPECT_EQ(toggle.label_binding, ac::panel_path(slot, "title"));
+      EXPECT_EQ(toggle.detail_binding, ac::panel_path(slot, "detail"));
+      EXPECT_EQ(toggle.visible_binding, ac::panel_path(slot, "show"));
+      EXPECT_EQ(toggle.action, ac::kActionPanelToggle);
+    }
+  }
+  EXPECT_EQ(tab.children[5].id, "cp_panels_empty");
+  const Widget & size_row = tab.children[6];
+  EXPECT_EQ(child_ids(size_row), (std::vector<std::string>{"cp_ar_label", "cp_ar_copy_size"}));
+  const Widget & size = widget_of(model, ac::kIdArCopySize);
+  EXPECT_EQ(size.binding, ac::kPathArCopySize);
+  EXPECT_EQ(size.action, ac::kActionArCopySize);
+  ASSERT_EQ(size.choices.size(), 2u);
+  EXPECT_EQ(size.choices[0].label, "Enlarged");
+  EXPECT_EQ(size.choices[0].value, UiValue("enlarged"));
+  EXPECT_EQ(size.choices[1].label, "Native");
+  EXPECT_EQ(size.choices[1].value, UiValue("native"));
+  EXPECT_EQ(widget_of(model, "cp_ar_label").label, "Qt panels");
+}
+
+TEST(ArControlPageModel, TheToolsTabHasAGridOfTwelveButtonsAndOneToolWithThreeViews)
+{
+  const UiModel model = make_ar_control_page_model();
+  const Widget & tab = widget_of(model, "cp_tab_tools");
+  EXPECT_EQ(child_ids(tab), (std::vector<std::string>{"cp_tools_grid", "cp_tool_one"}));
+  const Widget & grid = widget_of(model, "cp_tools_grid");
+  EXPECT_EQ(grid.visible_binding, ac::kPathViewToolsLevel);
+  EXPECT_EQ(grid.visible_equals, UiValue("grid"));
+  ASSERT_EQ(grid.children.size(), 6u + 1u);
+  for (std::size_t row = 0; row < 6; ++row) {
+    const Widget & pair = grid.children[row];
+    EXPECT_EQ(pair.cols, 2);
+    EXPECT_EQ(pair.visible_binding, ac::tool_path(2 * row, "show"));
+    for (std::size_t k = 0; k < 2; ++k) {
+      const std::size_t slot = 2 * row + k;
+      const Widget & button = pair.children[k];
+      EXPECT_EQ(button.id, ac::tool_button_id(slot));
+      EXPECT_EQ(button.type, WidgetType::Button);
+      EXPECT_EQ(button.label_binding, ac::tool_path(slot, "title"));
+      EXPECT_EQ(button.detail_binding, ac::tool_path(slot, "detail"));
+      EXPECT_EQ(button.active_binding, ac::tool_path(slot, "armed"));
+      EXPECT_EQ(button.visible_binding, ac::tool_path(slot, "show"));
+      EXPECT_EQ(button.action, ac::kActionToolOpen);
+    }
+  }
+
+  const Widget & one = widget_of(model, "cp_tool_one");
+  EXPECT_EQ(one.visible_equals, UiValue("one"));
+  EXPECT_EQ(
+    child_ids(one),
+    (std::vector<std::string>{"cp_tool_head", "cp_tool_ctrl", "cp_tool_text", "cp_tool_anim"}));
+  EXPECT_EQ(
+    child_ids(widget_of(model, "cp_tool_head")),
+    (std::vector<std::string>{"cp_tool_back", "cp_tool_name", "cp_tool_view3", "cp_tool_view2"}));
+  const Widget & view3 = widget_of(model, ac::kIdToolViewWithControls);
+  EXPECT_EQ(view3.visible_binding, ac::kPathToolHasControls);
+  ASSERT_EQ(view3.choices.size(), 3u);
+  EXPECT_EQ(view3.choices[0].value, UiValue("controls"));
+  EXPECT_EQ(view3.choices[1].value, UiValue("text"));
+  EXPECT_EQ(view3.choices[2].value, UiValue("animation"));
+  const Widget & view2 = widget_of(model, ac::kIdToolViewHelpOnly);
+  EXPECT_EQ(view2.visible_binding, ac::kPathToolHelpOnly);
+  ASSERT_EQ(view2.choices.size(), 2u);
+  EXPECT_EQ(view2.choices[0].value, UiValue("text"));
+  EXPECT_EQ(view3.binding, ac::kPathViewToolView);
+  EXPECT_EQ(view2.binding, ac::kPathViewToolView);
+  EXPECT_EQ(widget_of(model, ac::kIdToolBack).label, "<");
+  // The three views are containers shown by the view word.
+  EXPECT_EQ(widget_of(model, "cp_tool_ctrl").visible_equals, UiValue("controls"));
+  EXPECT_EQ(widget_of(model, "cp_tool_text").visible_equals, UiValue("text"));
+  EXPECT_EQ(widget_of(model, "cp_tool_anim").visible_equals, UiValue("animation"));
+  for (const char * id : {"cp_tool_ctrl", "cp_tool_text", "cp_tool_anim"}) {
+    EXPECT_EQ(widget_of(model, id).visible_binding, ac::kPathViewToolView) << id;
+  }
+}
+
+TEST(ArControlPageModel, TheControlsOfAToolKeepTheIdsOfThePickBlock)
+{
+  const UiModel model = make_ar_control_page_model();
+  const Widget & controls = widget_of(model, "cp_tool_ctrl");
+  const Widget & arm = widget_of(model, ac::kIdPickArm);
+  EXPECT_EQ(arm.action, ac::kActionPickArm);
+  ASSERT_EQ(arm.choices.size(), 2u);
+  EXPECT_EQ(arm.choices[0].label, "Off");
+  EXPECT_EQ(arm.choices[0].value, UiValue("off"));
+  EXPECT_EQ(arm.choices[1].label, "Armed");
+  EXPECT_EQ(arm.choices[1].value, UiValue("armed"));
+  EXPECT_EQ(arm.binding, ac::kPathToolArmed);
+  EXPECT_EQ(widget_of(model, "cp_pick_caption2").label_binding, ac::kPathPickCaption);
+
+  // The switch "Auto-confirm" stands beside the choice, in the same row.
+  const Widget & auto_confirm = widget_of(model, ac::kIdPickAutoConfirm);
+  EXPECT_EQ(auto_confirm.type, WidgetType::Toggle);
+  EXPECT_TRUE(auto_confirm.compact);
+  EXPECT_EQ(auto_confirm.label, "Auto-confirm");
+  EXPECT_EQ(auto_confirm.binding, ac::kPathPickAutoConfirm);
+  EXPECT_EQ(auto_confirm.action, ac::kActionPickAutoConfirm);
+  EXPECT_TRUE(auto_confirm.visible_binding.empty()) << "shown on the page of every pick tool";
+
+  const Widget & topic = widget_of(model, ac::kIdPickTopic);
+  EXPECT_EQ(topic.label, "Publishes to");
+  EXPECT_EQ(topic.binding, ac::kPathPickTopic);
+  EXPECT_EQ(topic.visible_binding, ac::kPathPickTopicShow);
+  for (std::size_t slot = 0; slot < ac::kPickTopicSlots; ++slot) {
+    const Widget & toggle = widget_of(model, ac::pick_topic_toggle_id(slot));
+    EXPECT_EQ(toggle.type, WidgetType::Toggle);
+    EXPECT_TRUE(toggle.compact);
+    EXPECT_EQ(toggle.binding, ac::pick_topic_path(slot, "on"));
+    EXPECT_EQ(toggle.label_binding, ac::pick_topic_path(slot, "title"));
+    EXPECT_EQ(toggle.visible_binding, ac::pick_topic_path(slot, "show"));
+    EXPECT_EQ(toggle.action, ac::kActionPickTopic);
+  }
+  // Two rows of two.
+  EXPECT_EQ(controls.children.size(), 1u + 1u + 1u + 1u + 2u + 1u);
+  EXPECT_EQ(child_ids(widget_of(model, "cp_pick_trow_0")),
+    (std::vector<std::string>{"cp_pick_topic_0", "cp_pick_topic_1"}));
+  const Widget & more = widget_of(model, ac::kIdMoreTopics);
+  EXPECT_EQ(more.label, "More topics on the desktop:");
+  EXPECT_EQ(more.binding, ac::kPathMoreTopics);
+  EXPECT_EQ(more.visible_binding, ac::kPathMoreTopicsShow);
+  EXPECT_TRUE(more.compact);
+}
+
+TEST(ArControlPageModel, TheNoticeOfAnotherArmedModeIsThreeBoundLinesAtTheTopOfTheControls)
+{
+  const UiModel model = make_ar_control_page_model();
+  const Widget & controls = widget_of(model, "cp_tool_ctrl");
+  ASSERT_FALSE(controls.children.empty());
+  const Widget & notice = controls.children[0];
+  EXPECT_EQ(notice.id, ac::kIdPickOther) << "above the choice Off | Armed";
+  EXPECT_EQ(notice.type, WidgetType::Column);
+  EXPECT_EQ(notice.tone, "warn");
+  EXPECT_EQ(notice.visible_binding, ac::kPathPickOtherShow);
+  EXPECT_EQ(
+    child_ids(notice),
+    (std::vector<std::string>{ac::kIdPickOtherTitle, ac::kIdPickOtherLine, ac::kIdPickOtherHint}));
+  const char * const paths[] = {
+    ac::kPathPickOtherTitle, ac::kPathPickOtherLine, ac::kPathPickOtherHint};
+  for (std::size_t i = 0; i < 3; ++i) {
+    EXPECT_EQ(notice.children[i].type, WidgetType::Label);
+    EXPECT_EQ(notice.children[i].label_binding, paths[i]);
+    EXPECT_TRUE(notice.children[i].action.empty()) << "a notice is not pressable";
+  }
+  EXPECT_EQ(controls.children[1].id, "cp_pick_arm_row");
+  EXPECT_EQ(
+    child_ids(controls.children[1]),
+    (std::vector<std::string>{ac::kIdPickArm, ac::kIdPickAutoConfirm}));
+  // The document the page starts with carries the four paths.
+  const qar_ui_model::UiValue initial = make_ar_control_initial_document();
+  for (const char * path : {ac::kPathPickOtherShow, ac::kPathPickOtherTitle,
+      ac::kPathPickOtherLine, ac::kPathPickOtherHint})
+  {
+    qar_ui_model::FieldPath parsed;
+    std::string error;
+    ASSERT_TRUE(qar_ui_model::FieldPath::parse(path, parsed, error)) << path;
+    EXPECT_NE(qar_ui_model::get_path(initial, parsed), nullptr) << path;
+  }
+}
+
+TEST(ArControlPageModel, TheTextViewHasFourLinesAndTheAnimationViewEightPictures)
+{
+  const UiModel model = make_ar_control_page_model();
+  const Widget & text = widget_of(model, "cp_tool_text");
+  ASSERT_EQ(text.children.size(), ac::kHelpLines) << "no heading above the lines";
+  for (std::size_t line = 0; line < ac::kHelpLines; ++line) {
+    const Widget & w = text.children[line];
+    EXPECT_EQ(w.id, "cp_help_" + std::to_string(line));
+    EXPECT_EQ(w.type, WidgetType::Label);
+    EXPECT_EQ(w.label_binding, ac::help_path('l', line));
+    EXPECT_EQ(w.visible_binding, ac::help_path('s', line));
+  }
+
+  const Widget & animations = widget_of(model, "cp_tool_anim");
+  ASSERT_EQ(animations.children.size(), 8u);
+  std::size_t frames = 0;
+  std::size_t index = 0;
+  for (const std::string & id : qar_rviz_streaming::tool_animation_ids()) {
+    const Widget & box = animations.children[index++];
+    EXPECT_EQ(box.id, "cp_animbox_" + id);
+    EXPECT_EQ(box.visible_binding, ac::kPathToolAnim);
+    EXPECT_EQ(box.visible_equals, UiValue(id));
+    ASSERT_FALSE(box.children.empty());
+    EXPECT_EQ(box.children[0].type, WidgetType::Animation);
+    EXPECT_EQ(box.children[0].id, ac::kAnimationIdPrefix + id);
+    frames += box.children[0].frames.size();
+  }
+  EXPECT_EQ(frames, 57u);
+  // Only the still picture has a line of text of its own under it.
+  EXPECT_EQ(widget_of(model, "cp_animbox_still").children.size(), 2u);
+  EXPECT_EQ(widget_of(model, "cp_animbox_pose").children.size(), 1u);
+  EXPECT_EQ(widget_of(model, "cp_help_still").label_binding, ac::help_path('l', 0));
+}
+
+TEST(ArControlPageModel, TheTopicsTabHasTheSwitchesTheFilterTheGroupsAndTheListOfAGroup)
+{
+  const UiModel model = make_ar_control_page_model();
+  const Widget & groups = widget_of(model, "cp_topics_groups");
+  EXPECT_EQ(groups.visible_binding, ac::kPathViewTopicsLevel);
+  EXPECT_EQ(groups.visible_equals, UiValue("groups"));
+  const Widget & tf = widget_of(model, ac::kIdTfOn);
+  EXPECT_EQ(tf.label, "TF tree");
+  EXPECT_EQ(tf.binding, ac::kPathTfOn);
+  EXPECT_EQ(tf.action, ac::kActionTfOn);
+  const Widget & shown = widget_of(model, ac::kIdTopicsShown);
+  EXPECT_EQ(shown.label, "Topics panel");
+  EXPECT_EQ(shown.binding, ac::kPathTopicsPanelOn);
+  EXPECT_EQ(shown.detail_binding, ac::kPathTopicsPanelDetail);
+  EXPECT_EQ(shown.action, ac::kActionTopicsShown);
+  const Widget & filter = widget_of(model, ac::kIdTopicsFilter);
+  EXPECT_EQ(filter.binding, ac::kPathViewTopicsFilter);
+  ASSERT_EQ(filter.choices.size(), 3u);
+  EXPECT_EQ(filter.choices[0].label, "All");
+  EXPECT_EQ(filter.choices[1].label, "With a view");
+  EXPECT_EQ(filter.choices[1].value, UiValue("view"));
+  EXPECT_EQ(filter.choices[2].label, "Chosen");
+  for (std::size_t row = 0; row < 4; ++row) {
+    const Widget & pair = widget_of(model, "cp_grow_" + std::to_string(row));
+    EXPECT_EQ(pair.cols, 2);
+    EXPECT_EQ(pair.visible_binding, ac::group_path(2 * row, "show"));
+    for (std::size_t k = 0; k < 2; ++k) {
+      const Widget & button = pair.children[k];
+      EXPECT_EQ(button.id, ac::group_button_id(2 * row + k));
+      EXPECT_EQ(button.action, ac::kActionGroupOpen);
+      EXPECT_EQ(button.label_binding, ac::group_path(2 * row + k, "title"));
+    }
+  }
+  EXPECT_EQ(widget_of(model, "cp_topics_empty").visible_binding, ac::kPathTopicsEmptyShow);
+
+  const Widget & list = widget_of(model, "cp_topics_list");
+  EXPECT_EQ(list.visible_equals, UiValue("list"));
+  EXPECT_EQ(widget_of(model, ac::kIdGroupBack).label, "< Groups");
+  EXPECT_EQ(widget_of(model, ac::kIdGroupBack).action, ac::kActionGroupBack);
+  EXPECT_EQ(widget_of(model, "cp_group_name").label_binding, ac::kPathListHeading);
+  for (std::size_t slot = 0; slot < ac::kListSlots; ++slot) {
+    const Widget & sub = widget_of(model, ac::sub_group_button_id(slot));
+    EXPECT_EQ(sub.type, WidgetType::Button);
+    EXPECT_EQ(sub.action, ac::kActionGroupOpenSub);
+    EXPECT_EQ(sub.visible_binding, ac::list_path(slot, "is_group"));
+    const Widget & topic = widget_of(model, ac::topic_toggle_id(slot));
+    EXPECT_EQ(topic.type, WidgetType::Toggle);
+    EXPECT_EQ(topic.action, ac::kActionTopicToggle);
+    EXPECT_EQ(topic.binding, ac::list_path(slot, "on"));
+    EXPECT_EQ(topic.label_binding, ac::list_path(slot, "title"));
+    EXPECT_EQ(topic.detail_binding, ac::list_path(slot, "detail"));
+    EXPECT_EQ(topic.visible_binding, ac::list_path(slot, "is_topic"));
+
+    // The row of the entry is shown while the slot holds one; the "Writable" switch stands beside
+    // the topic and is shown for the topics that have a writable view.
+    const Widget & row = widget_of(model, "cp_lrow_" + std::to_string(slot));
+    EXPECT_EQ(row.type, WidgetType::Row);
+    EXPECT_EQ(row.visible_binding, ac::list_path(slot, "show"));
+    EXPECT_EQ(
+      child_ids(row),
+      (std::vector<std::string>{ac::sub_group_button_id(slot), ac::topic_toggle_id(slot),
+        ac::topic_writable_id(slot)}));
+    const Widget & writable = widget_of(model, ac::topic_writable_id(slot));
+    EXPECT_EQ(writable.type, WidgetType::Toggle);
+    EXPECT_TRUE(writable.compact);
+    EXPECT_EQ(writable.label, "Writable");
+    EXPECT_EQ(writable.action, ac::kActionTopicWritable);
+    EXPECT_EQ(writable.binding, ac::list_path(slot, "writable"));
+    EXPECT_EQ(writable.visible_binding, ac::list_path(slot, "can_write"));
+  }
+}
+
+TEST(ArControlPageModel, TheFooterIsThePagerOfTheListOnShow)
+{
+  const UiModel model = make_ar_control_page_model();
+  const Widget & footer = widget_of(model, "cp_footer");
+  EXPECT_EQ(footer.visible_binding, ac::kPathFooterShow);
+  EXPECT_EQ(
+    child_ids(footer), (std::vector<std::string>{"cp_page_prev", "cp_page_text", "cp_page_next"}));
+  const Widget & prev = widget_of(model, ac::kIdPagePrev);
+  const Widget & next = widget_of(model, ac::kIdPageNext);
+  EXPECT_EQ(prev.label, "<");
+  EXPECT_EQ(next.label, ">");
+  EXPECT_EQ(prev.action, ac::kActionPage);
+  EXPECT_EQ(next.action, ac::kActionPage);
+  EXPECT_EQ(prev.payload, UiValue("prev"));
+  EXPECT_EQ(next.payload, UiValue("next"));
+  EXPECT_EQ(prev.enabled_binding, ac::kPathFooterPrevOn);
+  EXPECT_EQ(next.enabled_binding, ac::kPathFooterNextOn);
+  EXPECT_EQ(widget_of(model, "cp_page_text").label_binding, ac::kPathFooterText);
+}
+
+TEST(ArControlPageModel, EveryWidgetWithAnActionIsRoutedAndEveryOtherWidgetIsNot)
+{
+  const UiModel model = make_ar_control_page_model();
+  std::size_t with_action = 0;
+  qar_ui_model::walk_widgets(
+    model.root, [&](const Widget & w, const Widget *, std::size_t) {
+      qar_ui_model::ControlBody control;
+      control.control = w.id;
+      control.action = w.action;
+      if (!w.choices.empty()) {
+        control.value = w.choices.front().value;
+      } else if (w.type == WidgetType::Toggle) {
+        control.value = UiValue(true);
+      } else {
+        control.value = w.payload;
+      }
+      const auto routing = route_control_panel_event(control);
+      if (!w.action.empty()) {
+        ++with_action;
+        EXPECT_TRUE(routing.ok) << w.id << ": " << routing.error;
+        EXPECT_NE(routing.command.kind, ControlPanelCommandKind::None) << w.id;
+      } else {
+        EXPECT_FALSE(routing.ok) << w.id << " has no action";
+        EXPECT_NE(routing.error.find("has no action"), std::string::npos) << routing.error;
+      }
+      return qar_ui_model::WalkControl::Continue;
+    });
+  // 4 + 1 + 10 + 10... : the count is pinned so that a widget added without a route shows up.
+  EXPECT_EQ(
+    with_action,
+    1u /*tabs*/ + 3u /*strip buttons*/ + 10u /*panels*/ + 1u /*Qt size*/ + 12u /*tools*/ +
+    1u /*back*/ + 2u /*views*/ + 1u /*arm*/ + 1u /*auto-confirm*/ + 4u /*pick topics*/ +
+    2u /*TF, Topics panel*/ + 1u /*filter*/ + 8u /*groups*/ + 1u /*group back*/ +
+    5u /*sub-groups*/ + 5u /*topics*/ + 5u /*writable*/ + 2u /*pager*/);
+}
+
+TEST(ArControlPageModel, EveryPathThePageReadsIsInTheInitialDocumentAndTheOtherWayRound)
+{
+  const UiModel model = make_ar_control_page_model();
+  std::set<std::string> leaves;
+  collect_leaf_paths(model.initial_data, "", leaves);
+  EXPECT_FALSE(leaves.empty());
+  const std::set<std::string> bound = bound_paths(model);
+  for (const std::string & path : bound) {
+    EXPECT_NE(document_value(model.initial_data, path), nullptr)
+      << path << " is not in the document";
+  }
+  // What the document holds and no widget reads: the mode word, which the host reads back.
+  for (const std::string & leaf : leaves) {
+    if (leaf == ac::kPathPickMode) {
+      continue;
+    }
+    EXPECT_EQ(bound.count(leaf), 1u) << leaf << " is in the document and no widget reads it";
+  }
+}
+
+TEST(ArControlPageModel, TheInitialDocumentIsThePageOfAnOfflineDesktop)
+{
+  const UiValue document = make_ar_control_initial_document();
+  EXPECT_EQ(*document_value(document, ac::kPathConnection), UiValue("offline"));
+  EXPECT_EQ(*document_value(document, ac::kPathViewTab), UiValue("panels"));
+  EXPECT_EQ(*document_value(document, ac::kPathViewToolsLevel), UiValue("grid"));
+  EXPECT_EQ(*document_value(document, ac::kPathViewTopicsLevel), UiValue("groups"));
+  EXPECT_EQ(*document_value(document, ac::kPathViewTopicsFilter), UiValue("all"));
+  EXPECT_EQ(*document_value(document, ac::kPathPickArmed), UiValue(false));
+  EXPECT_EQ(*document_value(document, ac::kPathPickMode), UiValue("off"));
+  EXPECT_EQ(*document_value(document, ac::kPathPickCaption), UiValue(ac::kCaptionPickOff));
+  EXPECT_EQ(*document_value(document, ac::kPathArCopySize), UiValue("enlarged"));
+  EXPECT_EQ(*document_value(document, ac::kPathFooterShow), UiValue(false));
+  EXPECT_EQ(*document_value(document, ac::kPathNoticeShow), UiValue(true));
+  EXPECT_EQ(*document_value(document, ac::kPathNoticeText), UiValue(ac::kNoticeNoLiveSession));
+  EXPECT_EQ(*document_value(document, ac::kPathAnswer), UiValue("Peers: 0"));
   for (std::size_t slot = 0; slot < ac::kPanelSlots; ++slot) {
     EXPECT_EQ(*document_value(document, ac::panel_path(slot, "show")), UiValue(false)) << slot;
     EXPECT_TRUE(document_value(document, ac::panel_path(slot, "title"))->is_null()) << slot;
-    EXPECT_EQ(*document_value(document, ac::panel_path(slot, "on")), UiValue(false)) << slot;
   }
   for (std::size_t slot = 0; slot < ac::kToolSlots; ++slot) {
     EXPECT_EQ(*document_value(document, ac::tool_path(slot, "show")), UiValue(false)) << slot;
-    EXPECT_TRUE(document_value(document, ac::tool_path(slot, "title"))->is_null()) << slot;
-    EXPECT_EQ(*document_value(document, ac::tool_path(slot, "on")), UiValue(false)) << slot;
   }
-  // The page starts offline, so it starts with the line that says why it has no switches.
-  EXPECT_EQ(*document_value(document, "more.panels"), UiValue(ac::kLineNoLiveSession));
-  EXPECT_EQ(
-    *document_value(document, "more.panels"),
-    UiValue("AR panels and tools are switched in a live QarOS session"));
-  EXPECT_EQ(*document_value(document, "more.panels_show"), UiValue(true));
-  EXPECT_EQ(*document_value(document, "more.tools"), UiValue(""));
-  EXPECT_EQ(*document_value(document, "more.tools_show"), UiValue(false));
-
-  // Every path that a widget is bound to is in the document, so that no widget starts without
-  // a value; and every path of the document is bound by exactly one widget binding, so that
-  // nothing is published that the page does not read.
-  std::multiset<std::string> bound;
-  for (const Widget * widget : page_widgets(model)) {
-    for (const std::string * path :
-      {&widget->binding, &widget->label_binding, &widget->visible_binding})
-    {
-      if (path->empty()) {
-        continue;
-      }
-      EXPECT_NE(document_value(document, *path), nullptr) << widget->id << " " << *path;
-      bound.insert(*path);
-    }
-  }
-  std::set<std::string> leaves;
-  collect_leaf_paths(document, "", leaves);
-  // 3 status + 2 pick + 2 topic + 4 x 3 topic switch + 2 more topics + the Qt panel size
-  // + 16 x 3 panel + 8 x 3 tool + 4 more paths.
-  EXPECT_EQ(leaves.size(), 98u);
-  EXPECT_EQ(bound.size(), leaves.size());
-  EXPECT_EQ(std::set<std::string>(bound.begin(), bound.end()), leaves);
-
-  // Every slot starts hidden, the line about the missing session starts shown, and the line
-  // about the tools starts hidden.
-  std::size_t hidden = 0;
-  for (const Widget * widget : page_widgets(model)) {
-    if (widget->visible_binding.empty()) {
-      continue;
-    }
-    const UiValue * show = document_value(document, widget->visible_binding);
-    ASSERT_NE(show, nullptr) << widget->id;
-    EXPECT_EQ(*show, UiValue(widget->id == ac::kIdMorePanels)) << widget->id;
-    if (widget->id != ac::kIdMorePanels) {
-      ++hidden;
-    }
-  }
-  // The slots, the line about the tools, the topic line, its switches and the "more topics" line.
-  EXPECT_EQ(hidden, ac::kPanelSlots + ac::kToolSlots + 1u + 1u + ac::kPickTopicSlots + 1u);
-  EXPECT_EQ(*document_value(document, "more.topics"), UiValue(""));
-  EXPECT_EQ(*document_value(document, "settings.ar_copy_size"), UiValue("enlarged"));
-  EXPECT_EQ(*document_value(document, "pick.topic"), UiValue(""));
-  for (std::size_t slot = 0; slot < ac::kPickTopicSlots; ++slot) {
-    EXPECT_EQ(*document_value(document, ac::pick_topic_path(slot, "show")), UiValue(false));
-    EXPECT_TRUE(document_value(document, ac::pick_topic_path(slot, "title"))->is_null());
-    EXPECT_EQ(*document_value(document, ac::pick_topic_path(slot, "on")), UiValue(false));
-  }
+  // The page is served with it: a page that is served before the first update is not blank.
+  EXPECT_EQ(make_ar_control_page_model().initial_data, document);
 }
 
-TEST(ArControlPageModel, TheTopicBlockFollowsCancel)
+TEST(ArControlPageModel, ThePageRendersWithTheOverlayChromeAndStaysUnderItsBudget)
 {
   const UiModel model = make_ar_control_page_model();
-  // Right after Cancel and before the connection light, so that it stays on the first screen.
-  const std::size_t cancel = index_of(model, ac::kIdPickCancel);
-  EXPECT_EQ(index_of(model, ac::kIdPickTopic), cancel + 1);
-  for (std::size_t slot = 0; slot < ac::kPickTopicSlots; ++slot) {
-    EXPECT_EQ(index_of(model, ac::pick_topic_toggle_id(slot)), cancel + 2 + slot);
+  qar_ui_model::HtmlRenderOptions options;
+  options.chrome = qar_ui_model::PageChrome::Overlay;
+  std::string html;
+  std::vector<qar_ui_model::UiProblem> problems;
+  ASSERT_TRUE(qar_ui_model::render_html_page(model, options, html, problems));
+  EXPECT_TRUE(problems.empty());
+  EXPECT_EQ(html.find("<h1"), std::string::npos);
+  EXPECT_EQ(html.find("class=\"qar-header\""), std::string::npos);
+  EXPECT_NE(html.find("qar-panel-overlay"), std::string::npos);
+  EXPECT_NE(html.find("data-qar-id=\"cp_status\""), std::string::npos);
+  // The whole page is one document: the runtime, the stylesheet, the markup (the 8 animations
+  // stand in it once), the model and the data. 192 KB measured (the runtime carries the list
+  // picker and the component sliders); the bound leaves a little room.
+  EXPECT_LE(html.size(), 200u * 1024u) << html.size();
+  EXPECT_EQ(html.find("\"frames\""), std::string::npos) << "the model block carries no pictures";
+  std::size_t animations = 0;
+  for (const Widget & anim : widget_of(model, "cp_tool_anim").children) {
+    animations += qar_ui_model::render_widget_fragment(anim).size();
   }
-  EXPECT_LT(index_of(model, ac::pick_topic_toggle_id(ac::kPickTopicSlots - 1)),
-    index_of(model, ac::kIdConnection));
-
-  const Widget * line = model.find(ac::kIdPickTopic);
-  ASSERT_NE(line, nullptr);
-  EXPECT_EQ(line->type, WidgetType::ValueDisplay);
-  EXPECT_EQ(line->label, "Publishes to");
-  EXPECT_EQ(line->binding, "pick.topic");
-  EXPECT_EQ(line->visible_binding, "pick.topic_show");
-  EXPECT_TRUE(line->action.empty());
-
-  for (std::size_t slot = 0; slot < ac::kPickTopicSlots; ++slot) {
-    const Widget * toggle = model.find(ac::pick_topic_toggle_id(slot));
-    ASSERT_NE(toggle, nullptr) << slot;
-    EXPECT_EQ(toggle->type, WidgetType::Toggle) << slot;
-    EXPECT_EQ(toggle->action, "cp.pick.topic") << slot;
-    EXPECT_EQ(toggle->binding, "pick.topics.s" + std::to_string(slot) + ".on") << slot;
-    EXPECT_EQ(toggle->label_binding, "pick.topics.s" + std::to_string(slot) + ".title") << slot;
-    EXPECT_EQ(toggle->visible_binding, "pick.topics.s" + std::to_string(slot) + ".show") << slot;
-  }
-  EXPECT_EQ(model.find(ac::pick_topic_toggle_id(ac::kPickTopicSlots)), nullptr);
-}
-
-TEST(ArControlPageModel, PickBlockComesFirst)
-{
-  const UiModel model = make_ar_control_page_model();
-  ASSERT_GE(model.root.children.size(), 3u);
-  EXPECT_EQ(model.root.children[0].id, ac::kIdPickMode);
-  EXPECT_EQ(model.root.children[1].id, ac::kIdPickConfirm);
-  EXPECT_EQ(model.root.children[2].id, ac::kIdPickCancel);
-  // Then the state of the connection, and only then the lists.
-  EXPECT_LT(index_of(model, ac::kIdPickCancel), index_of(model, ac::kIdConnection));
-  EXPECT_LT(index_of(model, ac::kIdConnection), index_of(model, ac::kIdPanelsHeader));
-  EXPECT_LT(index_of(model, ac::kIdPanelsHeader), index_of(model, ac::panel_toggle_id(0)));
-  EXPECT_LT(
-    index_of(model, ac::panel_toggle_id(ac::kPanelSlots - 1)), index_of(model, ac::kIdMorePanels));
-  EXPECT_LT(index_of(model, ac::kIdMorePanels), index_of(model, ac::kIdToolsHeader));
-  EXPECT_LT(index_of(model, ac::kIdToolsHeader), index_of(model, ac::tool_toggle_id(0)));
-  EXPECT_LT(
-    index_of(model, ac::tool_toggle_id(ac::kToolSlots - 1)), index_of(model, ac::kIdMoreTools));
-  EXPECT_LT(index_of(model, ac::kIdMoreTools), index_of(model, ac::kIdPeers));
-  EXPECT_LT(index_of(model, ac::kIdPeers), index_of(model, ac::kIdError));
-  EXPECT_EQ(model.root.children.back().id, ac::kIdError);
-
-  // What the page asks for, as the layout estimate of qar_ui_model puts it (CSS pixels). The
-  // estimate counts every slot as shown, which is the tallest the page gets. The numbers are
-  // recorded in the output; the checks only keep them sane.
-  const qar_ui_model::ArTheme theme = qar_ui_model::ArTheme::dark();
-  const qar_ui_model::PageMetrics all = qar_ui_model::measure_page(model, theme);
-  const qar_ui_model::PageMetrics single = qar_ui_model::measure_page(model, theme, 1);
-  double pick_block = 0.0;
-  for (std::size_t i = 0; i < 3; ++i) {
-    pick_block += qar_ui_model::measure_widget_height(model.root.children[i], theme, 1);
-  }
-  // The page that holds the pick block alone: the block plus the chrome of the page.
-  UiModel block_page = model;
-  block_page.root.children.resize(3);
-  const qar_ui_model::PageMetrics block = qar_ui_model::measure_page(block_page, theme, 1);
-  std::cout << "[ INFO ] measure_page: " << all.width_px << " x " << all.height_px
-            << " px (up to three columns), " << single.width_px << " x " << single.height_px
-            << " px (one column, " << single.widget_count << " widgets); the pick block alone "
-            << pick_block << " px of widgets, " << block.height_px << " px as a page\n";
-  RecordProperty("page_height_px", static_cast<int>(single.height_px));
-  RecordProperty("pick_block_widgets_px", static_cast<int>(pick_block));
-  RecordProperty("pick_block_page_px", static_cast<int>(block.height_px));
-  EXPECT_GT(pick_block, 0.0);
-  EXPECT_GT(block.height_px, pick_block);
-  EXPECT_LT(block.height_px, single.height_px);
-  EXPECT_EQ(single.columns, 1u);
-  EXPECT_EQ(single.widget_count, model.root.children.size());
-  EXPECT_EQ(single.widest_row, 0u) << "no row in the page";
-}
-
-/// The page reduced to the armed pick block: the mode, Confirm, Cancel, optionally the line that
-/// names the topic, the four topic switches and the "more topics" hint (every one of them shown).
-UiModel armed_block_page(const UiModel & model, bool with_topic_line)
-{
-  UiModel block = model;
-  block.root.children.clear();
-  std::vector<std::string> ids = {ac::kIdPickMode, ac::kIdPickConfirm, ac::kIdPickCancel};
-  if (with_topic_line) {
-    ids.push_back(ac::kIdPickTopic);
-  }
-  for (std::size_t slot = 0; slot < ac::kPickTopicSlots; ++slot) {
-    ids.push_back(ac::pick_topic_toggle_id(slot));
-  }
-  ids.push_back(ac::kIdMoreTopics);
-  for (const std::string & id : ids) {
-    block.root.children.push_back(*model.find(id));
-  }
-  return block;
-}
-
-/// Where the armed block ends, in CSS pixels from the top of the page, for a viewport @p width
-/// wide, fitted as the page's script fits it. @p caption_line receives the height of one line of
-/// caption text at that fit.
-double armed_block_bottom_px(
-  const UiModel & model, bool with_topic_line, double width, double * caption_line = nullptr)
-{
-  const qar_ui_model::ViewportFit fit =
-    qar_ui_model::fit_page_to_viewport(model, qar_ui_model::ArTheme::dark(), width);
-  const UiModel block = armed_block_page(model, with_topic_line);
-  // measure_page counts the panel padding on both sides; the bottom edge has only the top one.
-  const double bottom =
-    qar_ui_model::measure_page(block, fit.theme, 1).height_px - fit.theme.padding_px;
-  if (caption_line != nullptr) {
-    *caption_line = fit.theme.small_font_px * qar_ui_model::kPageLineHeight;
-  }
-  return bottom;
-}
-
-TEST(ArControlPageModel, TheArmedPickBlockFitsTheFirstScreen)
-{
-  const UiModel model = make_ar_control_page_model();
-  struct Viewport
+  EXPECT_LE(animations, 64u * 1024u) << animations;
+  std::cout << "ar control page: " << html.size() << " bytes, the animation boxes " << animations
+            << " bytes, runtime " << qar_ui_model::runtime_javascript().size() << ", css "
+            << qar_ui_model::render_theme_css(options.theme).size() << "+"
+            << qar_ui_model::render_primitives_css(options.theme).size() << ", model block "
+            << qar_ui_model::to_value(model).entries().size() << " keys, markup "
+            << qar_ui_model::render_widget_fragment(model.root).size() << "\n";
   {
-    double width;
-    double height;
-  };
-  // The design viewport, and the one that the logs show once the panel has been resized.
-  for (const Viewport viewport : {Viewport{500.0, 500.0}, Viewport{296.0, 282.0}}) {
-    double caption_line = 0.0;
-    const double bottom = armed_block_bottom_px(model, false, viewport.width, &caption_line);
-    std::cout << "[ INFO ] armed pick block " << viewport.width << " x " << viewport.height
-              << ": ends at " << bottom << " px, one wrapped caption line is " << caption_line
-              << " px\n";
-    // For the record: the same block when the line that names a topic outside the switches is
-    // shown as well (a typed topic); it is the rarer case and not pinned.
-    std::cout << "[ INFO ]   with the topic line: "
-              << armed_block_bottom_px(model, true, viewport.width) << " px\n";
-    RecordProperty(
-      "block_bottom_px_" + std::to_string(static_cast<int>(viewport.width)),
-      static_cast<int>(bottom));
-    EXPECT_GT(bottom, 0.0);
-    EXPECT_LE(bottom, viewport.height - caption_line)
-      << "mode, Confirm, Cancel, four topic switches and the hint end inside the first screen, "
-      << "with room for one wrapped caption line, at " << viewport.width << " px";
+    const std::size_t at = html.find("id=\"qar-model\"");
+    const std::size_t end = html.find("</script>", at);
+    std::cout << "model json " << (end - at) << " data json "
+              << (html.find("</script>", html.find("id=\"qar-data\"")) -
+                  html.find("id=\"qar-data\""))
+              << "\n";
   }
+
+  // The Standard chrome renders it as well (a desktop browser, a test).
+  std::string standard;
+  ASSERT_TRUE(qar_ui_model::render_html_page(model, {}, standard, problems));
+  EXPECT_NE(standard.find("<h1 class=\"qar-title\">QAR control</h1>"), std::string::npos);
 }
 
-TEST(ArControlPageModel, TheTopicSwitchesAndTheHintAreCompact)
+TEST(ArControlPageModel, TheSlotCountsAreTheOnesOfTheDesign)
 {
-  const UiModel model = make_ar_control_page_model();
-  for (std::size_t slot = 0; slot < ac::kPickTopicSlots; ++slot) {
-    const Widget * toggle = model.find(ac::pick_topic_toggle_id(slot));
-    ASSERT_NE(toggle, nullptr) << slot;
-    EXPECT_TRUE(toggle->compact) << "the topic name stands inside the switch: " << slot;
-  }
-  const Widget * hint = model.find(ac::kIdMoreTopics);
-  ASSERT_NE(hint, nullptr);
-  EXPECT_TRUE(hint->compact) << "one line, not a readout of its own";
-  EXPECT_EQ(hint->label, "More topics on the desktop:");
-  // The line that names a topic outside the switches and every other toggle keep their layout.
-  EXPECT_FALSE(model.find(ac::kIdPickTopic)->compact);
-  EXPECT_FALSE(model.find(ac::panel_toggle_id(0))->compact);
-  EXPECT_FALSE(model.find(ac::tool_toggle_id(0))->compact);
-
-  // A switch is one touch target high, a plain one a caption row more.
-  const qar_ui_model::ArTheme theme = qar_ui_model::ArTheme::dark();
-  EXPECT_NEAR(
-    qar_ui_model::measure_widget_height(*model.find(ac::pick_topic_toggle_id(0)), theme, 1),
-    theme.touch_target_px, 1e-9);
-  EXPECT_GE(theme.touch_target_px, 64);
-  EXPECT_GT(
-    qar_ui_model::measure_widget_height(*model.find(ac::panel_toggle_id(0)), theme, 1),
-    theme.touch_target_px);
-}
-
-TEST(ArControlPageModel, TheMoreTopicsLineFollowsTheTopicSwitches)
-{
-  const UiModel model = make_ar_control_page_model();
-  // After the last topic switch and before the connection light: the pick block stays together on
-  // the first screen.
-  const std::size_t last = index_of(model, ac::pick_topic_toggle_id(ac::kPickTopicSlots - 1));
-  EXPECT_EQ(index_of(model, ac::kIdMoreTopics), last + 1);
-  EXPECT_LT(index_of(model, ac::kIdMoreTopics), index_of(model, ac::kIdConnection));
-  EXPECT_STREQ(ac::kIdMoreTopics, "cp_more_topics");
-
-  const Widget * line = model.find(ac::kIdMoreTopics);
-  ASSERT_NE(line, nullptr);
-  EXPECT_EQ(line->type, WidgetType::ValueDisplay);
-  EXPECT_EQ(line->label, "More topics on the desktop:");
-  EXPECT_EQ(line->binding, "more.topics");
-  EXPECT_EQ(line->visible_binding, "more.topics_show");
-  EXPECT_TRUE(line->action.empty()) << "it only shows";
-}
-
-TEST(ArControlPageModel, TheQtPanelSizeChoiceStandsBelowThePanelSwitches)
-{
-  const UiModel model = make_ar_control_page_model();
-  const Widget * choice = model.find(ac::kIdArCopySize);
-  ASSERT_NE(choice, nullptr);
-  EXPECT_STREQ(ac::kIdArCopySize, "cp_ar_copy_size");
-  EXPECT_EQ(choice->type, WidgetType::Choice);
-  EXPECT_TRUE(choice->editable);
-  EXPECT_EQ(choice->label, "Qt panels");
-  EXPECT_EQ(choice->binding, "settings.ar_copy_size");
-  EXPECT_EQ(choice->action, "cp.ar_copy.size");
-  EXPECT_STREQ(ac::kActionArCopySize, "cp.ar_copy.size");
-  EXPECT_TRUE(choice->visible_binding.empty()) << "the setting can be chosen at any time";
-  ASSERT_EQ(choice->choices.size(), 2u);
-  EXPECT_EQ(choice->choices[0].label, "Enlarged");
-  EXPECT_EQ(choice->choices[0].value, UiValue("enlarged"));
-  EXPECT_EQ(choice->choices[1].label, "Native");
-  EXPECT_EQ(choice->choices[1].value, UiValue("native"));
-
-  // Below the panel switches and their "more" line, above the AR tools.
-  EXPECT_LT(
-    index_of(model, ac::panel_toggle_id(ac::kPanelSlots - 1)), index_of(model, ac::kIdArCopySize));
-  EXPECT_LT(index_of(model, ac::kIdMorePanels), index_of(model, ac::kIdArCopySize));
-  EXPECT_LT(index_of(model, ac::kIdArCopySize), index_of(model, ac::kIdToolsHeader));
-  // The pick block stays first.
-  EXPECT_LT(index_of(model, ac::kIdMoreTopics), index_of(model, ac::kIdConnection));
-  EXPECT_LT(index_of(model, ac::kIdConnection), index_of(model, ac::kIdArCopySize));
+  EXPECT_EQ(ac::kPanelSlots, 10u);
+  EXPECT_EQ(ac::kToolSlots, 12u);
+  EXPECT_EQ(ac::kGroupSlots, 8u);
+  EXPECT_EQ(ac::kListSlots, 5u);
+  EXPECT_EQ(ac::kHelpLines, 4u);
+  EXPECT_EQ(ac::kPickTopicSlots, 4u);
+  std::size_t slot = 99;
+  EXPECT_TRUE(ac::parse_slot_id("cp_panel_9", ac::kPanelIdPrefix, ac::kPanelSlots, slot));
+  EXPECT_EQ(slot, 9u);
+  EXPECT_FALSE(ac::parse_slot_id("cp_panel_10", ac::kPanelIdPrefix, ac::kPanelSlots, slot));
+  EXPECT_FALSE(ac::parse_slot_id("cp_panel_01", ac::kPanelIdPrefix, ac::kPanelSlots, slot));
+  EXPECT_FALSE(ac::parse_slot_id("cp_panel_", ac::kPanelIdPrefix, ac::kPanelSlots, slot));
+  EXPECT_FALSE(ac::parse_slot_id("cp_panel_1x", ac::kPanelIdPrefix, ac::kPanelSlots, slot));
+  EXPECT_FALSE(ac::parse_slot_id("cp_panel_-1", ac::kPanelIdPrefix, ac::kPanelSlots, slot));
+  EXPECT_EQ(slot, 9u) << "unchanged on a refusal";
+  EXPECT_EQ(ac::group_path(3, "title"), "groups.s3.title");
+  EXPECT_EQ(ac::list_path(4, "is_group"), "list.s4.is_group");
+  EXPECT_EQ(ac::help_path('l', 2), "help.l2");
+  EXPECT_EQ(ac::help_path('s', 0), "help.s0");
 }

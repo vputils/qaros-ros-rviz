@@ -24,6 +24,7 @@
 ///
 /// Rendering is deterministic: same model + options, same bytes.
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -33,9 +34,21 @@
 namespace qar_ui_model
 {
 
+/// @brief The frame around the widgets of the root panel.
+enum class PageChrome : std::uint8_t
+{
+  Standard = 0,  ///< Title and subtitle on top with the page chip beside them, a status line below.
+  /// No title, no subtitle and no status line: the page chip stands in the top-right corner over
+  /// the first row, which keeps 140 design px free on its right. For a panel whose own widgets
+  /// say everything the header would.
+  Overlay
+};
+
 struct HtmlRenderOptions
 {
   ArTheme theme = ArTheme::dark();
+
+  PageChrome chrome = PageChrome::Standard;
 
   /// WebSocket endpoint. Empty: the runtime derives
   /// `ws(s)://<page host>/ws/<panel id>` from the page's own location, and
@@ -66,6 +79,16 @@ bool render_html_page(
 /// @brief The static markup of one widget subtree, exactly as it appears in
 /// the page. Public so golden tests pin it and a server can send partials.
 std::string render_widget_fragment(const Widget & widget);
+
+/// @brief True when the page of @p model needs the rules of @ref render_primitives_css: it uses
+/// a detail, active, indent or enabled binding, a show-when-equal, equal columns, a scroll host,
+/// an animation, a frame, a notice tone or a compact button, choice or status light. A model that
+/// does not renders to the bytes it always did.
+bool model_uses_primitives(const UiModel & model);
+
+/// @brief True when @p model holds a @ref WidgetType::Frame: its page then allows frames of its
+/// own server (`frame-src 'self'`) and the runtime tests that the browser loads one.
+bool model_has_frame(const UiModel & model);
 
 /// @brief The embedded runtime script, for serving separately or testing.
 std::string runtime_javascript();

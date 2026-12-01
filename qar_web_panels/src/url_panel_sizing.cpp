@@ -257,6 +257,19 @@ use_design_viewport(UrlPanelSizing & sizing, double content_css_height)
 }
 
 void
+use_design_viewport(
+  UrlPanelSizing & sizing, double content_css_height, double css_width, double css_height)
+{
+  use_design_viewport(sizing, content_css_height);
+  if (std::isfinite(css_width) && std::isfinite(css_height) && css_width > 0.0 &&
+    css_height > 0.0)
+  {
+    sizing.viewport_css_width = css_width;
+    sizing.viewport_css_height = css_height;
+  }
+}
+
+void
 use_reported_viewport(UrlPanelSizing & sizing, const qar_ui_model::ViewportBody & viewport)
 {
   sizing.viewport_css_width = viewport.css_width;

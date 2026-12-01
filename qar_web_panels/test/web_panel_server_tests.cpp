@@ -298,6 +298,33 @@ TEST_F(WebPanelServerTest, ControlEventsReachTheSinkAndTheSignalAndCanBeAcked)
   EXPECT_EQ(session->diagnostics().controls, 1u);
 }
 
+TEST_F(WebPanelServerTest, HasClientFollowsTheViewerThatSentAControlNotTheCount)
+{
+  start();
+  RecordingSink sink;
+  session->set_control_sink(&sink);
+  WsClient first(ws_url());
+  WsClient second(ws_url());
+  ASSERT_TRUE(first.wait_connected());
+  ASSERT_TRUE(second.wait_connected());
+  ASSERT_TRUE(first.hello());
+  ASSERT_TRUE(second.hello());
+  EXPECT_FALSE(session->has_client(0));
+
+  first.send(qar_ui_model::make_control(2, "speed", "publish:/cmd_vel", "speed", 0.25));
+  ASSERT_TRUE(wait_until([&]() {return sink.events.size() == 1;}));
+  const std::uint64_t first_id = sink.events[0].client_id;
+  EXPECT_NE(first_id, 0u);
+  EXPECT_TRUE(session->has_client(first_id));
+  EXPECT_FALSE(session->has_client(first_id + 99));
+
+  // The viewer that sent the control goes away; the other one stays.
+  first.socket.close();
+  ASSERT_TRUE(wait_until([this]() {return session->client_count() == 1;}));
+  EXPECT_FALSE(session->has_client(first_id)) << "the sender is gone";
+  EXPECT_EQ(session->client_count(), 1u) << "another viewer stays";
+}
+
 TEST_F(WebPanelServerTest, PingIsAnsweredWithPongAndUnknownFramesAreIgnored)
 {
   start();
@@ -480,6 +507,58 @@ TEST_F(WebPanelServerTest, RejectsAModelThatDoesNotRender)
   EXPECT_EQ(server->panels().size(), 1u);
 }
 
+TEST_F(WebPanelServerTest, TheChromeIsChosenPerSessionAndOtherSessionsKeepTheServersOption)
+{
+  start();
+  std::string error;
+  const std::shared_ptr<PanelSession> overlay = server->add_panel(
+    demo_model(), &error, qar_ui_model::PageChrome::Overlay);
+  ASSERT_NE(overlay, nullptr) << error;
+  const std::shared_ptr<PanelSession> second = server->add_panel(demo_model(), &error);
+  ASSERT_NE(second, nullptr) << error;
+
+  EXPECT_FALSE(session->chrome().has_value());
+  EXPECT_FALSE(second->chrome().has_value());
+  ASSERT_TRUE(overlay->chrome().has_value());
+  EXPECT_EQ(*overlay->chrome(), qar_ui_model::PageChrome::Overlay);
+
+  const std::string standard_markup = "<main class=\"qar-panel\" ";
+  const std::string overlay_markup = "<main class=\"qar-panel qar-panel-overlay\" ";
+  const RawReply with_overlay = http_get("/p/" + overlay->token() + "/");
+  ASSERT_EQ(with_overlay.status, 200);
+  EXPECT_NE(with_overlay.body.find(overlay_markup), std::string::npos);
+  EXPECT_EQ(with_overlay.body.find("class=\"qar-title\""), std::string::npos);
+  EXPECT_EQ(with_overlay.body.find("id=\"qar-status\""), std::string::npos);
+
+  for (const std::string & token : {session->token(), second->token()}) {
+    const RawReply standard = http_get("/p/" + token + "/");
+    ASSERT_EQ(standard.status, 200);
+    EXPECT_NE(standard.body.find(standard_markup), std::string::npos);
+    EXPECT_EQ(standard.body.find(overlay_markup), std::string::npos);
+    EXPECT_NE(standard.body.find("class=\"qar-title\""), std::string::npos);
+  }
+}
+
+TEST_F(WebPanelServerTest, ASessionChromeOverridesTheServersOptionBothWays)
+{
+  WebPanelServerConfig config;
+  config.render.chrome = qar_ui_model::PageChrome::Overlay;
+  start(config);
+  std::string error;
+  const std::shared_ptr<PanelSession> standard = server->add_panel(
+    demo_model(), &error, qar_ui_model::PageChrome::Standard);
+  ASSERT_NE(standard, nullptr) << error;
+
+  // The panel made by start() has no chrome of its own: the server's option (Overlay) applies.
+  const RawReply by_option = http_get(page_path());
+  ASSERT_EQ(by_option.status, 200);
+  EXPECT_NE(by_option.body.find("<main class=\"qar-panel qar-panel-overlay\" "), std::string::npos);
+  const RawReply overridden = http_get("/p/" + standard->token() + "/");
+  ASSERT_EQ(overridden.status, 200);
+  EXPECT_NE(overridden.body.find("<main class=\"qar-panel\" "), std::string::npos);
+  EXPECT_NE(overridden.body.find("class=\"qar-title\""), std::string::npos);
+}
+
 TEST(WebPanelServerHosts, DetectsSomethingReachable)
 {
   const std::string host = WebPanelServer::detect_advertised_host();
@@ -582,4 +661,82 @@ TEST_F(WebPanelServerTest, AnOlderPageThatNeverReportsIsNotPenalised)
   EXPECT_EQ(client.frame(1).type, MessageType::Data);
   EXPECT_EQ(session->client_count(), 1u);
   EXPECT_EQ(session->diagnostics().closed_by_policy, 0u);
+}
+
+TEST_F(WebPanelServerTest, APageReportsWhatItsBrowserCanDo)
+{
+  start();
+  QSignalSpy probe_spy(session.get(), &PanelSession::probe_reported);
+  WsClient client(ws_url());
+  ASSERT_TRUE(client.wait_connected());
+  ASSERT_TRUE(client.hello());
+  EXPECT_FALSE(session->last_probe().has_value()) << "nothing is assumed before a page speaks";
+
+  qar_ui_model::ProbeBody body;
+  body.svg = true;
+  body.svg_anim = true;
+  body.inner_scroll = true;
+  body.sticky = false;
+  body.iframe_present = true;
+  body.flex_gap = false;
+  body.boot_ms = 142.0;
+  body.engine = "Ultralight/1.3";
+  client.send(qar_ui_model::make_probe(2, body));
+
+  ASSERT_TRUE(wait_until([&probe_spy]() {return probe_spy.count() == 1;}));
+  ASSERT_TRUE(session->last_probe().has_value());
+  const qar_web_panels::PanelProbeReport & report = *session->last_probe();
+  EXPECT_TRUE(report.probe.svg);
+  EXPECT_FALSE(report.probe.sticky);
+  EXPECT_DOUBLE_EQ(report.probe.boot_ms, 142.0);
+  EXPECT_NE(report.client_id, 0u);
+  EXPECT_EQ(session->diagnostics().probes, 1u);
+  EXPECT_EQ(report.describe(),
+    "engine='Ultralight/1.3' svg=ok svg_anim=ok inner_scroll=ok sticky=no iframe=present "
+    "flexgap=no boot_ms=142");
+  EXPECT_EQ(session->client_count(), 1u) << "the socket is still up";
+  EXPECT_EQ(session->diagnostics().frames_ignored, 0u);
+}
+
+TEST_F(WebPanelServerTest, AMalformedProbeIsIgnoredAndCostsNothing)
+{
+  start();
+  QSignalSpy probe_spy(session.get(), &PanelSession::probe_reported);
+  WsClient client(ws_url());
+  ASSERT_TRUE(client.wait_connected());
+  ASSERT_TRUE(client.hello());
+
+  client.send_raw("{\"v\":1,\"type\":\"probe\",\"seq\":2,\"svg\":\"yes\"}");
+  ASSERT_TRUE(wait_until([this]() {return session->diagnostics().frames_ignored >= 1;}));
+  EXPECT_EQ(probe_spy.count(), 0);
+  EXPECT_FALSE(session->last_probe().has_value());
+  EXPECT_EQ(session->diagnostics().probes, 0u);
+
+  // Still a live, usable session; a good probe afterwards is accepted.
+  qar_ui_model::ProbeBody body;
+  body.svg = true;
+  client.send(qar_ui_model::make_probe(3, body));
+  ASSERT_TRUE(wait_until([&probe_spy]() {return probe_spy.count() == 1;}));
+  EXPECT_EQ(session->client_count(), 1u);
+  EXPECT_EQ(session->diagnostics().closed_by_policy, 0u);
+}
+
+TEST(PanelProbeReportText, ThePrintedLineNamesTheFrameLoadResultOnlyWhenThePageTestedIt)
+{
+  qar_web_panels::PanelProbeReport report;
+  report.probe.svg = true;
+  report.probe.iframe_present = true;
+  report.probe.boot_ms = 90.0;
+  report.probe.engine = "Chrome/144";
+  const std::string untested =
+    "engine='Chrome/144' svg=ok svg_anim=no inner_scroll=no sticky=no iframe=present "
+    "flexgap=no boot_ms=90";
+  EXPECT_EQ(report.describe(), untested);
+
+  report.probe.frame_load = qar_ui_model::FrameLoad::Ok;
+  EXPECT_EQ(report.describe(),
+    "engine='Chrome/144' svg=ok svg_anim=no inner_scroll=no sticky=no iframe=present "
+    "flexgap=no frame_load=ok boot_ms=90");
+  report.probe.frame_load = qar_ui_model::FrameLoad::No;
+  EXPECT_NE(report.describe().find("frame_load=no boot_ms=90"), std::string::npos);
 }

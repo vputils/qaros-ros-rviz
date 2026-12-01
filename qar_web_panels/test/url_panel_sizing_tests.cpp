@@ -813,3 +813,46 @@ TEST(UrlPanelResizeGuard, ARefusedResizeIsNotCountedAndAWidthBelowTheFloorIsRefu
   Guard pinned;
   EXPECT_EQ(pinned.check(kT0, 0.10, 0.10), Verdict::Allowed);
 }
+
+TEST(UrlPanelSizing, TheTallDesignViewportKeepsItsAspectAndTheSquareStaysTheDefault)
+{
+  const ArTheme theme;
+  const UiModel model = form(16);
+
+  UrlPanelSizing square;
+  qar_web_panels::use_design_viewport(square);
+  EXPECT_DOUBLE_EQ(square.viewport_css_width, 500.0);
+  EXPECT_DOUBLE_EQ(square.viewport_css_height, 500.0);
+  const UrlPanelSizeResult square_size = size_url_panel_for(model, theme, square);
+
+  UrlPanelSizing tall;
+  qar_web_panels::use_design_viewport(
+    tall, 0.0, 500.0, qar_web_panels::kTallDesignViewportCssHeight);
+  EXPECT_TRUE(tall.viewport_is_design);
+  EXPECT_DOUBLE_EQ(tall.viewport_css_width, 500.0);
+  EXPECT_DOUBLE_EQ(tall.viewport_css_height, 750.0);
+  const UrlPanelSizeResult tall_size = size_url_panel_for(model, theme, tall);
+
+  // The width is that of the square panel, the height follows the viewport: 750 / 500 within the
+  // millimetre rounding of the size.
+  EXPECT_NEAR(tall_size.size.width_meters, square_size.size.width_meters, 1e-3f);
+  EXPECT_NEAR(
+    static_cast<double>(tall_size.size.height_meters) / tall_size.size.width_meters,
+    750.0 / 500.0, 5e-3);
+  EXPECT_NEAR(tall_size.aspect, 500.0 / 750.0, 5e-3);
+  // 0.825 / 0.55 is 1.5: the aspect of the Topics panel of the design.
+  EXPECT_NEAR(750.0 / 500.0, 0.825 / 0.55, 2e-3);
+  EXPECT_NE(tall_size.note.find("design viewport"), std::string::npos);
+}
+
+TEST(UrlPanelSizing, ADesignViewportThatIsNoPositiveNumberLeavesTheSquareOne)
+{
+  const double bad[][2] = {{0.0, 750.0}, {500.0, -1.0}, {500.0, 0.0}, {std::nan(""), 750.0}};
+  for (const auto & b : bad) {
+    UrlPanelSizing sizing = reported(239.0, 749.0, 1800.0);
+    qar_web_panels::use_design_viewport(sizing, 0.0, b[0], b[1]);
+    EXPECT_DOUBLE_EQ(sizing.viewport_css_width, 500.0) << b[0] << " x " << b[1];
+    EXPECT_DOUBLE_EQ(sizing.viewport_css_height, 500.0) << b[0] << " x " << b[1];
+    EXPECT_TRUE(sizing.viewport_is_design);
+  }
+}

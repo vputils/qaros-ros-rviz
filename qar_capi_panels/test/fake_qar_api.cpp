@@ -142,10 +142,14 @@ struct FakeQarApi::State
     bool active = true;
   };
 
-  /// A subscription to the gesture events of a GUI panel (only counted).
+  /// A subscription to the gesture events of a GUI panel.
   struct PanelGestureSubscription
   {
     FakeToken * token = nullptr;
+    qar_gui_panel_gesture_event_callback_t callback = nullptr;
+    void * user = nullptr;
+    QarGuiPanelId id{};
+    int running = 0;
     bool active = true;
   };
 
@@ -448,6 +452,11 @@ void end_subscriptions(FakeToken * token)
         }
       }
       for (const auto & sub : g_state->gesture_subs) {
+        if (sub.token == token && sub.running > 0) {
+          return false;
+        }
+      }
+      for (const auto & sub : g_state->panel_gesture_subs) {
         if (sub.token == token && sub.running > 0) {
           return false;
         }
@@ -1495,6 +1504,7 @@ QarResult fake_gui_panels_get_or_create(
   FakeQarApi::State::PanelRecord panel;
   panel.id = id;
   panel.info.common_name = name;
+  panel.info.display_name = init->display_name != nullptr ? init->display_name : "";
   panel.info.size = init->size;
   panel.info.pose = init->pose;
   for (const auto * header = static_cast<const QarStructureHeader *>(init->header.next);
@@ -1556,6 +1566,15 @@ QarResult fake_gui_panels_set_state(QarSession *, const QarGuiPanelId * id, QarG
       [state](FakeQarApi::State::PanelRecord & panel) { panel.info.state = state; });
 }
 
+QarResult fake_gui_panels_change_display_name(
+  QarSession *, const QarGuiPanelId * id, const char * display_name)
+{
+  return change_panel("gui_panels_change_display_name", id,
+      [display_name](FakeQarApi::State::PanelRecord & panel) {
+        panel.info.display_name = display_name != nullptr ? display_name : "";
+      });
+}
+
 QarResult fake_gui_panels_close_panel(QarSession *, const QarGuiPanelId * id)
 {
   return change_panel("gui_panels_close_panel", id,
@@ -1593,9 +1612,36 @@ QarResult fake_gui_panels_update_visible_to(
       [](FakeQarApi::State::PanelRecord &) {});
 }
 
+/// What a gesture handle of a GUI panel points at.
+struct PanelGestureObject
+{
+  FakePanelGesture gesture;
+};
+
+PanelGestureObject * as_panel_gesture(QarGuiPanelGesture * handle)
+{
+  return reinterpret_cast<PanelGestureObject *>(handle);
+}
+
+QarResult fake_gui_panel_gesture_get_lifecycle(
+  QarGuiPanelGesture * handle, QarPeerId * out_source, uint64_t * out_gesture_id)
+{
+  *out_source = as_panel_gesture(handle)->gesture.source;
+  *out_gesture_id = as_panel_gesture(handle)->gesture.gesture_id;
+  return ok_result();
+}
+
+QarResult fake_gui_panel_gesture_get_classification(
+  QarGuiPanelGesture * handle, QarGuiPanelGestureKind * out_kind, QarGesturePhase * out_phase)
+{
+  *out_kind = as_panel_gesture(handle)->gesture.kind;
+  *out_phase = as_panel_gesture(handle)->gesture.phase;
+  return ok_result();
+}
+
 QarResult fake_gui_panels_subscribe_all_gesture_events(
-  QarSession *, const QarGuiPanelId *, qar_gui_panel_gesture_event_callback_t, void *,
-  QarCancelToken * token)
+  QarSession *, const QarGuiPanelId * id, qar_gui_panel_gesture_event_callback_t callback,
+  void * user, QarCancelToken * token)
 {
   record("gui_panels_subscribe_all_gesture_events");
   if (const int gone = hub_gate()) {
@@ -1608,6 +1654,9 @@ QarResult fake_gui_panels_subscribe_all_gesture_events(
   std::lock_guard<std::mutex> lock(g_state->mutex);
   FakeQarApi::State::PanelGestureSubscription sub;
   sub.token = reinterpret_cast<FakeToken *>(token);
+  sub.callback = callback;
+  sub.user = user;
+  sub.id = *id;
   g_state->panel_gesture_subs.push_back(sub);
   return ok_result();
 }
@@ -2060,6 +2109,7 @@ FakeQarApi::FakeQarApi() : state_(std::make_unique<State>())
   g_qar_gui_panels_api.gui_panels_get_or_create = &fake_gui_panels_get_or_create;
   g_qar_gui_panels_api.gui_panels_update_pose = &fake_gui_panels_update_pose;
   g_qar_gui_panels_api.gui_panels_change_size = &fake_gui_panels_change_size;
+  g_qar_gui_panels_api.gui_panels_change_display_name = &fake_gui_panels_change_display_name;
   g_qar_gui_panels_api.gui_panels_set_state = &fake_gui_panels_set_state;
   g_qar_gui_panels_api.gui_panels_close_panel = &fake_gui_panels_close_panel;
   g_qar_gui_panels_api.gui_panels_navigate_to_uri = &fake_gui_panels_navigate_to_uri;
@@ -2067,6 +2117,9 @@ FakeQarApi::FakeQarApi() : state_(std::make_unique<State>())
   g_qar_gui_panels_api.gui_panels_update_visible_to = &fake_gui_panels_update_visible_to;
   g_qar_gui_panels_api.gui_panels_subscribe_all_gesture_events =
     &fake_gui_panels_subscribe_all_gesture_events;
+  g_qar_gui_panels_api.gui_panel_gesture_get_lifecycle = &fake_gui_panel_gesture_get_lifecycle;
+  g_qar_gui_panels_api.gui_panel_gesture_get_classification =
+    &fake_gui_panel_gesture_get_classification;
   g_qar_gui_panels_api.gui_panels_subscribe_panel_updates =
     &fake_gui_panels_subscribe_panel_updates;
   g_qar_gui_panels_api.query_gui_panels_count = &fake_query_gui_panels_count;
@@ -2492,6 +2545,68 @@ void FakeQarApi::deliver_panel_state(const std::string & common_name, QarGuiPane
       for (State::PanelSubscription * sub : targets) {
         PanelHandleObject object{record};
         sub->callback(reinterpret_cast<QarGuiPanel *>(&object), sub->user);
+        {
+          std::lock_guard<std::mutex> lock(state_->mutex);
+          --sub->running;
+        }
+        state_->cv.notify_all();
+      }
+    });
+  library_thread.join();
+}
+
+bool FakeQarApi::set_panel_pose(const std::string & common_name, const QarPose & pose)
+{
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  for (State::PanelRecord & panel : state_->panels) {
+    if (panel.info.common_name == common_name) {
+      panel.info.pose = pose;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool FakeQarApi::forget_panel(const std::string & common_name)
+{
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  for (auto it = state_->panels.begin(); it != state_->panels.end(); ++it) {
+    if (it->info.common_name == common_name) {
+      state_->panels.erase(it);
+      return true;
+    }
+  }
+  return false;
+}
+
+void FakeQarApi::deliver_panel_gesture(
+  const std::string & common_name, const FakePanelGesture & gesture)
+{
+  std::thread library_thread([this, &common_name, &gesture] {
+      std::vector<State::PanelGestureSubscription *> targets;
+      {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        const State::PanelRecord * found = nullptr;
+        for (const State::PanelRecord & panel : state_->panels) {
+          if (panel.info.common_name == common_name) {
+            found = &panel;
+          }
+        }
+        if (found == nullptr) {
+          return;
+        }
+        for (auto & sub : state_->panel_gesture_subs) {
+          if (sub.active && sub.callback != nullptr &&
+            std::memcmp(sub.id.data, found->id.data, sizeof(found->id.data)) == 0)
+          {
+            ++sub.running;
+            targets.push_back(&sub);
+          }
+        }
+      }
+      for (State::PanelGestureSubscription * sub : targets) {
+        PanelGestureObject object{gesture};
+        sub->callback(reinterpret_cast<QarGuiPanelGesture *>(&object), sub->user);
         {
           std::lock_guard<std::mutex> lock(state_->mutex);
           --sub->running;
