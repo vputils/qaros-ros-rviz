@@ -434,10 +434,10 @@ On the tab `"AR tools"` press `"Add from ROS graph..."`. The dialog `"Add from t
 The panel writes a line when it starts the web server of the tools, which happens on the first tool and which says where the pages are served, and a line when the tool exists. The line for the tool has this form:
 
 ```text
-AR TOOL: exposed %1 as '%2' (%3) at %4. The QarOS panel is created on the next tick, off this click.
+AR TOOL: exposed %1 as '%2' (%3) at %4. It is a tab of the Topics panel
 ```
 
-The list of tools shows a row for the topic with its type, and the marks `"[in AR]"` after the QarOS panel exists and `"[writable]"` because you allowed publishing. The readout `"AR tools: none"` changes to a count and the address that serves the pages. In the Visualizer a panel appears with the title `/qar_demo/cmd_vel`: the plugin knows the type `Twist` and lays out a template for it, with a button `STOP` above the sliders `Forward`, `Strafe` and `Turn`, and a button `Publish`. The template is called `velocity-command`.
+The list of tools shows a row for the topic with its type, and the marks `"[tab]"` once the page is a tab of the Topics panel and `"[writable]"` because you allowed publishing. The readout `"AR tools: none"` changes to a count and the address that serves the pages. In the Visualizer the Topics panel appears with a tab for `/qar_demo/cmd_vel`: the plugin knows the type `Twist` and lays out a template for it, with the switch `"Stop when this page goes away"`, the pad of the section `Drive`, a button `STOP` above the sliders `Forward`, `Strafe` and `Turn`, and a button `Publish`. The template is called `velocity-command`.
 
 `STOP` publishes an all-zero command at once, with one press. The sliders only stage values in a draft: `Publish` sends the draft, and it asks for a second press within a short time, because it is the button that commands the robot. Set `Forward` to a value above zero, press `Publish` twice, and read the topic in the second window. The command prints the first message whose forward speed is not zero and ends:
 

@@ -59,7 +59,7 @@ Everything that is not QarOS is installed from a fresh Windows 11 machine, step 
 
 - **A panel in RViz2 that joins the QAROS Hub.** The panel `"Qar Streaming"` joins the Hub when you press `"Connect to QarOS"`, on a thread of its own, so that RViz2 stays responsive; nothing connects when the panel loads.
 - **The live scene for every target.** For every target that the Hub lists and that is online, the plugin renders the scene of RViz2 from the head pose that QarOS reports and sends a colour picture and a depth picture for each eye.
-- **RViz2 panels as AR GUI panels, and an AR control panel.** Any dock of RViz2 can be streamed into AR as a GUI panel, and the page `QAR control` switches the AR panels and the AR tools on and off from inside AR.
+- **RViz2 panels as AR GUI panels, and an AR control panel.** Any dock of RViz2 can be streamed into AR as a GUI panel, and the page `QAR control` has the tabs `Panels`, `Tools` and `Topics`: it switches the AR panels on and off, arms the pick tools and chooses the topics that the Topics panel shows, with pop-out panels, a TF tree and a window shuffle for dialogs, all from inside AR.
 - **ROS 2 graph tools and video in AR.** The panel generates an AR panel for a topic, a service or an action of the ROS 2 graph, and a ROS 2 image topic reaches AR as a video panel.
 - **Picking in AR.** The pointer of the headset publishes a point, a navigation goal, an initial pose or an area on the topics of the tools of RViz2.
 - **Two launchers and an offline preview.** `scripts\run_live_rviz_stream_real.ps1` starts RViz2 with the live panel and without `-Confirm` only prints what it would do; `scripts\run_rviz_with_plugin.ps1` starts an offline preview with simulated peers.

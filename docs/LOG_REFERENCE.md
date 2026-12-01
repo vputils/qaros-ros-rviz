@@ -54,7 +54,10 @@ The lines of the panel itself start with a keyword, and the sections of this pag
 | `LIVE:`, `"QarOS:"`, `"Connected to QarOS:"`, `GEO:`, `NOTE:` | [Connect, invite and session lines](#connect-invite-and-session-lines) |
 | `"PANEL SIZE:"`, `"SETTINGS:"` | [Size and settings lines](#size-and-settings-lines) |
 | `"AR PANEL:"`, `"AR VISIBILITY:"` | [AR panel lines](#ar-panel-lines) and [Hidden Displays panel lines](#hidden-displays-panel-lines) |
-| `TOPICS:`, `GRAPH:`, `"ROS UI:"`, `"AR TOOL:"`, `"AR CONTROL:"` | [AR tool and web lines](#ar-tool-and-web-lines) |
+| `TOPICS:`, `GRAPH:`, `"ROS UI:"`, `"AR TOOL:"`, `"AR CONTROL:"`, `"AR OUTGOING:"`, `"AR VELOCITY:"` | [AR tool and web lines](#ar-tool-and-web-lines) and [The velocity and outgoing lines](#the-velocity-and-outgoing-lines) |
+| `"AR TOPICS:"`, `"AR POP-OUT:"`, `"AR MOTION:"`, `"AR LAYOUT:"`, `"AR BROWSER PROBE:"`, `"AR PANELS:"` | [The Topics panel and pop-out lines](#the-topics-panel-and-pop-out-lines) |
+| `"AR SHUFFLE:"` | [The window shuffle lines](#the-window-shuffle-lines) |
+| `"TF:"` | [The TF lines](#the-tf-lines) |
 | `"AR CONTROL PANEL:"` | [The AR control panel lines](#the-ar-control-panel-lines) |
 | `"TEST MARKERS:"` | [Test marker lines](#test-marker-lines) |
 | `"AR VIDEO:"` | [Video lines](#video-lines) |
@@ -495,7 +498,7 @@ giving up until the target returns
 
 Each line of a frame worker reads the tag, the time, the name of the sender, which is "peer <8 hex digits>" for a 3D sender and "panel '<key>'" for a panel, and then the text. A worker says when it starts and on which thread, writes a line for a call of 250 ms or longer (the first five of each call, then one in a hundred), says once that it waits in a call that has run for one second, says when it is free again, and says when it was left running inside a call and that its handles stay unreleased. The line that ends with "ms twice" says that the frame calls of a sender are paused after two slow calls, and `frame calls resumed after` that they run again; a panel sender writes these two lines, and the line that says that its video sender is left unreleased, with the tag `[qar-panel-adapter]` and the name of the panel in the place of the peer. `create_async gave no answer in` says that a creation of a 3D sender got no answer for 60 seconds and was cancelled, with the number of the attempt and either the time of the next try or that the tries stop until the target returns. The last line of the block says that the runtime asked a 3D sender for no frame while it answered every try with an error: the sender is closed and made again, and the number of seconds is counted from the latest of the creation of the sender, its last frame and the end of its last reconnecting run, so it is close to the number that the strip names. The line is also written when the runtime has answered "reconnecting" for more than 90 seconds, or when the state of the stream, which the sender reads when it finds no frame ready, has been "reconnecting" for that long; the line then says `(the stream state says reconnecting)` in the place of the status code. The line `stream state:` names a change of that state, as one of `connecting`, `waiting_for_receiver`, `streaming`, `paused`, `reconnecting` and `closed`, and the state before it, or `not read` for the first one; the first 20 changes of a stream are written and then every 100th.
 
-The GPU progress gate writes the lines of the next block, all with the tag `[qar-gpu]`: the mode of the gate at the start, the line that says that the GPU has not finished a frame and that RViz frames and the 3D render batch pause (after the fifth close in a run the line ends with the number of the close), the line that says that the GPU finishes frames again, with how many frames and batches were skipped, the line of a probe that dropped older fences, the line of the test switch, and the lines that say that the watch could not make or bind its GL context or could not wait for a fence, in which case the gate is off. The fixed text of the lines has this form:
+The GPU progress gate writes the lines of the next block, all with the tag `[qar-gpu]`: the mode of the gate at the start, the line that says that the GPU has not finished a frame and that RViz frames and the 3D render batch pause (after the fifth close in a run the line ends with the number of the close), the line that says that the GPU finishes frames again, with how many frames and batches were skipped, the line of a probe that dropped older fences, the line of the test switch, and the lines that say that the watch could not make or bind its GL context or could not wait for a fence, in which case the gate is off. The line of the mode ends with the frame rule: RViz keeps at most one frame in flight, which `QAR_GPU_GATE_INFLIGHT=off` lifts. The line that says that the GPU has not finished a frame ends with the reason in parentheses, `(age <n> ms)` for a frame that stayed unfinished for longer than the age limit and `(test)` for the window of the test switch. A frame of RViz that waits for the fence of the previous one is normal on a GPU that is slower than RViz, so the frame rule writes one line, when it first held a frame back and again at every tenfold of the count. The fixed text of the lines has this form:
 ```text
 [qar-gpu] GPU progress gate on (QAR_GPU_GATE=on): RViz frames and the 3D render batch
 [qar-gpu] GPU progress gate off (QAR_GPU_GATE=off): RViz frames and the 3D render batch
@@ -504,10 +507,13 @@ The GPU progress gate writes the lines of the next block, all with the tag `[qar
 [qar-gpu] %s the GPU finishes frames again after %.1f s; %llu RViz frame(s) and %llu
 [qar-gpu] %s a probe fence finished while %llu older fence(s) stayed unfinished; they
 [qar-gpu] %s the GPU watch could not bind its GL context (err=%d); the gate is off
+RViz keeps at most %d frame(s) in flight (QAR_GPU_GATE_INFLIGHT=on)
+RViz in-flight frames are not limited (QAR_GPU_GATE_INFLIGHT=off)
+[qar-gpu] %s the frame rule held RViz's next frame back %llu time(s) so far (at most %d
 [qar-gpu] %s the GPU watch could not wait for a fence; the gate is off
 ```
 
-The stall watchdog is a thread of the panel that wakes four times a second and does not touch Qt, Ogre or QAROS. When the render tick of the panel has not run for 3 seconds, it writes a `[qar-stall]` line with the length of the gap and the last step that the Qt thread reported (the steps are the stages of the tick, and `outside the plugin tick` when the thread was not in the tick at all); when the ticks come back it writes one more line with the whole length of the gap. With `QAR_STALL_DUMP` on it also writes one minidump of the process after 5 seconds and says where. The panel itself writes the lines that start with `STALL:`: that the watchdog is on, whether the frames of RViz are named in a stall line (they are when Ogre calls its frame listeners), and, once the ticks are back, what the Qt thread was doing, with the same words as the heartbeat field `max_gap`. The exit guard writes a `[qar-exit]` line when it ends RViz because the exit did not finish in time. The fixed text of the lines has this form:
+The stall watchdog is a thread of the panel that wakes four times a second and does not touch Qt, Ogre or QAROS. When the render tick of the panel has not run for 3 seconds, it writes a `[qar-stall]` line with the length of the gap and the last step that the Qt thread reported (the steps are the stages of the tick, and `outside the plugin tick` when the thread was not in the tick at all); when the ticks come back it writes one more line with the whole length of the gap. With `QAR_STALL_DUMP` on it also writes one minidump of the process after 5 seconds and says where. The panel itself writes the lines that start with `STALL:`: that the watchdog is on, whether the frames of RViz are named in a stall line (they are when Ogre calls its frame listeners), and, once the ticks are back, what the Qt thread was doing, with the same words as the heartbeat field `max_gap`. A gap of at least 250 ms, and of at least two and a half tick periods, that ends by itself, below the stall limit, is reported as a short stall by the thread of the watchdog, at most once a second, and names the longest step that the Qt thread was in; the heartbeat names the same step behind `max_gap=` when its gap agrees. The exit guard writes a `[qar-exit]` line when it ends RViz because the exit did not finish in time. The fixed text of the lines has this form:
 ```text
 [qar-stall]
  Qt thread has not ticked for
@@ -755,12 +761,13 @@ SETTINGS: saved the AR state: %1 panel(s), %2 tool(s), %3 watched topic(s)
 SETTINGS: read the AR state: %1 panel(s), %2 tool(s), %3 watched topic(s)
 TOPICS: restored the watched topic %1 [%2] from the RViz config
 AR TOOL: restored %1 [%2] from the RViz config (%3, %4 in AR)
-AR TOOL: %1 is hidden in AR, as the RViz config says
+AR TOOL: %1 [%2] restored read-only: %3
+AR TOOL: %1 [%2] not restored: %3
 QarOS: restoring %1 AR panel(s) saved in the RViz config
 QarOS: AR panel '%1' not restored: %2
 ```
 
-The line `saved` is written at every save, and the line `read` when a load found a record that is not empty. The watched topics and the tools come back as soon as RViz has its display context; the line of a tool names its publish flag, `writable` or `read-only`, and whether it is shown or hidden in AR, and a tool that cannot be made, for example because its message package is not installed, writes `AR TOOL: %1 [%2] not restored: %3` with the reason. The panels come back after the first connect, once a receiver streams, one for each render tick, and the line about restoring gives their number; a panel that cannot be started writes a line that says it was not restored, with the reason, which is `no such panel in RViz` for a window that is not in RViz, and a panel that did start writes `QarOS: restored AR panel '%1'`. When the record says that the copy of the Displays panel was off, the start on connect writes that in the line `AR PANEL: the hidden Displays panel is not started on connect` with the reason `the RViz config says the copy was off in AR`.
+The line `saved` is written at every save, and the line `read` when a load found a record that is not empty. The watched topics and the tools come back as soon as RViz has its display context; the line of a tool names its publish flag, `writable` or `read-only`, and whether it is shown or hidden in AR, and a tool that cannot be made, for example because its message package is not installed, writes `AR TOOL: %1 [%2] not restored: %3` with the reason. A tool whose type cannot be written any more comes back read-only, and `AR TOOL: %1 [%2] restored read-only: %3` gives the reason. The panels come back after the first connect, once a receiver streams, one for each render tick, and the line about restoring gives their number; a panel that cannot be started writes a line that says it was not restored, with the reason, which is `no such panel in RViz` for a window that is not in RViz, and a panel that did start writes `QarOS: restored AR panel '%1'`. When the record says that the copy of the Displays panel was off, the start on connect writes that in the line `AR PANEL: the hidden Displays panel is not started on connect` with the reason `the RViz config says the copy was off in AR`.
 
 ### AR visibility lines
 
@@ -908,10 +915,10 @@ the kept QarOS panel of this size is shown again (no new panel, no
 re-subscribed for AR gestures: id='
 ```
 
-A page panel of an earlier session that is visible and gets another page is hidden first, and a read of the record of a panel never writes the URL. The fixed text of these lines, and of the lines of the AR control panel that follow, has this form:
+A page panel of an earlier session that is visible and gets another page is hidden first, or hidden because it starts hidden, and a read of the record of a panel never writes the URL. The fixed text of these lines, and of the lines of the AR control panel that follow, has this form:
 
 ```text
-hidden before its page is changed (it was VISIBLE)
+ (it was VISIBLE)
  runtime record:
 AR CONTROL PANEL: Visualizer restart suspected (
 ); re-reading the panel
@@ -939,24 +946,16 @@ GRAPH: no ROS node, or nothing visible on the graph.
 GRAPH: refresh failed — %1
 ROS UI: graph discovery + topic/service/action bridges live on RViz's node.
 AR TOOL: panel server listening on %1:%2 (a wrong or missing token is a 404).
-AR TOOL: exposed %1 as '%2' (%3) at %4. The QarOS panel is created on the next tick, off this click.
+AR TOOL: exposed %1 as '%2' (%3) at %4. It is a tab of the Topics panel
 AR TOOL: %1 — %2.
-AR TOOL: opened %1 in AR at %2 — %3.
-AR TOOL: %1 is served but not in AR yet — %2
-AR TOOL: %1 will be re-opened on the next tick.
-AR TOOL: %1 will be shown again on the next tick.
-AR TOOL: %1 will be hidden on the next tick.
-AR TOOL: %1 was closed in AR
-AR TOOL: %1 is shown in AR again
-AR TOOL: %1 reuses its parked QarOS panel (no new QarOS panel).
+AR TOOL: %1 is shown in the Topics panel.
+AR TOOL: %1 is hidden in the Topics panel; its tab is kept.
 AR TOOL: retired %1.
-AR TOOL: retired %1; it had no QarOS panel yet, so nothing was closed or parked.
-AR TOOL: retired %1; its QarOS panel is parked (hidden in AR) until the session ends.
-AR TOOL: retired %1; its QarOS panel could not be hidden (%2), so it stays visible and is kept until the session ends.
+AR TOOL: retired %1; its tab left the Topics panel.
 AR TOOL: copied %1
 ```
 
-The line that says exposed names the template that laid the tool out, and the line after it, `AR TOOL: %1 — %2.`, carries the size note: the size of the panel in metres and the number of columns, which the plugin recomputes when a page reports its viewport and writes when the size moved by more than 5 mm; the size comes from a fixed design viewport of 500 by 500 CSS pixels and not from the viewport that the page reports, so the note reads `"css px (design viewport)"`. A tool that is served and not in AR yet waits, and the line is written once. The line `"was closed in AR"` is written once when the last report of QAROS for the AR panel of a tool says closed, which is when the person closed it in AR, and the line `"is shown in AR again"` once when a later report says otherwise; the plugin closes, hides and makes nothing because of either line, and the row of the tool in the list of AR panels shows `"closed in AR"` in between. Neither line has been seen in a live session. With hiding on, which is the default, `"Re-open in AR"` and the switches of the AR control panel show and hide the QarOS panel of a tool, and `"Remove tool"` hides it and keeps it until the session ends. The lines `"will be shown again"` and `"will be hidden"` say what the next tick will do, and the lines of the [AR visibility](#ar-visibility-lines) say what it did. A removed tool says what became of its panel: it had none, it is parked and hidden in AR, or QarOS refused the hide, in which case the panel stays visible and is kept; a tool that is exposed again takes over the parked panel and the line says that no new QarOS panel is made. Without hiding, `"Re-open in AR"` closes the panel and makes a new one on the next tick, and `"Remove tool"` closes it. The page reports its viewport and the panel refuses a control that it does not understand with these lines; each line has this form:
+The line that says exposed names the template that laid the tool out and says that the tool is a tab of the Topics panel, for which no QarOS panel is made. The line after it, `AR TOOL: %1 — %2.`, carries the note of the size of the page, which comes from a fixed design viewport and not from the viewport that the page reports. `"Re-open in AR"` and the switch `"Show in AR"` of the list show the tab again and write the first of the next two lines, and `"Hide in AR"` writes the second; `"Remove tool"` writes `AR TOOL: retired %1.` and, for a tool that has a tab, the longer line that says that its tab left the Topics panel. The page reports its viewport and the panel refuses a control that it does not understand with these lines; each line has this form:
 
 ```text
 [qar-web] %1
@@ -969,7 +968,7 @@ AR TOOL: could not expose %1 — %2
 %1 resized %2 times in %3 s - size held at %4
 ```
 
-The line that starts with `[qar-web]` reports the viewport that the page was laid out into: its CSS size, the pixel ratio, the size of its content and of its root, and the reason for the report. A resize guard keeps a size that changes without end from reaching QarOS: after three resizes within ten seconds the panel keeps its size and the first refusal is written once, and a width below the floor is refused in the same way. The lines name the tool as `"AR TOOL: '"` and an instance of the AR control panel as `"AR CONTROL PANEL: instance '"` in front of the text.
+The line that starts with `[qar-web]` reports the viewport that the page was laid out into: its CSS size, the pixel ratio, the size of its content and of its root, and the reason for the report. A resize guard keeps a size that changes without end from reaching QarOS: after three resizes within ten seconds the panel keeps its size and the first refusal is written once, and a width below the floor is refused in the same way. The lines name an instance of the AR control panel as `"AR CONTROL PANEL: instance '"` in front of the text.
 
 When RViz ends, the panel releases the entities that it made on the node of RViz, which are those of the AR tools, the publisher of the picks, the bridges, the graph discovery and the geolocation subscription, and then its callback group. If it had made a group, it writes one of these lines; each line has this form:
 
@@ -988,7 +987,102 @@ A tool writes one line when it is made, which says whether it can publish and wh
 AR TOOL: %1 [%2] exposed %3 (%4; %5)
 ```
 
-`%3` is `writable` or `read-only`, `%4` is the reason that the rule of the type gives, such as `one switch` or `a number needs a keyboard`, and `%5` is `default` when the rule decided and `chosen` when you changed the box of the dialog or pressed `"Allow publishing"` or `"Make read-only"`. When a press of that button cannot make the new tool, the line `AR TOOL: could not make %1 %2 - %3` gives the reason and the old tool is made again. A tool that takes over the panel of its predecessor writes `AR TOOL: %1 stays hidden in AR, as it was.` when it was hidden.
+`%3` is `writable` or `read-only`, `%4` is the reason that the rule of the type gives, such as `one switch` or `a slider`, and `%5` is `default` when the rule decided and `chosen` when you changed the box of the dialog or pressed `"Allow publishing"` or `"Make read-only"`. When a press of that button cannot make the new tool, the line `AR TOOL: could not make %1 %2 - %3` gives the reason and the old tool is made again.
+
+### The Topics panel and pop-out lines
+
+The Topics panel writes its lines with the keywords `"AR TOPICS:"`, `"AR LAYOUT:"` and `"AR POP-OUT:"`, and the motion of a panel in the ring with `"AR MOTION:"`. The page of the panel is made once, in the policy `frames`, and the lines say which policy is in force and where the setting came from, that the page is served with its 12 frames, and, for each tab, the frame it takes and how long that frame took to show data. A change of the setting while a session runs is named and takes effect at the next connect. Each line has this form:
+
+```text
+AR TOPICS: policy %1 (from %2)
+AR TOPICS: the page with %1 frames is served (%2 bytes); it is made once and the
+AR TOPICS: tab -> %1 (%2) in %3 ms
+AR TOPICS: tab %1 (%2) in frame %3
+AR TOPICS: frame %1 %2 ready after %3 ms (viewer %4 ms, first data %5 ms)
+AR TOPICS: frame %1 freed (%2 removed)
+AR TOPICS: the browser cannot load frames; using %1
+AR TOPICS: %1 added with its writable view
+AR TOPICS: %1 is %2 in the Topics panel
+AR TOPICS: removed %1 from the Topics panel
+AR TOPICS: refused '%1' - %2
+AR TOPICS: panel size %1 x %2 m - %3.
+AR TOPICS: viewport height / width %1 (tall panel, expected 1.44 +- 3 %): %2
+AR TOPICS: a page of the Topics panel could not be updated - %1
+AR TOPICS: restoring %1 tab(s) from the RViz config, %2 of them popped out, the
+AR BROWSER PROBE: %1 %2
+```
+
+The line `AR BROWSER PROBE:` gives what the browser of a page reports it can do, once for each viewer of a page; a probe of the Topics panel says `topics` after the keyword, and the line `AR TOPICS: the browser cannot load frames; using %1` names the policy that replaces `frames` when the probe says that frames do not load. A tab that has no frame because the address of its page is not known writes a line of its own. The size line names the size of the panel in metres and the reason, and the line of the viewport checks that the page of the tall panel reports a height of 1.44 times its width, within 3 percent, which `QAR_PANEL_TOPICS_TALL=off` turns into a square.
+
+The panel stands beside the control panel, and the lines say whom it was placed for and where; the lines of a pop-out say the slot, the place that was reserved at the press, and whether the places of the panels were read back first. Each line has this form:
+
+```text
+AR LAYOUT: Topics left of '%1' for %2 head (%3) (%4): (%5) yaw %6; control panel at
+AR LAYOUT: Topics beside '%1': no head is known; it keeps its place on the circle
+AR LAYOUT: no head pose: fixed places;
+AR POP-OUT: pressed on %1 (%2): slot %3, place reserved (%4 reserved), reading the
+AR POP-OUT: the places of the panels were read: %1 waiting press(es) reserved
+AR POP-OUT: the Topics panel reads back its place (%1)
+AR POP-OUT: ring panel %1 reads back its place (%2)
+AR POP-OUT: %1 could not be popped out into slot %2 - %3; its tab is back in the
+AR POP-OUT: %1 got no panel; its tab is back in the strip
+AR POP-OUT: %1 stays in the strip - %2
+AR POP-OUT: the panels of the ring move %1 (%2), %3
+AR PANELS: web panels made this session %1 (main %2, topics %3, ring %4, tools %5),
+```
+
+The first line says that the Topics panel stands to the left of the control panel for a head, which is the eye pose of a stream or the head of its creation; the second says why it keeps its place on the circle instead. A pop-out writes `"AR POP-OUT:"` with the content id and the words `-> slot`, `back from slot` or `removed from slot`, and, with the place that it took, the angle, the height and the radius round the head of the person it was made for, which is named as a gesture, a gaze or the nearest head. The line `AR TOPICS: tab -> %1 (%2) in %3 ms` says which tab was chosen and how long the change took in the plugin. The line `AR PANELS: web panels made this session %1 (main %2, topics %3, ring %4, tools %5),` counts the web panels that the plugin made in the session, by the kind of panel, and the panels that it attached again. The line `"AR MOTION:"` of a pop-out names the panel without quotes, then says how many steps a move took, in how many milliseconds, and whether it was animated or one step.
+
+### The window shuffle lines
+
+The shuffle writes its settings once, when the first connect makes the panel manager, and then one line for each window that it places and one for each motion that ends. A value of a variable that does not fit is named in a line that starts with `"AR SHUFFLE:"` in front of them, and the default stands. Each line has this form:
+
+```text
+AR SHUFFLE: dialogs %1, back %2 m, drop %3 m (at most %4 m), lift %5 m, flip %6,
+AR SHUFFLE: '%1' in front of '%2' at (%3) (%4); %5; %6
+AR SHUFFLE: '%1' of '%2' level %3 back %4 m along %5Z of the panel: (%6) -> (%7);
+AR MOTION: '%1' %2 steps in %3 ms (%4)
+```
+
+The first line says whether dialogs stand in front of their owner or beside it, the distances in force, the flip, and the motion, which is `step` unless `QAR_PANEL_SHUFFLE_MOTION` says `animated`. The second line is written for the window in front: it names the dialog, its owner and the place of the dialog, and whether the ground rule raised it. The third is written for each window that steps back: its level, the length of the move, the direction along the normal of the panel, and the old and the new place with the distance of each to the nearest head, so that a move away from the head can be told from a move towards it. The line `AR MOTION:` ends the move with the number of steps, which is 1 for the step motion. The runtime record of a panel, which the adapter writes when the state, the stream or the size of a panel changes, carries the pose with ` q=(` and the four numbers of the orientation after it, and it is written again when the orientation alone changes by more than two decimals show.
+
+### The velocity and outgoing lines
+
+A page that sends a message by itself writes a line for each decision. The keyword is `"AR VELOCITY:"` for the pages of velocity topics and `"AR OUTGOING:"` for the fields that the plugin filled in before a publish. Every time the page of a velocity tool stops being shown, the plugin writes one line with the reason and the decision: that one zero velocity was sent, that it was skipped because the last command was zero or because the switch is off, or that it could not be sent. Each line has this form:
+
+```text
+AR VELOCITY: %1 jog %2 at %3 (%4)
+AR VELOCITY: %1 jog %2 ended after %3 s (%4 messages) -
+AR VELOCITY: %1 jog zero velocity sent at try %2
+AR VELOCITY: %1 jog zero velocity could not be sent in %2 tries (%3)
+AR VELOCITY: %1 jog refused - %2
+AR VELOCITY: %1 jog %2 could not send (%3)
+AR VELOCITY: %1 jog %2 replaced by a publish after %3 s (%4 messages)
+AR VELOCITY: %1 jog deadline passed without the GUI thread - sent one
+AR OUTGOING: %1 filled %2
+AR CONTROL: refused an outgoing call on %1 - it is read-only
+AR TOOL: %1 cannot publish: %2
+AR TOOL: %1 page switch '%2' turned %3
+AR TOOL: %1 [%2] restored read-only: %3
+```
+
+A line with the topic, the words `"page left"`, the reason in parentheses and the decision is written for every page leave, and a line with the words `"pop-out panel state"` or `"Topics panel state"`, the old and the new state is written for every change of the state that QarOS reports for the pop-out panel that shows the page, or for the Topics panel while the page is the tab on show in its strip, among them the change to `MINIMIZED`, which counts as a leave. The reason of a leave of that kind names the panel and the state, for example `the Topics panel is minimized in AR`; a hidden state counts after 3 seconds, and a Topics panel that the plugin itself hides with the switch `Topics panel` is a leave for its own reason. A publish of the page writes an `"AR CONTROL:"` line that names what it sent, for example the forward speed, or that the message was a zero. The jog lines give the direction, the speed, how long the jog went on and how many messages it sent, and a zero that was sent late by the worker thread. The line `AR OUTGOING:` names the fields that the plugin filled in, such as the stamp, the frame and the covariance.
+
+### The TF lines
+
+The TF tree writes its lines with the keyword `"TF:"`. A line with the number of frames, the transforms per second, the static frames and the time of a lookup is written every ten seconds while the tab is shown, and the graph read that the chooser makes writes a line when it takes 20 ms or more. Each line has this form:
+
+```text
+TF: %zu frames, %.0f transforms/s, %zu static, lookup %.0f us
+TF: the bridge listens to /tf and /tf_static on a thread of its own.
+TF: the TF thread did not leave within the limit; it is left running and its state is
+TF: the TF tree is restored from the RViz config (%1, %2, %3, frames '%4' and '%5')
+TF: the TF tree is not restored: %1
+GRAPH: reading the ROS graph took %1 ms (%2 topics)
+```
+
+The line that says that the thread did not leave is written when the bridge was not released within one second.
+
 
 ### The AR control panel lines
 
