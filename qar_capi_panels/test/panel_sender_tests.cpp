@@ -66,13 +66,13 @@ TEST(PanelSender, EveryConsumerCallReturnsWithinMilliseconds)
 
   std::shared_ptr<seam::IPanelSender> adapter;
   EXPECT_LT(milliseconds_of([&] { adapter = factory.create_panel_sender(stream_desc("dock")); }),
-    50.0);
+    kNoWaitMs);
   ASSERT_NE(adapter, nullptr) << factory.last_error();
   EXPECT_TRUE(adapter->pending());
 
   bool ready = true;
   bool begun = false;
-  EXPECT_LT(milliseconds_of([&] { begun = adapter->try_begin_frame(ready); }), 50.0);
+  EXPECT_LT(milliseconds_of([&] { begun = adapter->try_begin_frame(ready); }), kNoWaitMs);
   EXPECT_TRUE(begun);
   EXPECT_FALSE(ready);
   EXPECT_EQ(adapter->not_ready_cause(), seam::PanelNotReadyCause::Creating);
@@ -80,11 +80,11 @@ TEST(PanelSender, EveryConsumerCallReturnsWithinMilliseconds)
   seam::PanelPlacement placed;
   placed.size = seam::PanelSize{0.8f, 0.6f, 1.0f};
   bool accepted = false;
-  EXPECT_LT(milliseconds_of([&] { accepted = adapter->set_placement(placed); }), 50.0);
+  EXPECT_LT(milliseconds_of([&] { accepted = adapter->set_placement(placed); }), kNoWaitMs);
   EXPECT_TRUE(accepted);
   EXPECT_LT(milliseconds_of([&] {
         accepted = adapter->set_state(seam::PanelState::Hidden);
-      }), 50.0);
+      }), kNoWaitMs);
   EXPECT_TRUE(accepted);
 
   std::vector<PanelOpResult> results;
@@ -100,7 +100,7 @@ TEST(PanelSender, EveryConsumerCallReturnsWithinMilliseconds)
   EXPECT_EQ(state_result->state, seam::PanelState::Hidden);
 
   seam::PanelCloseReport report;
-  EXPECT_LT(milliseconds_of([&] { report = adapter->close(false); }), 50.0);
+  EXPECT_LT(milliseconds_of([&] { report = adapter->close(false); }), kNoWaitMs);
   EXPECT_EQ(report.panel, seam::PanelCloseOutcome::Queued);
   EXPECT_FALSE(report.sender_destroyed) << "the close is only queued";
   ASSERT_TRUE(wait_until([&h] { return h.fake().live_video_senders() == 0; }));

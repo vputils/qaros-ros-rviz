@@ -257,7 +257,7 @@ TEST_P(PanelOutage, CloseInALostSessionReleasesTheVideoSenderOnTheLane)
   ASSERT_FALSE(h.owner().post_session_task("late", [](QarSession *) {}));
 
   seam::PanelCloseReport report;
-  EXPECT_LT(milliseconds_of([&] { report = adapter->close(false); }), 20.0);
+  EXPECT_LT(milliseconds_of([&] { report = adapter->close(false); }), kNoWaitMs);
   EXPECT_EQ(report.panel, seam::PanelCloseOutcome::NoPanel) << "no task could be queued";
   ASSERT_TRUE(wait_until([&h] { return h.fake().live_video_senders() == 0; }))
     << "the sender is destroyed on the lane";
@@ -346,10 +346,10 @@ TEST_P(PanelOutage, DrainResultsNeverWaitsWhileTheOwnerIsBlocked)
     timed([&] { (void)adapter->pending(); });
     timed([&] { adapter->try_begin_frame(ready); });
   }
-  EXPECT_LT(worst_ms, 20.0) << "no call of the GUI thread waited for the Hub";
+  EXPECT_LT(worst_ms, kNoWaitMs) << "no call of the GUI thread waited for the Hub";
   seam::PanelCloseReport report;
   timed([&] { report = adapter->close(false); });
-  EXPECT_LT(worst_ms, 20.0) << "the close only queues its work";
+  EXPECT_LT(worst_ms, kNoWaitMs) << "the close only queues its work";
   EXPECT_EQ(report.panel, seam::PanelCloseOutcome::Queued);
 
   h.fake().set_hub_gone(qar_qar_adapter::test::HubGone::kNo);
@@ -673,7 +673,7 @@ TEST_P(PanelOutage, InputRetireAsLastOwnerCancelsOnTheLane)
   const int cancels = h.fake().count("cancel_token_cancel");
 
   // The last owner lets go on the GUI thread: nothing is cancelled there.
-  EXPECT_LT(milliseconds_of([&] { input.reset(); }), 20.0);
+  EXPECT_LT(milliseconds_of([&] { input.reset(); }), kNoWaitMs);
   EXPECT_EQ(h.fake().count("cancel_token_cancel"), cancels) << "no cancel on the caller";
   EXPECT_EQ(h.fake().live_tokens(), tokens_before + 2);
   ASSERT_EQ(lane->names().size(), 1u);
@@ -815,7 +815,7 @@ TEST_P(PanelOutage, TheStateWatchOfAClosedPanelIsCancelledOnTheLaneNotOnTheCalle
 
   // The fake blocks every session call: the close on the GUI thread must still return at once.
   h.fake().set_hub_gone(qar_qar_adapter::test::HubGone::kBlockAll);
-  EXPECT_LT(milliseconds_of([&] { adapter->close(false); }), 20.0);
+  EXPECT_LT(milliseconds_of([&] { adapter->close(false); }), kNoWaitMs);
   EXPECT_EQ(h.fake().count("cancel_token_cancel"), cancels) << "no cancel on the caller";
   EXPECT_EQ(h.fake().count("cancel_token_handle_destroy"), destroys);
   EXPECT_EQ(h.fake().live_tokens(), tokens);

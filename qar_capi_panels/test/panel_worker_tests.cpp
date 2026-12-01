@@ -518,7 +518,7 @@ TEST(PanelWorker, ClosingWhileAFrameCallBlocksReturnsAtOnceAndDestroysTheSenderO
 
   seam::PanelCloseReport report;
   testing::internal::CaptureStderr();
-  EXPECT_LT(milliseconds_of([&] { report = adapter->close(false); }), 20.0);
+  EXPECT_LT(milliseconds_of([&] { report = adapter->close(false); }), kNoWaitMs);
   EXPECT_EQ(report.panel, seam::PanelCloseOutcome::Queued);
   EXPECT_TRUE(owner_caught_up(h)) << "the teardown task ran on the owner thread";
   EXPECT_EQ(h.fake().count(kDestroy), 0) << "a sender with a worker inside a call is not destroyed";
@@ -558,7 +558,7 @@ TEST(PanelWorker, ADestroyedPanelWhileACallBlocksLeavesItsSenderAloneUntilTheCal
   ASSERT_TRUE(adapter->submit_frame(frame.pixels));
   ASSERT_TRUE(wait_until([&h] { return h.fake().frame_calls_blocked() == 1; }));
   std::this_thread::sleep_for(300ms);
-  EXPECT_LT(milliseconds_of([&] { adapter.reset(); }), 20.0);
+  EXPECT_LT(milliseconds_of([&] { adapter.reset(); }), kNoWaitMs);
   EXPECT_TRUE(owner_caught_up(h));
   std::this_thread::sleep_for(100ms);
   EXPECT_EQ(h.fake().count(kDestroy), 0) << "nothing destroys a sender a call is inside";

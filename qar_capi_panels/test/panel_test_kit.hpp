@@ -55,6 +55,13 @@ void slow_down(Harness & h)
     });
 }
 
+/// The bound for a call of the GUI thread that must never wait for QarOS. The fake holds a slowed
+/// call for 2000 ms and a blocked one for ever, so a call that waited for one of them takes at
+/// least that long. The bound lies far below that and far above the stalls of a heavily loaded
+/// machine (a thread can lose the processor for a few hundred milliseconds), so it separates a
+/// wait from the scheduling noise.
+constexpr double kNoWaitMs = 1000.0;
+
 template<typename Fn>
 double milliseconds_of(Fn && fn)
 {
