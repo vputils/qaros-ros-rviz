@@ -903,7 +903,7 @@ cmake --build --preset vs2019-x64
   qar_rviz_streaming_tests.vcxproj -> C:\qar\src\qar_rviz_plugin\build\vs2019-x64\qar_rviz_streaming\test\RelWithDebInfo\qar_rviz_streaming_tests.exe
 ```
 
-The build produces nine test executables, and the tests need no QAROS and open no window. [Testing](TESTING.md) explains what they cover. Run them now:
+The build produces twelve test executables, and the tests need no QAROS and open no window. [Testing](TESTING.md) explains what they cover. Run them now:
 
 ```powershell
 ctest --preset vs2019-x64
